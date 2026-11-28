@@ -233,3 +233,14 @@ pub fn view_owner(uid: u32, gid: u32) -> (u32, u32) {
     let g = if gid == host(1, syscall_abi::nr::GETGID) { FSGID.load(Ordering::Relaxed) } else { gid };
     (u, g)
 }
+
+/// Whether the guest's filesystem identity is root (it then expects root's permission
+/// override on files it owns; see `handler::as_root`).
+pub fn fs_root() -> bool {
+    FSUID.load(Ordering::Relaxed) == 0
+}
+
+/// The app's real uid: the owner of every file the guest created.
+pub fn host_uid() -> u32 {
+    host(0, syscall_abi::nr::GETUID)
+}
