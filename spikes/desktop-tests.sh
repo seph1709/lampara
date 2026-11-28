@@ -67,6 +67,7 @@ runtime_checks() {
   check "[$mode] runtime: file changes stay in the rootfs" 0 "hi /tmp/.t-l/c/b/f 600" "${G[@]}" /bin/bash -c 'rm -rf /tmp/.t-l; mkdir -p /tmp/.t-l/a/b && echo hi > /tmp/.t-l/a/b/f && mv /tmp/.t-l/a /tmp/.t-l/c && ln -s /tmp/.t-l/c/b/f /tmp/.t-l/l && chmod 600 /tmp/.t-l/c/b/f && echo $(cat /tmp/.t-l/l) $(readlink /tmp/.t-l/l) $(stat -c %a /tmp/.t-l/c/b/f) && rm -r /tmp/.t-l && [ ! -e /tmp/.t-l ] && echo gone'
   check "[$mode] runtime: host /tmp untouched by guest writes" 1 "" test -e /tmp/.t-l
   check "[$mode] runtime: realpath through readlink (EINVAL on non-links)" 0 "/var/lib/dpkg/status /usr/bin/mawk" "${G[@]}" /bin/bash -c 'echo $(readlink -f /var/lib/dpkg/status /usr/bin/awk)'
+  check "[$mode] runtime: relative-path access check (faccessat2 pass-through)" 0 "rel-ok" "${G[@]}" /bin/bash -c 'cd /etc && [ -r os-release ] && [ -x ../usr/bin/env ] && echo rel-ok'
   check "[$mode] runtime: guests start as root" 0 "uid=0(root) gid=0(root)" "${G[@]}" /usr/bin/id
   check "[$mode] runtime: setuid in a child, parent stays root" 0 "child=1000 parent=0" "${G[@]}" /bin/bash -c 'echo child=$(LC_ALL=C perl -e "\$< = \$> = 1000; print \$<") parent=$(id -u)'
   check "[$mode] runtime: su switches user (setgroups/setgid/setuid)" 0 "uid=65534(nobody)" "${G[@]}" /usr/bin/su -s /bin/sh nobody -c id
@@ -89,6 +90,17 @@ check "android-like filter: blocked call reported" 0   "platform blocked syscall
 check "android-like filter: full runtime + rootfs" 0   "PRETTY_NAME=\"Ubuntu" "$AL" "${G[@]}" /bin/bash -c 'seq 1000 | sort -rn --parallel=4 | head -1 >/dev/null && cat /etc/os-release'
 check "missing program reports ENOENT"             126 "errno 2"           "$L" /no/such/program
 check "non-ELF file is rejected"                   126 "not an ELF"        "$L" /etc/hostname
+
+# The device app's install flow, end to end: unpack Ubuntu Base with busybox tar through the
+# loader into a fresh folder, then apt in it, under the Android-like filter.
+if [[ "${LAMPARA_NET_TESTS:-0}" == 1 ]]; then
+  FRESH="$(mktemp -d)"
+  check "fresh install: busybox tar unpacks Ubuntu Base" 0 "" bash -c "cd '$FRESH' && '$L' '$FIX/amd64/pkg/usr/bin/busybox' tar -xzof '$FIX/ubuntu-base-24.04.5-base-amd64.tar.gz'"
+  rm -f "$FRESH/etc/resolv.conf"; printf 'nameserver 1.1.1.1\n' > "$FRESH/etc/resolv.conf"
+  check "fresh install: apt-get update verifies signatures (device)" 0 "Reading package lists" "$AL" "$L" --root "$FRESH" /usr/bin/apt-get update
+  check "fresh install: apt-get install hello (device)" 0 "Hello, world!" "$AL" "$L" --root "$FRESH" /bin/bash -c 'apt-get install -y hello >/dev/null 2>&1; hello'
+  rm -rf "$FRESH"
+fi
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [[ "$fail" == 0 ]]

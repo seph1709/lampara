@@ -149,8 +149,10 @@ pub fn probe(root_fd: i32, force_fallback: bool) {
     let bad = usize::MAX; // -1: an invalid descriptor
     let statx = usable(nr::STATX, [bad, 0, 0, 0, 0, 0]);
     let renameat2 = usable(nr::RENAMEAT2, [bad, 0, bad, 0, 0, 0]);
+    let fchmodat2 = usable(nr::FCHMODAT2, [bad, 0, 0, 0, 0, 0]);
     FEATURES[Feature::Statx as usize].store(if statx { 1 } else { 2 }, Ordering::Relaxed);
     FEATURES[Feature::Renameat2 as usize].store(if renameat2 { 1 } else { 2 }, Ordering::Relaxed);
+    FEATURES[Feature::Fchmodat2 as usize].store(if fchmodat2 { 1 } else { 2 }, Ordering::Relaxed);
 }
 
 /// Syscalls the handler may need that older kernels or Android's filter may lack.
@@ -158,9 +160,10 @@ pub fn probe(root_fd: i32, force_fallback: bool) {
 pub enum Feature {
     Statx = 0,
     Renameat2 = 1,
+    Fchmodat2 = 2,
 }
 /// 1 allowed, 2 refused; index by `Feature`.
-static FEATURES: [AtomicU8; 2] = [AtomicU8::new(0), AtomicU8::new(0)];
+static FEATURES: [AtomicU8; 3] = [AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0)];
 
 pub fn have(f: Feature) -> bool {
     FEATURES[f as usize].load(Ordering::Relaxed) == 1
