@@ -618,7 +618,27 @@ unsafe fn sigaction(a: [usize; 6]) -> isize {
         }
         return 0;
     }
-    pass(nr::RT_SIGACTION, a)
+    if a[1] == 0 {
+        return pass(nr::RT_SIGACTION, a);
+    }
+    // A handler's mask must not block SIGSYS either: while it runs, the next trapped syscall
+    // would meet a blocked SIGSYS and the kernel would kill the process (procps blocks every
+    // signal in its SIGPIPE handler, so `ps | head` died with "Bad system call").
+    // SAFETY: the guest passed a struct sigaction to read; the kernel gets a copy without SIGSYS.
+    let mut act = unsafe { (a[1] as *const KSigaction).read_unaligned() };
+    act.mask &= !SIGSYS_BIT;
+    // SAFETY: as the guest's call, with the copy in place of the guest's struct.
+    unsafe {
+        syscall6(
+            nr::RT_SIGACTION,
+            a[0],
+            &act as *const KSigaction as usize,
+            a[2],
+            a[3],
+            0,
+            0,
+        )
+    }
 }
 
 unsafe fn sigprocmask(a: [usize; 6]) -> isize {

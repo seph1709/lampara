@@ -4,16 +4,18 @@
 # Runs inside the installed Ubuntu, under the runtime. LAMPARA_DEBUG=1 makes every program
 # list the syscalls Android's app filter refuses on this device.
 
-export LAMPARA_DEBUG=1
+# Android's refusals are listed once, from one program; detail lines leave them out.
+blocked="$(LAMPARA_DEBUG=1 /bin/true 2>&1 | sed -n 's/^lampara: platform blocked syscall \([0-9]*\).*/\1/p' | sort -un | tr '\n' ' ')"
 pass=0
 fail=0
 ok()  { pass=$((pass + 1)); echo "PASS  $1"; }
 bad() { fail=$((fail + 1)); echo "FAIL  $1"; }
-try() { name="$1"; shift; if "$@" >/tmp/.diag.out 2>&1; then ok "$name"; else bad "$name"; sed 's/^/      /' /tmp/.diag.out | head -8; fi; }
+try() { name="$1"; shift; if "$@" >/tmp/.diag.out 2>&1; then ok "$name"; else bad "$name"; grep -v '^lampara: platform blocked' /tmp/.diag.out | sed 's/^/      /' | head -8; fi; }
 
 echo "== Lampara diagnose"
 echo "kernel: $(uname -srm)"
 echo "ubuntu: $(. /etc/os-release && echo "$PRETTY_NAME")"
+echo "android refuses syscalls: ${blocked:-none} (answered ENOSYS; programs fall back)"
 
 # A directory that exists only in the rootfs (Android has no such path), with a file, a
 # symlink and a program, for the path syscall coverage program.
@@ -45,4 +47,3 @@ try "dpkg database readable" sh -c "dpkg -l coreutils | grep -q '^ii'"
 rm -rf "$D" /tmp/.diag.out
 echo
 echo "RESULT $pass passed, $fail failed"
-echo "(lines starting with 'lampara: platform blocked syscall' list what Android refuses here)"
