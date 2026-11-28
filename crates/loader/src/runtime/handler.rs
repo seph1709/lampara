@@ -269,6 +269,7 @@ unsafe fn dispatch(number: usize, a: [usize; 6], ctx: *mut u8) -> isize {
                 let r = pass(nr::FSTAT, a);
                 if r == 0 {
                     own(a[1], STAT_UID);
+                    add_links(a[1], false);
                 }
                 r
             }
@@ -560,6 +561,7 @@ unsafe fn stat_at(ptr: usize, buf: usize, flags: usize, a: [usize; 6]) -> isize 
         });
         if r == 0 {
             own(buf, STAT_UID);
+            add_links(buf, false);
         }
         r
     }
@@ -694,6 +696,7 @@ unsafe fn statx_at(a: [usize; 6]) -> isize {
         });
         if r == 0 {
             own(a[4], STATX_UID);
+            add_links(a[4], true);
         }
         r
     }
@@ -1161,7 +1164,18 @@ unsafe fn unlinkat(a: [usize; 6]) -> isize {
     // resolve them and pass our own descriptor and name to the kernel.
     unsafe {
         one(a[0], a[1], false, |d, n| {
-            sys6(nr::UNLINKAT, [d, n, a[2], 0, 0, 0])
+            let mut ino = 0;
+            if links::any() {
+                let mut st = [0u8; 256];
+                if sys6(nr::NEWFSTATAT, [d, n, st.as_mut_ptr() as usize, AT_SYMLINK_NOFOLLOW as usize, 0, 0]) == 0 {
+                    ino = u64::from_le_bytes([st[8], st[9], st[10], st[11], st[12], st[13], st[14], st[15]]);
+                }
+            }
+            let r = sys6(nr::UNLINKAT, [d, n, a[2], 0, 0, 0]);
+            if r == 0 && ino != 0 {
+                links::removed(ino);
+            }
+            r
         })
     }
 }
@@ -1477,6 +1491,9 @@ fn copy_as_link(d1: usize, n1: usize, d2: usize, n2: usize) -> isize {
                     [dst as usize, (mode & 0o7777) as usize, 0, 0, 0, 0],
                 ); // past umask
             }
+            if r == 0 {
+                links::joined(fd_ino(src as usize), fd_ino(dst as usize));
+            }
             let _ = sys::close(src as i32);
             let _ = sys::close(dst as i32);
             if r < 0 {
@@ -1486,6 +1503,107 @@ fn copy_as_link(d1: usize, n1: usize, d2: usize, n2: usize) -> isize {
         }
         // Directories and special files cannot be hard-linked anyway.
         _ => err(Errno::EPERM),
+    }
+}
+
+/// The inode of an open descriptor (0 if unknown).
+fn fd_ino(fd: usize) -> u64 {
+    let mut st = [0u8; 256];
+    if sys6(nr::NEWFSTATAT, [fd, EMPTY.as_ptr() as usize, st.as_mut_ptr() as usize, AT_EMPTY_PATH as usize, 0, 0]) != 0 {
+        return 0;
+    }
+    u64::from_le_bytes([st[8], st[9], st[10], st[11], st[12], st[13], st[14], st[15]])
+}
+
+/// Link counts for hard links made as copies (ADR-0009).
+///
+/// Unix lock files rely on them: shadow's tools (groupadd, useradd, passwd, adduser: every
+/// package that adds a system user) create a temporary file, link it to the lock name, and
+/// take the lock only if the file then has 2 links. A copy has 1, so they gave up ("lock file
+/// already used (nlink: 1)"), and installing dbus or openssh-client failed. Each copy made for
+/// a link is remembered with its original. Both are reported with one more link until either
+/// is unlinked. The record is per process, which covers the lock idiom (link, stat, unlink in
+/// one program).
+mod links {
+    use core::sync::atomic::{AtomicU64, Ordering::*};
+
+    const PAIRS: usize = 64;
+    static A: [AtomicU64; PAIRS] = [const { AtomicU64::new(0) }; PAIRS];
+    static B: [AtomicU64; PAIRS] = [const { AtomicU64::new(0) }; PAIRS];
+
+    pub fn joined(a: u64, b: u64) {
+        if a == 0 || b == 0 {
+            return;
+        }
+        for i in 0..PAIRS {
+            if A[i].compare_exchange(0, a, AcqRel, Relaxed).is_ok() {
+                B[i].store(b, Release);
+                return;
+            }
+        }
+    }
+
+    /// Extra links to report for inode `ino`.
+    pub fn extra(ino: u64) -> u32 {
+        if ino == 0 {
+            return 0;
+        }
+        let mut n = 0;
+        for i in 0..PAIRS {
+            if A[i].load(Acquire) == ino || B[i].load(Acquire) == ino {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Whether any pair is recorded (unlink checks the inode only then).
+    pub fn any() -> bool {
+        A.iter().any(|a| a.load(Relaxed) != 0)
+    }
+
+    /// One of the names of `ino` was removed: it no longer shares a link.
+    pub fn removed(ino: u64) {
+        for i in 0..PAIRS {
+            if A[i].load(Acquire) == ino || B[i].load(Acquire) == ino {
+                B[i].store(0, Release);
+                A[i].store(0, Release);
+            }
+        }
+    }
+}
+
+/// Adds remembered links to a stat result: `struct stat` (`stat`) or `struct statx`.
+/// SAFETY: `buf` is a result the kernel just filled.
+unsafe fn add_links(buf: usize, statx: bool) {
+    if !links::any() {
+        return;
+    }
+    // SAFETY: offsets inside the structures (ino, nlink).
+    unsafe {
+        if statx {
+            let ino = ((buf + 32) as *const u64).read_unaligned();
+            let extra = links::extra(ino);
+            if extra > 0 {
+                let p = (buf + 16) as *mut u32;
+                p.write_unaligned(p.read_unaligned() + extra);
+            }
+        } else {
+            let ino = ((buf + 8) as *const u64).read_unaligned();
+            let extra = links::extra(ino);
+            if extra > 0 {
+                #[cfg(target_arch = "x86_64")]
+                {
+                    let p = (buf + 16) as *mut u64;
+                    p.write_unaligned(p.read_unaligned() + extra as u64);
+                }
+                #[cfg(target_arch = "aarch64")]
+                {
+                    let p = (buf + 20) as *mut u32;
+                    p.write_unaligned(p.read_unaligned() + extra);
+                }
+            }
+        }
     }
 }
 
