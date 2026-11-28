@@ -92,7 +92,12 @@ extern "C" fn on_sigsys(_sig: i32, info: *mut u8, ctx: *mut u8) {
         }
         let number = (info.add(SI_SYSCALL) as *const i32).read_unaligned() as usize;
         let mark = (info.add(SI_ERRNO) as *const i32).read_unaligned() as u32;
-        let ret = if mark == TRAP_MARK {
+        let ret = if mark == TRAP_MARK && (number == nr::EXECVE || number == nr::EXECVEAT) {
+            // Before `dispatch`, whose frame holds every inlined handler's buffers: exec may
+            // run on a posix_spawn child's small stack (see `exec`).
+            let a = arch::args(ctx);
+            if number == nr::EXECVE { execve(a, ctx) } else { execveat(a, ctx) }
+        } else if mark == TRAP_MARK {
             dispatch(number, arch::args(ctx), ctx)
         } else {
             // Android's app filter (or any filter but ours) refused this syscall. Answer
@@ -130,6 +135,7 @@ fn pass(number: usize, a: [usize; 6]) -> isize {
     unsafe { syscall6(number, a[0], a[1], a[2], a[3], a[4], a[5]) }
 }
 
+#[inline(never)] // its frame holds every inlined handler's buffers; keep it out of on_sigsys
 unsafe fn dispatch(number: usize, a: [usize; 6], ctx: *mut u8) -> isize {
     // SAFETY: every argument is the trapped call's own; each helper reads guest memory only
     // where that syscall's contract says the guest passed it.
@@ -816,7 +822,7 @@ fn guest_cwd(out: &mut PathBuf) -> Result<(), Errno> {
         syscall6(nr::GETCWD, host.as_mut_ptr() as usize, PATH_MAX, 0, 0, 0, 0)
     })?;
     let host = &host[..n.saturating_sub(1)];
-    *out = PathBuf::new();
+    out.clear();
     out.push(to_guest(config().root.bytes(), host).unwrap_or(host))
 }
 
@@ -1460,110 +1466,124 @@ unsafe fn symlinkat(a: [usize; 6]) -> isize {
 }
 
 // ---------------------------------------------------------------- execve
+//
+// The exec path keeps its paths and the new argv in one private mapping, not on the stack:
+// glibc's posix_spawn runs the child on a ~36 KiB stack (musl's is ~5 KiB) and that child's
+// execve traps here, on that stack. With 4 KiB path buffers on the stack the handler needed
+// about 36 KiB, and make's recipes died with SIGSEGV (spikes/regress/spawn_stack.c).
 
-/// Re-enters the loader for the new program:
-/// `loader --root <root> --tramp <hex> --ids <ids> <program> [interp-arg] [script] argv[1..]`.
-unsafe fn execve(a: [usize; 6], ctx: *mut u8) -> isize {
-    // SAFETY: the guest passed this pointer as a path argument of the trapped call.
-    let path = match unsafe { PathBuf::from_guest(a[0]) } {
-        Ok(p) => p,
-        Err(e) => return err(e),
-    };
-    match exec_name(path) {
-        // SAFETY: argv and envp are the guest's own.
-        Ok(target) => unsafe { exec_target(target, a[1], a[2], ctx) },
-        Err(e) => err(e),
+/// Paths for one exec, inside its mapping (zeroed: every buffer starts empty).
+#[repr(C)]
+struct ExecScratch {
+    /// The guest's path argument.
+    name: PathBuf,
+    /// The program as an absolute guest path.
+    program: PathBuf,
+    /// `#!` interpreter and its optional argument.
+    interp: PathBuf,
+    interp_arg: PathBuf,
+    /// Working space (host paths on the way to guest ones).
+    tmp: PathBuf,
+    hex: [u8; 19],
+    ids: [u8; 72],
+}
+
+/// Mappings of execs that may have succeeded in a CLONE_VM child (posix_spawn, vfork): the
+/// child's new program no longer sees them, but they stay in the parent's address space. Each
+/// later exec frees those older than a second (long after the kernel copied the arguments).
+const PENDING: usize = 16;
+static PENDING_ADDR: [core::sync::atomic::AtomicUsize; PENDING] = [const { core::sync::atomic::AtomicUsize::new(0) }; PENDING];
+static PENDING_LEN: [core::sync::atomic::AtomicUsize; PENDING] = [const { core::sync::atomic::AtomicUsize::new(0) }; PENDING];
+static PENDING_AT: [core::sync::atomic::AtomicU64; PENDING] = [const { core::sync::atomic::AtomicU64::new(0) }; PENDING];
+
+fn now_ms() -> u64 {
+    let mut ts = [0i64; 2];
+    // SAFETY: clock_gettime into our own buffer.
+    const CLOCK_MONOTONIC: usize = 1;
+    unsafe { syscall6(nr::CLOCK_GETTIME, CLOCK_MONOTONIC, ts.as_mut_ptr() as usize, 0, 0, 0, 0) };
+    ts[0] as u64 * 1000 + ts[1] as u64 / 1_000_000
+}
+
+fn reclaim_pending() {
+    use core::sync::atomic::Ordering::AcqRel;
+    let now = now_ms();
+    for i in 0..PENDING {
+        let at = PENDING_AT[i].load(core::sync::atomic::Ordering::Acquire);
+        if at == 0 || now.saturating_sub(at) < 1000 {
+            continue;
+        }
+        if PENDING_AT[i].compare_exchange(at, 0, AcqRel, core::sync::atomic::Ordering::Relaxed).is_ok() {
+            let addr = PENDING_ADDR[i].swap(0, AcqRel);
+            let len = PENDING_LEN[i].swap(0, AcqRel);
+            if addr != 0 {
+                // SAFETY: a mapping an exec left behind more than a second ago.
+                unsafe { syscall6(nr::MUNMAP, addr, len, 0, 0, 0, 0) };
+            }
+        }
     }
+}
+
+/// Records `addr`; returns the slot to clear if the exec fails (None: table full, a leak).
+fn record_pending(addr: usize, len: usize) -> Option<usize> {
+    use core::sync::atomic::Ordering::{AcqRel, Relaxed, Release};
+    for i in 0..PENDING {
+        if PENDING_AT[i].compare_exchange(0, u64::MAX, AcqRel, Relaxed).is_ok() {
+            PENDING_ADDR[i].store(addr, Release);
+            PENDING_LEN[i].store(len, Release);
+            PENDING_AT[i].store(now_ms().max(1), Release);
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn forget_pending(slot: Option<usize>) {
+    if let Some(i) = slot {
+        PENDING_ADDR[i].store(0, core::sync::atomic::Ordering::Release);
+        PENDING_LEN[i].store(0, core::sync::atomic::Ordering::Release);
+        PENDING_AT[i].store(0, core::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Where a guest path given relative to `dirfd` (or the descriptor itself) is.
+enum Named {
+    /// `name` holds the guest path as given.
+    AsGiven,
+    /// The guest path of a descriptor plus a relative rest (in `name`, or none).
+    UnderFd(i32, bool),
+}
+
+#[inline(never)]
+unsafe fn execve(a: [usize; 6], ctx: *mut u8) -> isize {
+    // SAFETY: forwarded from the trapped call.
+    unsafe { exec(a[0], Named::AsGiven, a[1], a[2], ctx) }
 }
 
 /// `execveat(dirfd, path, argv, envp, flags)`, as an `execve` of the guest path it names.
+#[inline(never)]
 unsafe fn execveat(a: [usize; 6], ctx: *mut u8) -> isize {
-    // SAFETY: the guest passed this pointer as a path argument of the trapped call.
-    let path = match unsafe { PathBuf::from_guest(a[1]) } {
-        Ok(p) => p,
-        Err(e) => return err(e),
-    };
-    let named = if path.bytes().is_empty() && a[4] & AT_EMPTY_PATH as usize != 0 {
-        host_to_guest_fd(a[0] as i32, b"") // fexecve: the descriptor itself
-    } else if place(path.bytes()) == Place::Relative && a[0] as isize as i32 != AT_FDCWD {
-        host_to_guest_fd(a[0] as i32, path.bytes())
-    } else {
-        Ok(path)
-    };
-    match named.and_then(exec_name) {
-        // SAFETY: argv and envp are the guest's own.
-        Ok(target) => unsafe { exec_target(target, a[2], a[3], ctx) },
-        Err(e) => err(e),
-    }
+    let empty = a[4] & AT_EMPTY_PATH as usize != 0;
+    let dirfd = a[0] as isize as i32;
+    // SAFETY: forwarded from the trapped call.
+    unsafe { exec(a[1], Named::UnderFd(dirfd, empty), a[2], a[3], ctx) }
 }
 
-/// The guest path of `dirfd` (plus `rest`), for descriptors inside the rootfs.
-fn host_to_guest_fd(dirfd: i32, rest: &[u8]) -> Result<PathBuf, Errno> {
-    let mut host = PathBuf::new();
-    super::path::fd_path(dirfd, &mut host)?;
-    let guest = to_guest(config().root.bytes(), host.bytes()).ok_or(Errno::EACCES)?;
-    let mut out = PathBuf::new();
-    out.push(guest)?;
-    if !rest.is_empty() {
-        if out.bytes() != b"/" {
-            out.push(b"/")?;
-        }
-        out.push(rest)?;
-    }
-    Ok(out)
+/// Appends the guest path of `fd` to `out`, using `tmp`.
+fn fd_guest_path(fd: i32, tmp: &mut PathBuf, out: &mut PathBuf) -> Result<(), Errno> {
+    super::path::fd_path(fd, tmp)?;
+    let guest = to_guest(config().root.bytes(), tmp.bytes()).ok_or(Errno::EACCES)?;
+    out.push(guest)
 }
 
-/// Maps the names that do not point into the rootfs by spelling: `/proc/self/exe` is the
-/// running guest program; `/proc/self/fd/N` (glibc's `fexecve` fallback) is what N holds.
-fn exec_name(path: PathBuf) -> Result<PathBuf, Errno> {
-    let b = path.bytes();
-    if b == b"/proc/self/exe" {
-        return PathBuf::from_cstr(config().exe.as_cstr());
-    }
-    if let Some(digits) = b.strip_prefix(b"/proc/self/fd/") {
-        if !digits.is_empty() && digits.iter().all(u8::is_ascii_digit) && digits.len() < 10 {
-            let fd = digits.iter().fold(0i32, |n, d| n * 10 + (d - b'0') as i32);
-            return host_to_guest_fd(fd, b"");
-        }
-    }
-    Ok(path)
-}
-
-/// Re-enters the loader for `target` (a guest path), with the guest's argv and envp.
-unsafe fn exec_target(target: PathBuf, argv_ptr: usize, envp: usize, ctx: *mut u8) -> isize {
+/// Re-enters the loader for the named program:
+/// `loader --root <root> --tramp <hex> --ids <ids> <program> [interp] [interp-arg] [script] argv[1..]`.
+#[inline(never)]
+unsafe fn exec(path_ptr: usize, how: Named, argv_ptr: usize, envp: usize, ctx: *mut u8) -> isize {
     let c = config();
-    let a = [target.as_ptr(), argv_ptr, envp, 0, 0, 0];
-    // The program as an absolute guest path.
-    let mut program = PathBuf::new();
-    let built = match place(target.bytes()) {
-        Place::Host => return pass(nr::EXECVE, a), // a host program (e.g. Android's own tools)
-        Place::Root => program.push(target.bytes()),
-        Place::Relative => guest_cwd(&mut program).and_then(|_| {
-            if program.bytes() != b"/" {
-                program.push(b"/")?;
-            }
-            program.push(target.bytes())
-        }),
-    };
-    if let Err(e) = built {
-        return err(e);
-    }
+    reclaim_pending();
 
-    // `#!interpreter [arg]` scripts run their interpreter through the loader.
-    let mut interp = PathBuf::new();
-    let mut interp_arg = PathBuf::new();
-    let script = match shebang(&program, &mut interp, &mut interp_arg) {
-        Ok(s) => s,
-        Err(e) => return err(e),
-    };
-
-    let mut hex = [0u8; 19];
-    let hex = format_hex(c.trampoline, &mut hex);
-    let mut ids = [0u8; 72];
-    let ids = identity::encode(&mut ids);
-
-    // Count the guest's argv (skipping argv[0], which the program path replaces).
-    let argv = a[1] as *const usize;
+    // Count the guest's argv (argv[0] is replaced by the program path).
+    let argv = argv_ptr as *const usize;
     let mut argc = 0usize;
     if !argv.is_null() {
         // SAFETY: the guest's NULL-terminated argv.
@@ -1571,55 +1591,119 @@ unsafe fn exec_target(target: PathBuf, argv_ptr: usize, envp: usize, ctx: *mut u
             argc += 1;
         }
     }
-    let extra = if script {
-        // SAFETY: the guest passed these pointers as arguments of the trapped call; the syscall reads or
-        // writes them exactly as the guest's own call would.
-        2 + (!interp_arg.bytes().is_empty()) as usize
-    } else {
-        1
-    };
-    let slots = 7 + extra + argc.saturating_sub(1) + 1;
-    let bytes = (slots * 8 + 4095) & !4095;
-    // SAFETY: a fresh private mapping for the new argv; released if execve fails.
-    let block = match unsafe {
-        sys::mmap(
-            0,
-            bytes,
-            PROT_READ | PROT_WRITE,
-            MAP_PRIVATE | MAP_ANONYMOUS,
-            -1,
-            0,
-        )
-    } {
-        Ok(b) => b as *mut usize,
+    let scratch = (core::mem::size_of::<ExecScratch>() + 15) & !15;
+    let slots = 7 + 3 + argc.saturating_sub(1) + 1;
+    let bytes = (scratch + slots * 8 + 4095) & !4095;
+    // SAFETY: a fresh private mapping, zeroed by the kernel.
+    let block = match unsafe { sys::mmap(0, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) } {
+        Ok(b) => b,
         Err(e) => return err(e),
     };
+    let unmap = || {
+        // SAFETY: the mapping above, ours alone.
+        unsafe { syscall6(nr::MUNMAP, block, bytes, 0, 0, 0, 0) };
+    };
+    // SAFETY: zero bytes are a valid ExecScratch (every PathBuf empty).
+    let s = unsafe { &mut *(block as *mut ExecScratch) };
+
+    // The path as the guest gave it.
+    // SAFETY: the guest passed this pointer as a path argument of the trapped call.
+    if let Err(e) = unsafe { s.name.load_guest(path_ptr) } {
+        unmap();
+        return err(e);
+    }
+    // Resolve to an absolute guest path in `program`.
+    let resolved: Result<bool, Errno> = (|| {
+        if let Named::UnderFd(dirfd, empty) = how {
+            if s.name.bytes().is_empty() && empty {
+                fd_guest_path(dirfd, &mut s.tmp, &mut s.program)?; // fexecve: the descriptor
+                return Ok(true);
+            }
+            if place(s.name.bytes()) == Place::Relative && dirfd != AT_FDCWD {
+                fd_guest_path(dirfd, &mut s.tmp, &mut s.program)?;
+                if s.program.bytes() != b"/" {
+                    s.program.push(b"/")?;
+                }
+                s.program.push(s.name.bytes())?;
+                return Ok(true);
+            }
+        }
+        let b = s.name.bytes();
+        // Names that do not point into the rootfs by spelling: /proc/self/exe is the running
+        // guest program; /proc/self/fd/N (glibc's fexecve fallback) is what N holds.
+        if b == b"/proc/self/exe" {
+            s.program.push(c.exe.bytes())?;
+            return Ok(true);
+        }
+        if let Some(d) = b.strip_prefix(b"/proc/self/fd/") {
+            if !d.is_empty() && d.len() < 10 && d.iter().all(u8::is_ascii_digit) {
+                let fd = d.iter().fold(0i32, |n, x| n * 10 + (x - b'0') as i32);
+                fd_guest_path(fd, &mut s.tmp, &mut s.program)?;
+                return Ok(true);
+            }
+        }
+        match place(b) {
+            Place::Host => Ok(false), // a host program (Android's own tools)
+            Place::Root => s.program.push(b).map(|_| true),
+            Place::Relative => {
+                // The working directory as a guest path, built in `tmp`.
+                let n = sys::check(unsafe {
+                    syscall6(nr::GETCWD, s.tmp.raw().as_mut_ptr() as usize, PATH_MAX, 0, 0, 0, 0)
+                })?;
+                s.tmp.set_len(n.saturating_sub(1));
+                let host = s.tmp.bytes();
+                s.program.push(to_guest(c.root.bytes(), host).unwrap_or(host))?;
+                if s.program.bytes() != b"/" {
+                    s.program.push(b"/")?;
+                }
+                s.program.push(s.name.bytes()).map(|_| true)
+            }
+        }
+    })();
+    match resolved {
+        Ok(true) => {}
+        Ok(false) => {
+            unmap();
+            return pass(nr::EXECVE, [path_ptr, argv_ptr, envp, 0, 0, 0]);
+        }
+        Err(e) => {
+            unmap();
+            return err(e);
+        }
+    }
+
+    // `#!interpreter [arg]` scripts run their interpreter through the loader.
+    let script = match shebang(&s.program, &mut s.interp, &mut s.interp_arg) {
+        Ok(v) => v,
+        Err(e) => {
+            unmap();
+            return err(e);
+        }
+    };
+    let hex = format_hex(c.trampoline, &mut s.hex).as_ptr() as usize;
+    let ids = identity::encode(&mut s.ids).as_ptr() as usize;
+
+    let out = (block + scratch) as *mut usize;
     let mut i = 0;
     let mut put = |v: usize| {
-        // SAFETY: `slots` entries fit in the mapping.
-        unsafe { *block.add(i) = v };
+        // SAFETY: `slots` entries fit after the scratch area.
+        unsafe { *out.add(i) = v };
         i += 1;
     };
     put(c.loader.as_ptr());
-    // SAFETY: the guest passed these pointers as arguments of the trapped call; the syscall reads or
-    // writes them exactly as the guest's own call would.
     put(c"--root".as_ptr() as usize);
     put(c.root.as_ptr());
-    // SAFETY: the guest passed these pointers as arguments of the trapped call; the syscall reads or
-    // writes them exactly as the guest's own call would.
     put(c"--tramp".as_ptr() as usize);
-    put(hex.as_ptr() as usize);
+    put(hex);
     put(c"--ids".as_ptr() as usize);
-    put(ids.as_ptr() as usize);
+    put(ids);
     if script {
-        put(interp.as_ptr());
-        if !interp_arg.bytes().is_empty() {
-            put(interp_arg.as_ptr());
+        put(s.interp.as_ptr());
+        if !s.interp_arg.bytes().is_empty() {
+            put(s.interp_arg.as_ptr());
         }
-        put(program.as_ptr());
-    } else {
-        put(program.as_ptr());
     }
+    put(s.program.as_ptr());
     for k in 1..argc {
         // SAFETY: k < argc.
         put(unsafe { *argv.add(k) });
@@ -1630,38 +1714,23 @@ unsafe fn exec_target(target: PathBuf, argv_ptr: usize, envp: usize, ctx: *mut u
     // blocked); it is preserved across execve.
     // SAFETY: the saved mask comes from the kernel's ucontext.
     let mask = unsafe { arch::saved_mask(ctx) } & !SIGSYS_BIT;
+    let slot = record_pending(block, bytes);
     // SAFETY: plain sigprocmask and execve with valid pointers that outlive the calls.
     let r = unsafe {
-        syscall6(
-            nr::RT_SIGPROCMASK,
-            SIG_SETMASK,
-            &mask as *const u64 as usize,
-            0,
-            8,
-            0,
-            0,
-        );
-        syscall6(nr::EXECVE, c.loader.as_ptr(), block as usize, a[2], 0, 0, 0)
+        syscall6(nr::RT_SIGPROCMASK, SIG_SETMASK, &mask as *const u64 as usize, 0, 8, 0, 0);
+        syscall6(nr::EXECVE, c.loader.as_ptr(), out as usize, envp, 0, 0, 0)
     };
-    // execve failed: back to the handler's mask and release the argv block.
-    let all: u64 = !0;
-    // SAFETY: as above; the block is ours.
-    unsafe {
-        syscall6(
-            nr::RT_SIGPROCMASK,
-            SIG_SETMASK,
-            &all as *const u64 as usize,
-            0,
-            8,
-            0,
-            0,
-        );
-        syscall6(nr::MUNMAP, block as usize, bytes, 0, 0, 0, 0);
-    }
+    // execve failed: back to the handler's mask and release the block.
+    let all: u64 = !SIGSYS_BIT;
+    // SAFETY: as above.
+    unsafe { syscall6(nr::RT_SIGPROCMASK, SIG_SETMASK, &all as *const u64 as usize, 0, 8, 0, 0) };
+    forget_pending(slot);
+    unmap();
     r
 }
 
 /// If `program` starts with `#!`, fills in the interpreter and its optional argument.
+#[inline(never)]
 fn shebang(program: &PathBuf, interp: &mut PathBuf, arg: &mut PathBuf) -> Result<bool, Errno> {
     let fd = open_in_root(config().root_fd, program.as_cstr(), O_RDONLY | O_CLOEXEC, 0)?;
     let mut head = [0u8; 256];

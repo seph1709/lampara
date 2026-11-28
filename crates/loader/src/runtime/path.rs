@@ -55,6 +55,47 @@ impl PathBuf {
         }
     }
 
+    /// Empties the path in place (no 4 KiB temporary on the stack).
+    pub fn clear(&mut self) {
+        self.len = 0;
+        self.buf[0] = 0;
+    }
+
+    /// Like `from_guest`, filling this buffer in place (no 4 KiB temporary on the stack).
+    ///
+    /// # Safety
+    /// As `from_guest`.
+    pub unsafe fn load_guest(&mut self, ptr: usize) -> Result<(), Errno> {
+        if ptr == 0 {
+            return Err(Errno::EFAULT);
+        }
+        self.clear();
+        let src = ptr as *const u8;
+        loop {
+            // SAFETY: see contract.
+            let b = unsafe { src.add(self.len).read_volatile() };
+            if b == 0 {
+                self.buf[self.len] = 0;
+                return Ok(());
+            }
+            if self.len + 1 >= PATH_MAX {
+                return Err(Errno::ENAMETOOLONG);
+            }
+            self.buf[self.len] = b;
+            self.len += 1;
+        }
+    }
+
+    /// Raw writable buffer, for a syscall to fill; `set_len` afterwards.
+    pub fn raw(&mut self) -> &mut [u8; PATH_MAX] {
+        &mut self.buf
+    }
+
+    pub fn set_len(&mut self, len: usize) {
+        self.len = len.min(PATH_MAX - 1);
+        self.buf[self.len] = 0;
+    }
+
     pub fn push(&mut self, bytes: &[u8]) -> Result<(), Errno> {
         if self.len + bytes.len() + 1 > PATH_MAX {
             return Err(Errno::ENAMETOOLONG);
@@ -284,7 +325,6 @@ pub fn resolve(root_fd: i32, path: &[u8], follow_last: bool) -> Result<At, Errno
     // `todo` holds the components still to walk; symlink targets are spliced in front.
     let mut todo = PathBuf::new();
     todo.push(path)?;
-    let mut next;
     let mut pos = 0usize;
     let mut links = 0usize;
     let mut target = [0u8; PATH_MAX];
@@ -358,16 +398,17 @@ pub fn resolve(root_fd: i32, path: &[u8], follow_last: bool) -> Result<At, Errno
                     close_all(&stack, depth);
                     depth = 0;
                 }
-                // todo = target + rest
-                next = PathBuf::new();
-                if let Err(e) = next
-                    .push(target)
-                    .and_then(|_| next.push(&todo.bytes()[rest_start..]))
-                {
+                // todo = target + rest, spliced in place (a second path buffer here made the
+                // walk need 13 KiB of stack: too much for a posix_spawn child's).
+                let rest_len = todo.bytes().len() - rest_start;
+                if target.len() + rest_len + 1 > PATH_MAX {
                     close_all(&stack, depth);
-                    return Err(e);
+                    return Err(Errno::ENAMETOOLONG);
                 }
-                core::mem::swap(&mut todo, &mut next);
+                let buf = todo.raw();
+                buf.copy_within(rest_start..rest_start + rest_len, target.len());
+                buf[..target.len()].copy_from_slice(target);
+                todo.set_len(target.len() + rest_len);
                 pos = 0;
             }
             // Not a symlink (EINVAL), or does not exist (ENOENT): a final component is
