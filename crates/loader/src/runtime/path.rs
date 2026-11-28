@@ -186,6 +186,21 @@ pub fn have_faccessat2() -> bool {
     FACCESSAT2.load(Ordering::Relaxed) == 1
 }
 
+/// The flags as `openat` would act on them, for `openat2`, which rejects what `openat`
+/// quietly ignores: unknown bits, and anything beside `O_CLOEXEC`, `O_DIRECTORY` and
+/// `O_NOFOLLOW` with `O_PATH`. Bun opens settings files with `O_PATH | O_LARGEFILE`; passed
+/// as is, every one failed with EINVAL (Claude Code's installer then quietly did nothing).
+fn openat_flags(flags: u32) -> u32 {
+    // VALID_OPEN_FLAGS: the same bits on x86_64 and aarch64 (only their names differ).
+    const VALID: u32 = 0o37_777_703;
+    let flags = flags & VALID;
+    if flags & O_PATH != 0 {
+        flags & (O_PATH | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW)
+    } else {
+        flags
+    }
+}
+
 /// Opens `path` inside the rootfs, with `..` and absolute symlinks confined to it: one
 /// `openat2(RESOLVE_IN_ROOT)` where the kernel has it, else the component walk in [`resolve`].
 pub fn open_in_root(root_fd: i32, path: &CStr, flags: u32, mode: u32) -> Result<i32, Errno> {
@@ -193,7 +208,7 @@ pub fn open_in_root(root_fd: i32, path: &CStr, flags: u32, mode: u32) -> Result<
     let mode = if creates { mode & 0o7777 } else { 0 };
     if OPENAT2.load(Ordering::Relaxed) == 1 {
         let how = sys::OpenHow {
-            flags: flags as u64,
+            flags: openat_flags(flags) as u64,
             // openat2 rejects a mode without O_CREAT/O_TMPFILE; glibc may pass leftovers.
             mode: mode as u64,
             resolve: RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS,

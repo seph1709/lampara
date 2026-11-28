@@ -207,3 +207,29 @@ pub unsafe fn answer(call: Call, a: [usize; 6]) -> isize {
         }
     }
 }
+
+/// The app's real uid and gid (what the kernel stores as file owners), read once.
+static HOST: [AtomicU32; 2] = [const { AtomicU32::new(u32::MAX) }; 2];
+
+fn host(i: usize, number: usize) -> u32 {
+    let v = HOST[i].load(Ordering::Relaxed);
+    if v != u32::MAX {
+        return v;
+    }
+    // SAFETY: getuid/getgid take no arguments; from the trampoline they reach the kernel.
+    let real = unsafe { syscall_abi::syscall6(number, 0, 0, 0, 0, 0, 0) } as u32;
+    HOST[i].store(real, Ordering::Relaxed);
+    real
+}
+
+/// File ownership as the guest's identity sees it. Every file the guest creates is really
+/// owned by the app's uid, while the guest believes it is root (or whoever it switched to).
+/// Shown as is, a program's own files look like a stranger's, and ownership checks refuse
+/// them: Claude Code ("Temp directory /tmp/claude-0 is owned by uid 1000, expected 0"), git
+/// ("dubious ownership"), ssh ("bad owner"). The app's ids are shown as the guest's
+/// filesystem ids; other owners are shown unchanged.
+pub fn view_owner(uid: u32, gid: u32) -> (u32, u32) {
+    let u = if uid == host(0, syscall_abi::nr::GETUID) { FSUID.load(Ordering::Relaxed) } else { uid };
+    let g = if gid == host(1, syscall_abi::nr::GETGID) { FSGID.load(Ordering::Relaxed) } else { gid };
+    (u, g)
+}

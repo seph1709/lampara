@@ -215,6 +215,13 @@ unsafe fn dispatch(number: usize, a: [usize; 6], ctx: *mut u8) -> isize {
             nr::DUP2 => err(Errno::EBADF),
             nr::DUP3 => err(Errno::EBADF),
             unified::CLOSE_RANGE => close_range(a),
+            nr::FSTAT => {
+                let r = pass(nr::FSTAT, a);
+                if r == 0 {
+                    own(a[1], STAT_UID);
+                }
+                r
+            }
             nr::STATFS => statfs(a),
             nr::GETXATTR | nr::SETXATTR | nr::LISTXATTR | nr::REMOVEXATTR => {
                 via_fd_link(number, a, false, number)
@@ -487,7 +494,7 @@ unsafe fn stat_at(ptr: usize, buf: usize, flags: usize, a: [usize; 6]) -> isize 
     let rest = flags & !((AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) as usize);
     // SAFETY: the guest passed these pointers as arguments of the trapped call.
     unsafe {
-        with_opath(a[0], ptr, nofollow, nr::NEWFSTATAT, a, |fd| {
+        let r = with_opath(a[0], ptr, nofollow, nr::NEWFSTATAT, a, |fd| {
             syscall6(
                 nr::NEWFSTATAT,
                 fd as usize,
@@ -497,7 +504,30 @@ unsafe fn stat_at(ptr: usize, buf: usize, flags: usize, a: [usize; 6]) -> isize 
                 0,
                 0,
             )
-        })
+        });
+        if r == 0 {
+            own(buf, STAT_UID);
+        }
+        r
+    }
+}
+
+/// Offsets of the owner fields: `struct stat` (uid, then gid) and `struct statx`.
+#[cfg(target_arch = "x86_64")]
+const STAT_UID: usize = 28;
+#[cfg(target_arch = "aarch64")]
+const STAT_UID: usize = 24;
+const STATX_UID: usize = 20;
+
+/// Rewrites the uid and gid at `buf + off` (gid follows uid) as the guest sees owners.
+/// SAFETY: `buf` is a stat/statx result the kernel just filled.
+unsafe fn own(buf: usize, off: usize) {
+    let p = (buf + off) as *mut u32;
+    // SAFETY: see above; both fields lie inside the structure.
+    unsafe {
+        let (u, g) = identity::view_owner(p.read_unaligned(), p.add(1).read_unaligned());
+        p.write_unaligned(u);
+        p.add(1).write_unaligned(g);
     }
 }
 
@@ -511,7 +541,7 @@ unsafe fn statx_at(a: [usize; 6]) -> isize {
     // SAFETY: the guest passed these pointers as arguments of the trapped call; the syscall reads or
     // writes them exactly as the guest's own call would.
     unsafe {
-        with_opath(a[0], a[1], nofollow, nr::STATX, a, |fd| {
+        let r = with_opath(a[0], a[1], nofollow, nr::STATX, a, |fd| {
             syscall6(
                 nr::STATX,
                 fd as usize,
@@ -521,7 +551,11 @@ unsafe fn statx_at(a: [usize; 6]) -> isize {
                 a[4],
                 0,
             )
-        })
+        });
+        if r == 0 {
+            own(a[4], STATX_UID);
+        }
+        r
     }
 }
 

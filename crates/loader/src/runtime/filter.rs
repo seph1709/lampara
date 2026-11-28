@@ -138,6 +138,9 @@ pub const TRAPPED: &[usize] = &[
 /// per-architecture handling, then ownership and identity (answered by `identity.rs`).
 pub const TRAPPED_COMMON: &[usize] = &[
     unified::CLOSE_RANGE,
+    // Ownership as the guest's identity sees it (identity::view_owner); the path forms
+    // (newfstatat, statx) are trapped above.
+    nr::FSTAT,
     nr::EXECVEAT,
     nr::BIND,
     nr::CONNECT,
