@@ -2,8 +2,9 @@
 // allowlist raise SIGSYS (SECCOMP_RET_TRAP, data 0) instead of failing with ENOSYS. Seen on
 // a Huawei GOA-LX9 (Android 12, kernel 5.4): Ubuntu's static busybox died with SIGSYS.
 //
-// It also traps openat2, faccessat2 and fchmodat2: that device's kernel (5.4) predates them, and
-// Android's allowlist does not include them.
+// It also traps openat2, faccessat2, fchmodat2 and close_range: that device's kernel (5.4)
+// predates them, and Android's allowlist does not include them. (close_range killed
+// python3-minimal's postinst there when the runtime issued it from inside its handler.)
 //
 // Hard links fail with EPERM, as SELinux denies `link` on app data to apps (seen on the
 // same device: busybox tar "can't create hardlink"). SECCOMP_RET_ERRNO stands in for SELinux.
@@ -33,11 +34,12 @@ int main(int argc, char **argv) {
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
 #ifdef __NR_link
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_link, 8, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_link, 9, 0),
 #else
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_linkat, 8, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_linkat, 9, 0),
 #endif
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_linkat, 7, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_linkat, 8, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_close_range, 6, 0),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_rseq, 5, 0),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_clone3, 4, 0),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_openat2, 3, 0),
