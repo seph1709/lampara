@@ -15,6 +15,7 @@
 mod arch;
 mod filter;
 mod handler;
+pub mod identity;
 mod path;
 
 use core::cell::UnsafeCell;

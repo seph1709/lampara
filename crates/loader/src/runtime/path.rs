@@ -146,6 +146,33 @@ pub fn probe(root_fd: i32, force_fallback: bool) {
         })
         .is_ok();
     FACCESSAT2.store(if faccessat2 { 1 } else { 2 }, Ordering::Relaxed);
+    let bad = usize::MAX; // -1: an invalid descriptor
+    let statx = usable(nr::STATX, [bad, 0, 0, 0, 0, 0]);
+    let renameat2 = usable(nr::RENAMEAT2, [bad, 0, bad, 0, 0, 0]);
+    FEATURES[Feature::Statx as usize].store(if statx { 1 } else { 2 }, Ordering::Relaxed);
+    FEATURES[Feature::Renameat2 as usize].store(if renameat2 { 1 } else { 2 }, Ordering::Relaxed);
+}
+
+/// Syscalls the handler may need that older kernels or Android's filter may lack.
+#[derive(Clone, Copy, Debug)]
+pub enum Feature {
+    Statx = 0,
+    Renameat2 = 1,
+}
+/// 1 allowed, 2 refused; index by `Feature`.
+static FEATURES: [AtomicU8; 2] = [AtomicU8::new(0), AtomicU8::new(0)];
+
+pub fn have(f: Feature) -> bool {
+    FEATURES[f as usize].load(Ordering::Relaxed) == 1
+}
+
+/// A syscall is usable unless it answers ENOSYS (missing, or Android's filter trapped it and
+/// the platform handler answered ENOSYS). Probed with arguments that fail harmlessly.
+fn usable(n: usize, a: [usize; 6]) -> bool {
+    // SAFETY: called with an invalid descriptor and null pointers: the kernel rejects the
+    // call before touching memory.
+    let r = unsafe { syscall6(n, a[0], a[1], a[2], a[3], a[4], a[5]) };
+    r != -(Errno::ENOSYS.0 as isize)
 }
 
 pub fn have_openat2() -> bool {
@@ -259,11 +286,11 @@ pub fn resolve(root_fd: i32, path: &[u8], follow_last: bool) -> Result<At, Errno
 
         if comp.is_empty() {
             // Path was "/" (or ended in "/." / "/.."): the current directory itself.
-            return Ok(At::here(stack[depth], depth > 0, b"."));
+            return Ok(At::keep(&stack, depth, b"."));
         }
         if comp == b"." {
             if is_last {
-                return Ok(At::here(stack[depth], depth > 0, b"."));
+                return Ok(At::keep(&stack, depth, b"."));
             }
             continue;
         }
@@ -273,7 +300,7 @@ pub fn resolve(root_fd: i32, path: &[u8], follow_last: bool) -> Result<At, Errno
                 depth -= 1;
             }
             if is_last {
-                return Ok(At::here(stack[depth], depth > 0, b"."));
+                return Ok(At::keep(&stack, depth, b"."));
             }
             continue;
         }
@@ -283,13 +310,10 @@ pub fn resolve(root_fd: i32, path: &[u8], follow_last: bool) -> Result<At, Errno
         }
         let mut name = [0u8; NAME_MAX + 1];
         name[..comp.len()].copy_from_slice(comp);
+        let comp_len = comp.len();
 
         if is_last && !follow_last {
-            return Ok(At {
-                dir: stack[depth],
-                owned: depth > 0,
-                name,
-            });
+            return Ok(At::keep(&stack, depth, &name[..comp_len]));
         }
 
         // SAFETY: readlinkat on our directory descriptor; writes at most PATH_MAX - 1 bytes.
@@ -332,11 +356,7 @@ pub fn resolve(root_fd: i32, path: &[u8], follow_last: bool) -> Result<At, Errno
             // returned as it is; an inner one must be a directory to go on.
             Err(e) if e == Errno::EINVAL || (e == Errno::ENOENT && is_last) => {
                 if is_last {
-                    return Ok(At {
-                        dir: stack[depth],
-                        owned: depth > 0,
-                        name,
-                    });
+                    return Ok(At::keep(&stack, depth, &name[..comp_len]));
                 }
                 if depth + 1 >= MAX_DEPTH {
                     close_all(&stack, depth);
@@ -374,6 +394,15 @@ pub fn resolve(root_fd: i32, path: &[u8], follow_last: bool) -> Result<At, Errno
 }
 
 impl At {
+    /// Returns the walk's current directory with `name`, closing every directory opened
+    /// below it (only the returned one stays open, and only if it is not the root).
+    fn keep(stack: &[i32; MAX_DEPTH], depth: usize, name: &[u8]) -> At {
+        for &fd in &stack[1..depth.max(1)] {
+            let _ = sys::close(fd);
+        }
+        At::here(stack[depth], depth > 0, name)
+    }
+
     fn here(dir: i32, owned: bool, name: &[u8]) -> At {
         let mut n = [0u8; NAME_MAX + 1];
         n[..name.len()].copy_from_slice(name);

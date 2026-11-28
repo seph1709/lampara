@@ -130,14 +130,35 @@ pub const TRAPPED: &[usize] = &[
     nr::UTIMENSAT,
 ];
 
-const MAX_TRAPPED: usize = 64;
+/// Trapped on both architectures: ownership and identity, answered by `identity.rs`.
+pub const TRAPPED_COMMON: &[usize] = &[
+    nr::FCHOWN,
+    nr::GETUID,
+    nr::GETEUID,
+    nr::GETGID,
+    nr::GETEGID,
+    nr::GETRESUID,
+    nr::GETRESGID,
+    nr::SETUID,
+    nr::SETGID,
+    nr::SETREUID,
+    nr::SETREGID,
+    nr::SETRESUID,
+    nr::SETRESGID,
+    nr::SETFSUID,
+    nr::SETFSGID,
+    nr::GETGROUPS,
+    nr::SETGROUPS,
+];
+
+const MAX_TRAPPED: usize = 96;
 const PROG_LEN: usize = 4 + MAX_TRAPPED + 1 + 7;
 
 /// Installs the filter for this process and every descendant.
 ///
 /// `trampoline` is the page-aligned address of the session trampoline.
 pub fn install(trampoline: usize) -> Result<(), Errno> {
-    let n = TRAPPED.len();
+    let n = TRAPPED.len() + TRAPPED_COMMON.len();
     if n > MAX_TRAPPED {
         return Err(Errno::E2BIG);
     }
@@ -152,7 +173,7 @@ pub fn install(trampoline: usize) -> Result<(), Errno> {
     push(jump(JEQ_K, AUDIT_ARCH, 1, 0));
     push(stmt(RET_K, RET_KILL_PROCESS));
     push(stmt(LD_W_ABS, OFF_NR));
-    for (j, &number) in TRAPPED.iter().enumerate() {
+    for (j, &number) in TRAPPED.iter().chain(TRAPPED_COMMON).enumerate() {
         // A match jumps over the remaining comparisons and the ALLOW, to the IP check.
         push(jump(JEQ_K, number as u32, (n - j) as u8, 0));
     }
