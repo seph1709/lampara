@@ -92,7 +92,23 @@ fn err(e: Errno) -> isize {
     -(e.0 as isize)
 }
 
+/// Issues the guest's own call unchanged, from inside the handler.
+///
+/// A newer syscall that the start-up probe found unusable (missing from the kernel, or
+/// refused by Android's app filter) is answered with ENOSYS instead, as an older kernel would:
+/// a platform trap arriving here, with SIGSYS blocked, would kill the process (ADR-0006).
 fn pass(number: usize, a: [usize; 6]) -> isize {
+    let unusable = match number {
+        nr::OPENAT2 => !have_openat2(),
+        nr::FACCESSAT2 => !have_faccessat2(),
+        nr::STATX => !have(Feature::Statx),
+        nr::RENAMEAT2 => !have(Feature::Renameat2),
+        nr::FCHMODAT2 => !have(Feature::Fchmodat2),
+        _ => false,
+    };
+    if unusable {
+        return err(Errno::ENOSYS);
+    }
     // SAFETY: the guest's own call, issued unchanged.
     unsafe { syscall6(number, a[0], a[1], a[2], a[3], a[4], a[5]) }
 }

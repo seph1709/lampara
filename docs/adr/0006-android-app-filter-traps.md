@@ -51,3 +51,13 @@ runtime with the Ubuntu rootfs pass (`spikes/desktop-tests.sh`, 27/27).
   5.4, so `--root` needs a userspace path resolver as a fallback (planned).
 - Each new device or Android version is checked with the self-test APK; its debug lines extend
   the table above.
+
+## Addendum (2026-11-28): pass-through calls
+
+The handler passes some calls through unchanged (relative paths). A pass-through of a newer
+syscall that Android refuses (`faccessat2` from bash's `test -r` with a relative path) raised
+the platform's `SIGSYS` inside our handler and killed `apt-key` on a fresh rootfs under the
+Android-like filter. `pass()` now answers `ENOSYS` for every newer syscall the start-up probe
+found unusable (`openat2`, `faccessat2`, `statx`, `renameat2`, `fchmodat2`). Tests: a
+relative-path access check in every mode, and the app's full fresh-install flow (busybox tar
+unpack, `apt-get update`, `apt-get install`) under the Android-like filter.

@@ -58,10 +58,11 @@ spikes/run-spike.sh spikes/fixtures/amd64/pkg/usr/bin/busybox loader echo hello
 | 6. Android's own filter traps answered with ENOSYS (ADR-0006) | pass (android-like filter) | blocked | **pass** |
 | 7. Confined paths without `openat2`/`faccessat2` (kernel < 5.6, ADR-0007) | pass (fallback + device modes) | blocked | pending (needs M1 rootfs on device) |
 | 8. `apt-get update` / `install gcc`, compile and run C; fake root identity; file changes (ADR-0008) | **pass** | blocked | pending (M1 APK) |
+| 9. M1 on device: download + verify + unpack Ubuntu Base, console into Ubuntu bash (`Lampara Ubuntu` app) | flow pass (fresh install, device mode) | blocked | **ready to test** (`out/lampara-spike.apk`) |
 | 5. Workloads vs native: CPU-bound / fork+exec (target <= 1.5x) | 0.99x / **1.74x** | blocked | pending |
 
-Desktop checks run with `spikes/desktop-tests.sh` (84 checks; 93 with `LAMPARA_NET_TESTS=1`,
-which adds `apt` against Ubuntu's archive). Runtime checks run in fast, fallback and device modes. Device checks: install
+Desktop checks run with `spikes/desktop-tests.sh` (87 checks; 99 with `LAMPARA_NET_TESTS=1`,
+which adds `apt` against Ubuntu's archive and the app's fresh-install flow). Runtime checks run in fast, fallback and device modes. Device checks: install
 `out/lampara-spike.apk` (built by `spikes/build-apk.sh`) and open it; no PC needed. Next optimization: program
 start-up, dominated by copying program images (~0.4 ms per MB per start, ADR-0005).
 
