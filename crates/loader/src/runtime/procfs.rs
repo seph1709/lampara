@@ -7,7 +7,8 @@
 //! a scratch file in the rootfs, unlinks the name and returns the open descriptor: the guest
 //! reads a normal file. `LAMPARA_SHIM_PROC=1` forces the shim so it is tested everywhere.
 //!
-//! Values Android hides entirely (per-CPU times, context switches) read as zero.
+//! Values Android hides entirely (per-CPU times, context switches) read as zero. The mount
+//! tables are always replaced (`Shim::always`): Android's describe Android's filesystems.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -31,6 +32,19 @@ pub enum Shim {
     Loadavg,
     Stat,
     Version,
+    /// `/proc/mounts`: Ubuntu's view, with `/` the writable rootfs (always shimmed: Android's
+    /// own table shows its read-only system partition as `/`).
+    Mounts,
+    /// `/proc/self/mountinfo`: the same view in mountinfo format.
+    MountInfo,
+}
+
+impl Shim {
+    /// Shimmed even when Android allows the file: the host's version would describe the wrong
+    /// system.
+    pub fn always(self) -> bool {
+        matches!(self, Shim::Mounts | Shim::MountInfo)
+    }
 }
 
 pub fn shim_for(path: &[u8]) -> Option<Shim> {
@@ -39,6 +53,8 @@ pub fn shim_for(path: &[u8]) -> Option<Shim> {
         b"/proc/loadavg" => Shim::Loadavg,
         b"/proc/stat" => Shim::Stat,
         b"/proc/version" => Shim::Version,
+        b"/proc/mounts" | b"/proc/self/mounts" | b"/proc/thread-self/mounts" => Shim::Mounts,
+        b"/proc/self/mountinfo" | b"/proc/thread-self/mountinfo" => Shim::MountInfo,
         _ => return None,
     })
 }
@@ -107,7 +123,45 @@ fn clock(id: usize) -> (u64, u64) {
 const CLOCK_REALTIME: usize = 0;
 const CLOCK_BOOTTIME: usize = 7;
 
-fn content(shim: Shim, out: &mut Text) {
+/// The rootfs filesystem's name, from its statfs magic number.
+fn fs_type(root_fd: i32) -> &'static [u8] {
+    let mut st = [0u8; 120];
+    sys6(
+        nr::FSTATFS,
+        [root_fd as usize, st.as_mut_ptr() as usize, 0, 0, 0, 0],
+    );
+    match u64::from_le_bytes(st[..8].try_into().unwrap_or([0; 8])) {
+        0xEF53 => b"ext4",
+        0xF2F5_2010 => b"f2fs",
+        0x0102_1994 => b"tmpfs",
+        0x9123_683E => b"btrfs",
+        0x5846_5342 => b"xfs",
+        0x6573_5546 => b"fuse",
+        _ => b"rootfs",
+    }
+}
+
+/// The rootfs device as "major:minor" (Linux's dev_t encoding), from fstat.
+fn root_dev(root_fd: i32, out: &mut Text) {
+    let mut st = [0u8; 256];
+    sys6(
+        nr::NEWFSTATAT,
+        [
+            root_fd as usize,
+            c"".as_ptr() as usize,
+            st.as_mut_ptr() as usize,
+            AT_EMPTY_PATH as usize,
+            0,
+            0,
+        ],
+    );
+    let dev = u64::from_le_bytes(st[..8].try_into().unwrap_or([0; 8]));
+    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
+    let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
+    out.u(major).s(b":").u(minor);
+}
+
+fn content(shim: Shim, root_fd: i32, out: &mut Text) {
     match shim {
         Shim::Uptime => {
             let (s, ns) = clock(CLOCK_BOOTTIME);
@@ -150,6 +204,26 @@ fn content(shim: Shim, out: &mut Text) {
             out.s(b"intr 0\nctxt 0\nbtime ").u(now.saturating_sub(up));
             out.s(b"\nprocesses 0\nprocs_running 1\nprocs_blocked 0\nsoftirq 0\n");
         }
+        Shim::Mounts => {
+            out.s(b"/dev/root / ")
+                .s(fs_type(root_fd))
+                .s(b" rw,relatime 0 0\n");
+            out.s(b"proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n");
+            out.s(b"sysfs /sys sysfs ro,nosuid,nodev,noexec,relatime 0 0\n");
+            out.s(b"tmpfs /dev tmpfs rw,nosuid,relatime 0 0\n");
+            out.s(b"devpts /dev/pts devpts rw,nosuid,noexec,relatime 0 0\n");
+        }
+        Shim::MountInfo => {
+            out.s(b"21 1 ");
+            root_dev(root_fd, out);
+            out.s(b" / / rw,relatime shared:1 - ")
+                .s(fs_type(root_fd))
+                .s(b" /dev/root rw\n");
+            out.s(b"22 21 0:22 / /proc rw,nosuid,nodev,noexec,relatime shared:2 - proc proc rw\n");
+            out.s(b"23 21 0:23 / /sys ro,nosuid,nodev,noexec,relatime shared:3 - sysfs sysfs ro\n");
+            out.s(b"24 21 0:24 / /dev rw,nosuid,relatime shared:4 - tmpfs tmpfs rw\n");
+            out.s(b"25 24 0:25 / /dev/pts rw,nosuid,noexec,relatime shared:5 - devpts devpts rw\n");
+        }
         Shim::Version => {
             // struct utsname: six 65-byte fields: sysname, nodename, release, version, ...
             let mut u = [0u8; 390];
@@ -173,7 +247,7 @@ fn content(shim: Shim, out: &mut Text) {
 /// `flags` are the guest's open flags (only `O_CLOEXEC` is kept).
 pub fn open(root_fd: i32, shim: Shim, flags: u32) -> Result<i32, Errno> {
     let mut text = Text::new();
-    content(shim, &mut text);
+    content(shim, root_fd, &mut text);
 
     // A scratch name in the rootfs, unique per process and call.
     let _ = sys6(
