@@ -4,7 +4,7 @@
 //! executables from the APK's native library folder. This loader is that executable:
 //!
 //! ```text
-//! libgloader.so [--root <dir> [--tramp <hex>]] <program> [args...]
+//! libgloader.so [--root <dir> [--tramp <hex>] [--ids <r:e:s:r:e:s>]] <program> [args...]
 //! ```
 //!
 //! It reads the program (and, for a dynamic program, its interpreter `ld.so`) with ordinary
@@ -69,6 +69,15 @@ unsafe extern "C" fn loader_main(sp: *const usize) -> ! {
                 let parsed = initial.arg(first + 1).and_then(|h| parse_hex(h.to_bytes()));
                 let Some(addr) = parsed else { diag::usage() };
                 tramp = Some(addr);
+                first += 2;
+            }
+            Some(b"--ids") => {
+                let ok = initial
+                    .arg(first + 1)
+                    .is_some_and(|ids| runtime::identity::restore(ids.to_bytes()).is_ok());
+                if !ok {
+                    diag::usage();
+                }
                 first += 2;
             }
             _ => break,

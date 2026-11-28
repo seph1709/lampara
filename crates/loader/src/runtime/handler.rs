@@ -10,8 +10,11 @@
 //! - a trap from Android's own app filter (not tagged with our mark) answers `ENOSYS`;
 //! - `SIGSYS` can never be blocked or replaced by the guest (that would kill the process at
 //!   its next trapped call);
-//! - calls that change the filesystem through an absolute path are refused with `EROFS`
-//!   until their translation is implemented: fail closed, never touch host files.
+//! - calls that change the filesystem resolve their absolute paths inside the rootfs and run
+//!   as the matching `*at` call; symlink targets are stored as written;
+//! - identity calls (`set*id`, `get*id`, groups, `chown`) are answered by `identity.rs`;
+//! - inside the handler only syscalls every Android allows are issued: newer ones are probed
+//!   at start-up (`path::probe`) or emulated with older ones.
 
 use syscall_abi::consts::*;
 use syscall_abi::{self as sys, nr, syscall6, Errno};
@@ -19,8 +22,10 @@ use syscall_abi::{self as sys, nr, syscall6, Errno};
 use super::arch;
 use super::config;
 use super::filter::TRAP_MARK;
+use super::identity::{self, Call};
 use super::path::{
-    fd_link, have_faccessat2, have_openat2, open_in_root, place, to_guest, PathBuf, Place, PATH_MAX,
+    fd_link, have, have_faccessat2, have_openat2, open_in_root, place, resolve, to_guest, At,
+    Feature, PathBuf, Place, PATH_MAX,
 };
 
 const SA_SIGINFO: usize = 4;
@@ -98,46 +103,60 @@ unsafe fn dispatch(number: usize, a: [usize; 6], ctx: *mut u8) -> isize {
     unsafe {
         #[cfg(target_arch = "x86_64")]
         {
-            match number {
-                nr::OPEN => return open_at(AT_FDCWD as isize as usize, a[0], a[1], a[2], a),
-                nr::CREAT => {
-                    return open_at(
-                        AT_FDCWD as isize as usize,
-                        a[0],
-                        (O_CREAT | 0o1 | 0o1000) as usize,
-                        a[1],
-                        a,
-                    )
-                }
-                nr::STAT => return stat_at(AT_FDCWD as isize as usize, a[0], a[1], 0, number, a),
-                nr::LSTAT => {
-                    return stat_at(
-                        AT_FDCWD as isize as usize,
-                        a[0],
-                        a[1],
-                        AT_SYMLINK_NOFOLLOW as usize,
-                        number,
-                        a,
-                    )
-                }
-                nr::ACCESS => return access_at(a[0], a[1], 0, number, a),
-                nr::READLINK => return readlink_at(a[0], a[1], a[2], number, a),
-                nr::MKDIR
-                | nr::RMDIR
-                | nr::UNLINK
-                | nr::CHMOD
-                | nr::CHOWN
-                | nr::LCHOWN
-                | nr::MKNOD => return refuse_absolute(number, a, &[0]),
-                nr::LINK | nr::RENAME => return refuse_absolute(number, a, &[0, 1]),
-                nr::SYMLINK => return refuse_absolute(number, a, &[1]),
-                _ => {}
+            const CWD: usize = AT_FDCWD as isize as usize;
+            // The legacy x86_64 path calls, expressed as their *at forms.
+            let nofollow = AT_SYMLINK_NOFOLLOW as usize;
+            let r = match number {
+                nr::OPEN => Some(open_at(CWD, a[0], a[1], a[2])),
+                nr::CREAT => Some(open_at(
+                    CWD,
+                    a[0],
+                    (O_CREAT | O_WRONLY | 0o1000) as usize,
+                    a[1],
+                )),
+                nr::STAT => Some(stat_at(a[0], a[1], 0, [CWD, a[0], a[1], 0, 0, 0])),
+                nr::LSTAT => Some(stat_at(
+                    a[0],
+                    a[1],
+                    nofollow,
+                    [CWD, a[0], a[1], nofollow, 0, 0],
+                )),
+                nr::ACCESS => Some(access_at(
+                    a[0],
+                    a[1],
+                    0,
+                    nr::FACCESSAT,
+                    [CWD, a[0], a[1], 0, 0, 0],
+                )),
+                nr::READLINK => Some(readlink_at(
+                    a[0],
+                    a[1],
+                    a[2],
+                    nr::READLINKAT,
+                    [CWD, a[0], a[1], a[2], 0, 0],
+                )),
+                nr::MKDIR => Some(mkdirat([CWD, a[0], a[1], 0, 0, 0])),
+                nr::RMDIR => Some(unlinkat([CWD, a[0], AT_REMOVEDIR as usize, 0, 0, 0])),
+                nr::UNLINK => Some(unlinkat([CWD, a[0], 0, 0, 0, 0])),
+                nr::CHMOD => Some(fchmodat([CWD, a[0], a[1], 0, 0, 0], false)),
+                nr::CHOWN | nr::LCHOWN => Some(0), // ownership is faked (see identity.rs)
+                nr::MKNOD => Some(mknodat([CWD, a[0], a[1], a[2], 0, 0])),
+                nr::LINK => Some(linkat([CWD, a[0], CWD, a[1], 0, 0])),
+                nr::SYMLINK => Some(symlinkat([a[0], CWD, a[1], 0, 0, 0])),
+                nr::RENAME => Some(renameat([CWD, a[0], CWD, a[1], 0, 0])),
+                _ => None,
+            };
+            if let Some(r) = r {
+                return r;
             }
         }
+        if let Some(call) = identity_call(number) {
+            return identity::answer(call, a);
+        }
         match number {
-            nr::OPENAT => open_at(a[0], a[1], a[2], a[3], a),
+            nr::OPENAT => open_at(a[0], a[1], a[2], a[3]),
             nr::OPENAT2 => openat2_guest(a),
-            nr::NEWFSTATAT => stat_at(a[0], a[1], a[2], a[3], number, a),
+            nr::NEWFSTATAT => stat_at(a[1], a[2], a[3], a),
             nr::STATX => statx_at(a),
             nr::FACCESSAT => access_at(a[1], a[2], 0, number, a),
             nr::FACCESSAT2 => access_at(a[1], a[2], a[3], number, a),
@@ -147,19 +166,43 @@ unsafe fn dispatch(number: usize, a: [usize; 6], ctx: *mut u8) -> isize {
             nr::GETCWD => getcwd(a[0], a[1]),
             nr::RT_SIGACTION => sigaction(a),
             nr::RT_SIGPROCMASK => sigprocmask(a),
-            nr::TRUNCATE => refuse_absolute(number, a, &[0]),
-            nr::MKDIRAT
-            | nr::MKNODAT
-            | nr::FCHOWNAT
-            | nr::UNLINKAT
-            | nr::FCHMODAT
-            | nr::FCHMODAT2
-            | nr::UTIMENSAT => refuse_absolute(number, a, &[1]),
-            nr::RENAMEAT | nr::RENAMEAT2 | nr::LINKAT => refuse_absolute(number, a, &[1, 3]),
-            nr::SYMLINKAT => refuse_absolute(number, a, &[2]),
+            nr::TRUNCATE => truncate(a),
+            nr::MKDIRAT => mkdirat(a),
+            nr::MKNODAT => mknodat(a),
+            nr::UNLINKAT => unlinkat(a),
+            nr::FCHMODAT => fchmodat(a, false),
+            nr::FCHMODAT2 => fchmodat(a, true),
+            nr::FCHOWNAT | nr::FCHOWN => 0, // ownership is faked (see identity.rs)
+            nr::UTIMENSAT => utimensat(a),
+            nr::RENAMEAT => renameat(a),
+            nr::RENAMEAT2 => renameat(a),
+            nr::LINKAT => linkat(a),
+            nr::SYMLINKAT => symlinkat(a),
             _ => pass(number, a),
         }
     }
+}
+
+fn identity_call(number: usize) -> Option<Call> {
+    Some(match number {
+        nr::GETUID => Call::GetUid,
+        nr::GETEUID => Call::GetEuid,
+        nr::GETGID => Call::GetGid,
+        nr::GETEGID => Call::GetEgid,
+        nr::GETRESUID => Call::GetRes { gid: false },
+        nr::GETRESGID => Call::GetRes { gid: true },
+        nr::SETUID => Call::SetId { gid: false },
+        nr::SETGID => Call::SetId { gid: true },
+        nr::SETREUID => Call::SetReId { gid: false },
+        nr::SETREGID => Call::SetReId { gid: true },
+        nr::SETRESUID => Call::SetResId { gid: false },
+        nr::SETRESGID => Call::SetResId { gid: true },
+        nr::SETFSUID => Call::SetFsId { gid: false },
+        nr::SETFSGID => Call::SetFsId { gid: true },
+        nr::GETGROUPS => Call::GetGroups,
+        nr::SETGROUPS => Call::SetGroups,
+        _ => return None,
+    })
 }
 
 /// Reads the guest path at `ptr` and says where it points; `None` means "pass through".
@@ -173,7 +216,7 @@ unsafe fn rooted(ptr: usize) -> Result<Option<PathBuf>, Errno> {
     })
 }
 
-unsafe fn open_at(dirfd: usize, ptr: usize, flags: usize, mode: usize, a: [usize; 6]) -> isize {
+unsafe fn open_at(dirfd: usize, ptr: usize, flags: usize, mode: usize) -> isize {
     // SAFETY: the guest passed this pointer as a path argument of the trapped call.
     match unsafe { rooted(ptr) } {
         Ok(Some(p)) => match open_in_root(config().root_fd, p.as_cstr(), flags as u32, mode as u32)
@@ -184,10 +227,7 @@ unsafe fn open_at(dirfd: usize, ptr: usize, flags: usize, mode: usize, a: [usize
         // Relative or host: openat itself, preserving the guest's dirfd.
         // SAFETY: the guest's own openat, with its own arguments.
         Ok(None) => unsafe { syscall6(nr::OPENAT, dirfd, ptr, flags, mode, 0, 0) },
-        Err(e) => {
-            let _ = a;
-            err(e)
-        }
+        Err(e) => err(e),
     }
 }
 
@@ -259,20 +299,13 @@ unsafe fn with_opath(
 
 const EMPTY: &[u8; 1] = b"\0";
 
-unsafe fn stat_at(
-    _dirfd: usize,
-    ptr: usize,
-    buf: usize,
-    flags: usize,
-    number: usize,
-    a: [usize; 6],
-) -> isize {
+/// `newfstatat` semantics; `a` is the call as `newfstatat(dirfd, path, buf, flags)`.
+unsafe fn stat_at(ptr: usize, buf: usize, flags: usize, a: [usize; 6]) -> isize {
     let nofollow = flags & AT_SYMLINK_NOFOLLOW as usize != 0;
     let rest = flags & !((AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) as usize);
-    // SAFETY: the guest passed these pointers as arguments of the trapped call; the syscall reads or
-    // writes them exactly as the guest's own call would.
+    // SAFETY: the guest passed these pointers as arguments of the trapped call.
     unsafe {
-        with_opath(ptr, nofollow, number, a, |fd| {
+        with_opath(ptr, nofollow, nr::NEWFSTATAT, a, |fd| {
             syscall6(
                 nr::NEWFSTATAT,
                 fd as usize,
@@ -287,6 +320,9 @@ unsafe fn stat_at(
 }
 
 unsafe fn statx_at(a: [usize; 6]) -> isize {
+    if !have(Feature::Statx) {
+        return err(Errno::ENOSYS); // glibc falls back to newfstatat
+    }
     let flags = a[2];
     let nofollow = flags & AT_SYMLINK_NOFOLLOW as usize != 0;
     let rest = flags & !((AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) as usize);
@@ -351,20 +387,16 @@ unsafe fn readlink_at(ptr: usize, buf: usize, size: usize, number: usize, a: [us
         if p.bytes() == b"/proc/self/exe" {
             return copy_out(config().exe.bytes(), buf, size, false);
         }
+        if place(p.bytes()) != Place::Root {
+            return pass(number, a);
+        }
     }
-    // SAFETY: the guest passed these pointers as arguments of the trapped call; the syscall reads or
-    // writes them exactly as the guest's own call would.
+    // Resolve the parent and read the link by name: a non-link then answers EINVAL, as
+    // glibc's realpath expects (an empty name on an O_PATH descriptor answers ENOENT).
+    // SAFETY: the guest passed these pointers as arguments of the trapped call.
     unsafe {
-        with_opath(ptr, true, number, a, |fd| {
-            syscall6(
-                nr::READLINKAT,
-                fd as usize,
-                EMPTY.as_ptr() as usize,
-                buf,
-                size,
-                0,
-                0,
-            )
+        one(AT_FDCWD as isize as usize, ptr, false, |d, n| {
+            sys6(nr::READLINKAT, [d, n, buf, size, 0, 0])
         })
     }
 }
@@ -471,25 +503,255 @@ unsafe fn sigprocmask(a: [usize; 6]) -> isize {
     }
 }
 
-unsafe fn refuse_absolute(number: usize, a: [usize; 6], path_args: &[usize]) -> isize {
-    for &i in path_args {
-        if a[i] == 0 {
-            continue; // utimensat(fd, NULL, ...) acts on the descriptor
-        }
+// ---------------------------------------------------------------- filesystem changes
+
+/// One side of a path argument: a directory descriptor and a name pointer for an `*at`
+/// call. Absolute guest paths are resolved inside the rootfs (the walk owns `at`);
+/// relative ones keep the guest's own descriptor and string.
+struct Side {
+    dir: usize,
+    /// The guest's own string (relative side); a resolved side names `at`'s buffer instead.
+    guest_name: usize,
+    at: Option<At>,
+}
+
+impl Side {
+    unsafe fn new(dirfd: usize, ptr: usize, follow: bool) -> Result<Side, Errno> {
         // SAFETY: the guest passed this pointer as a path argument of the trapped call.
-        match unsafe { rooted(a[i]) } {
-            Ok(Some(_)) => return err(Errno::EROFS),
-            Ok(None) => {}
-            Err(e) => return err(e),
+        match unsafe { rooted(ptr) }? {
+            Some(p) => {
+                let at = resolve(config().root_fd, p.bytes(), follow)?;
+                Ok(Side {
+                    dir: at.dir as usize,
+                    guest_name: 0,
+                    at: Some(at),
+                })
+            }
+            None => Ok(Side {
+                dir: dirfd,
+                guest_name: ptr,
+                at: None,
+            }),
         }
     }
-    pass(number, a)
+
+    /// Read after `Side` has settled in place: the name lives inside `at`.
+    fn name(&self) -> usize {
+        self.at.as_ref().map_or(self.guest_name, At::name_ptr)
+    }
+
+    fn done(self) {
+        if let Some(at) = self.at {
+            at.release();
+        }
+    }
+}
+
+/// Resolves one path argument and runs `op(dirfd, name)`.
+unsafe fn one(
+    dirfd: usize,
+    ptr: usize,
+    follow: bool,
+    op: impl FnOnce(usize, usize) -> isize,
+) -> isize {
+    // SAFETY: forwarded.
+    match unsafe { Side::new(dirfd, ptr, follow) } {
+        Ok(side) => {
+            let r = op(side.dir, side.name());
+            side.done();
+            r
+        }
+        Err(e) => err(e),
+    }
+}
+
+/// Resolves two path arguments and runs `op(dir1, name1, dir2, name2)`.
+unsafe fn two(
+    d1: usize,
+    p1: usize,
+    follow1: bool,
+    d2: usize,
+    p2: usize,
+    op: impl FnOnce(usize, usize, usize, usize) -> isize,
+) -> isize {
+    // SAFETY: forwarded.
+    let first = match unsafe { Side::new(d1, p1, follow1) } {
+        Ok(s) => s,
+        Err(e) => return err(e),
+    };
+    // SAFETY: forwarded.
+    let second = match unsafe { Side::new(d2, p2, false) } {
+        Ok(s) => s,
+        Err(e) => {
+            first.done();
+            return err(e);
+        }
+    };
+    let r = op(first.dir, first.name(), second.dir, second.name());
+    first.done();
+    second.done();
+    r
+}
+
+fn sys6(n: usize, a: [usize; 6]) -> isize {
+    // SAFETY: arguments assembled by the callers below from the guest's call, with paths
+    // replaced by a directory descriptor and name we own.
+    unsafe { syscall6(n, a[0], a[1], a[2], a[3], a[4], a[5]) }
+}
+
+unsafe fn mkdirat(a: [usize; 6]) -> isize {
+    // SAFETY: the guest passed these pointers as arguments of the trapped call; `one`/`two`
+    // resolve them and pass our own descriptor and name to the kernel.
+    unsafe {
+        one(a[0], a[1], false, |d, n| {
+            sys6(nr::MKDIRAT, [d, n, a[2], 0, 0, 0])
+        })
+    }
+}
+
+unsafe fn mknodat(a: [usize; 6]) -> isize {
+    // SAFETY: the guest passed these pointers as arguments of the trapped call; `one`/`two`
+    // resolve them and pass our own descriptor and name to the kernel.
+    unsafe {
+        one(a[0], a[1], false, |d, n| {
+            sys6(nr::MKNODAT, [d, n, a[2], a[3], 0, 0])
+        })
+    }
+}
+
+unsafe fn unlinkat(a: [usize; 6]) -> isize {
+    // SAFETY: the guest passed these pointers as arguments of the trapped call; `one`/`two`
+    // resolve them and pass our own descriptor and name to the kernel.
+    unsafe {
+        one(a[0], a[1], false, |d, n| {
+            sys6(nr::UNLINKAT, [d, n, a[2], 0, 0, 0])
+        })
+    }
+}
+
+/// `fchmodat` (follows links) and `fchmodat2` (Linux 6.6, flags), both through the old
+/// `fchmodat` after our own resolution, so the handler never issues a syscall Android may
+/// refuse. Linux cannot change a symlink's mode: `AT_SYMLINK_NOFOLLOW` on one is EOPNOTSUPP.
+unsafe fn fchmodat(a: [usize; 6], with_flags: bool) -> isize {
+    let nofollow = with_flags && a[3] & AT_SYMLINK_NOFOLLOW as usize != 0;
+    // SAFETY: the guest passed these pointers as arguments of the trapped call; `one`/`two`
+    // resolve them and pass our own descriptor and name to the kernel.
+    unsafe {
+        one(a[0], a[1], !nofollow, |d, n| {
+            if nofollow {
+                let mut st = [0u8; 256];
+                let r = sys6(
+                    nr::NEWFSTATAT,
+                    [
+                        d,
+                        n,
+                        st.as_mut_ptr() as usize,
+                        AT_SYMLINK_NOFOLLOW as usize,
+                        0,
+                        0,
+                    ],
+                );
+                if r < 0 {
+                    return r;
+                }
+                if stat_is_symlink(&st) {
+                    return err(Errno::EOPNOTSUPP);
+                }
+            }
+            sys6(nr::FCHMODAT, [d, n, a[2], 0, 0, 0])
+        })
+    }
+}
+
+/// `st_mode` of a kernel `struct stat` (offset differs by architecture) is a symlink.
+fn stat_is_symlink(st: &[u8; 256]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    const MODE: usize = 24;
+    #[cfg(target_arch = "aarch64")]
+    const MODE: usize = 16;
+    let mode = u32::from_le_bytes([st[MODE], st[MODE + 1], st[MODE + 2], st[MODE + 3]]);
+    mode & 0o170000 == 0o120000
+}
+
+unsafe fn utimensat(a: [usize; 6]) -> isize {
+    if a[1] == 0 {
+        return pass(nr::UTIMENSAT, a); // utimensat(fd, NULL, ...) acts on the descriptor
+    }
+    let follow = a[3] & AT_SYMLINK_NOFOLLOW as usize == 0;
+    // SAFETY: the guest passed these pointers as arguments of the trapped call; `one`/`two`
+    // resolve them and pass our own descriptor and name to the kernel.
+    unsafe {
+        one(a[0], a[1], follow, |d, n| {
+            sys6(nr::UTIMENSAT, [d, n, a[2], a[3], 0, 0])
+        })
+    }
+}
+
+unsafe fn truncate(a: [usize; 6]) -> isize {
+    // SAFETY: the guest passed this pointer as a path argument of the trapped call.
+    match unsafe { rooted(a[0]) } {
+        Ok(Some(p)) => match open_in_root(config().root_fd, p.as_cstr(), O_WRONLY | O_CLOEXEC, 0) {
+            Ok(fd) => {
+                let r = sys6(nr::FTRUNCATE, [fd as usize, a[1], 0, 0, 0, 0]);
+                let _ = sys::close(fd);
+                r
+            }
+            Err(e) => err(e),
+        },
+        Ok(None) => pass(nr::TRUNCATE, a),
+        Err(e) => err(e),
+    }
+}
+
+/// `renameat` and `renameat2` (flags in a[4]); flags need renameat2, used only where the
+/// start-up probe found it allowed.
+unsafe fn renameat(a: [usize; 6]) -> isize {
+    let flags = a[4];
+    if flags != 0 && !have(Feature::Renameat2) {
+        return err(Errno::EINVAL);
+    }
+    // SAFETY: the guest passed these pointers as arguments of the trapped call; `one`/`two`
+    // resolve them and pass our own descriptor and name to the kernel.
+    unsafe {
+        two(a[0], a[1], false, a[2], a[3], |d1, n1, d2, n2| {
+            if flags == 0 {
+                sys6(RENAMEAT, [d1, n1, d2, n2, 0, 0])
+            } else {
+                sys6(nr::RENAMEAT2, [d1, n1, d2, n2, flags, 0])
+            }
+        })
+    }
+}
+
+/// x86_64 and aarch64 both have plain renameat (aarch64 through the generic table).
+const RENAMEAT: usize = nr::RENAMEAT;
+
+unsafe fn linkat(a: [usize; 6]) -> isize {
+    let follow = a[4] & AT_SYMLINK_FOLLOW as usize != 0;
+    // SAFETY: the guest passed these pointers as arguments of the trapped call; `one`/`two`
+    // resolve them and pass our own descriptor and name to the kernel.
+    unsafe {
+        two(a[0], a[1], follow, a[2], a[3], |d1, n1, d2, n2| {
+            sys6(nr::LINKAT, [d1, n1, d2, n2, 0, 0])
+        })
+    }
+}
+
+/// The link's location is translated; its target is stored exactly as the guest wrote it.
+unsafe fn symlinkat(a: [usize; 6]) -> isize {
+    // SAFETY: the guest passed these pointers as arguments of the trapped call; `one`/`two`
+    // resolve them and pass our own descriptor and name to the kernel.
+    unsafe {
+        one(a[1], a[2], false, |d, n| {
+            sys6(nr::SYMLINKAT, [a[0], d, n, 0, 0, 0])
+        })
+    }
 }
 
 // ---------------------------------------------------------------- execve
 
 /// Re-enters the loader for the new program:
-/// `loader --root <root> --tramp <hex> <program> [interp-arg] [script] argv[1..]`.
+/// `loader --root <root> --tramp <hex> --ids <ids> <program> [interp-arg] [script] argv[1..]`.
 unsafe fn execve(a: [usize; 6], ctx: *mut u8) -> isize {
     let c = config();
     // SAFETY: the guest passed this pointer as a path argument of the trapped call.
@@ -532,6 +794,8 @@ unsafe fn execve(a: [usize; 6], ctx: *mut u8) -> isize {
 
     let mut hex = [0u8; 19];
     let hex = format_hex(c.trampoline, &mut hex);
+    let mut ids = [0u8; 72];
+    let ids = identity::encode(&mut ids);
 
     // Count the guest's argv (skipping argv[0], which the program path replaces).
     let argv = a[1] as *const usize;
@@ -549,7 +813,7 @@ unsafe fn execve(a: [usize; 6], ctx: *mut u8) -> isize {
     } else {
         1
     };
-    let slots = 5 + extra + argc.saturating_sub(1) + 1;
+    let slots = 7 + extra + argc.saturating_sub(1) + 1;
     let bytes = (slots * 8 + 4095) & !4095;
     // SAFETY: a fresh private mapping for the new argv; released if execve fails.
     let block = match unsafe {
@@ -580,6 +844,8 @@ unsafe fn execve(a: [usize; 6], ctx: *mut u8) -> isize {
     // writes them exactly as the guest's own call would.
     put(c"--tramp".as_ptr() as usize);
     put(hex.as_ptr() as usize);
+    put(c"--ids".as_ptr() as usize);
+    put(ids.as_ptr() as usize);
     if script {
         put(interp.as_ptr());
         if !interp_arg.bytes().is_empty() {

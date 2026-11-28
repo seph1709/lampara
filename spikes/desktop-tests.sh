@@ -64,7 +64,19 @@ runtime_checks() {
   check "[$mode] runtime: '..' cannot climb out" 0 "PRETTY_NAME" "${G[@]}" /usr/bin/cat /../../../../etc/os-release
   rm -f "$RFS/.t-escape" "$RFS/.t-loop"
   check "[$mode] runtime: dpkg reads its database"           0   "coreutils"         "${G[@]}" /usr/bin/dpkg -l coreutils
-  check "[$mode] runtime: absolute-path writes fail closed"  1   "Read-only file system" "${G[@]}" /usr/bin/rm /etc/hostname
+  check "[$mode] runtime: file changes stay in the rootfs" 0 "hi /tmp/.t-l/c/b/f 600" "${G[@]}" /bin/bash -c 'rm -rf /tmp/.t-l; mkdir -p /tmp/.t-l/a/b && echo hi > /tmp/.t-l/a/b/f && mv /tmp/.t-l/a /tmp/.t-l/c && ln -s /tmp/.t-l/c/b/f /tmp/.t-l/l && chmod 600 /tmp/.t-l/c/b/f && echo $(cat /tmp/.t-l/l) $(readlink /tmp/.t-l/l) $(stat -c %a /tmp/.t-l/c/b/f) && rm -r /tmp/.t-l && [ ! -e /tmp/.t-l ] && echo gone'
+  check "[$mode] runtime: host /tmp untouched by guest writes" 1 "" test -e /tmp/.t-l
+  check "[$mode] runtime: realpath through readlink (EINVAL on non-links)" 0 "/var/lib/dpkg/status /usr/bin/mawk" "${G[@]}" /bin/bash -c 'echo $(readlink -f /var/lib/dpkg/status /usr/bin/awk)'
+  check "[$mode] runtime: guests start as root" 0 "uid=0(root) gid=0(root)" "${G[@]}" /usr/bin/id
+  check "[$mode] runtime: setuid in a child, parent stays root" 0 "child=1000 parent=0" "${G[@]}" /bin/bash -c 'echo child=$(LC_ALL=C perl -e "\$< = \$> = 1000; print \$<") parent=$(id -u)'
+  check "[$mode] runtime: su switches user (setgroups/setgid/setuid)" 0 "uid=65534(nobody)" "${G[@]}" /usr/bin/su -s /bin/sh nobody -c id
+  check "[$mode] runtime: no descriptor leaks (2000 lookups)" 0 "fds-ok" "${G[@]}" /bin/bash -c 'for i in $(seq 2000); do [ -e /usr/lib/x86_64-linux-gnu/libc.so.6 ]; done; n=$(ls /proc/$$/fd | wc -l); [ $n -lt 20 ] && echo fds-ok || echo leaked=$n'
+  check "[$mode] runtime: chown accepted (ownership faked)" 0 "rc=0" "${G[@]}" /bin/bash -c 'touch /tmp/.t-o && chown 1234:5678 /tmp/.t-o; echo rc=$?; rm -f /tmp/.t-o'
+  if [[ "${LAMPARA_NET_TESTS:-0}" == 1 ]]; then
+    check "[$mode] runtime: apt-get update (network)" 0 "Reading package lists" "${G[@]}" /usr/bin/apt-get update
+    check "[$mode] runtime: apt-get install --reinstall hello" 0 "Setting up hello" "${G[@]}" /usr/bin/env DEBIAN_FRONTEND=noninteractive apt-get install -y --reinstall --no-install-recommends hello
+    check "[$mode] runtime: Ubuntu hello runs" 0 "Hello, world!" "${G[@]}" /usr/bin/hello
+  fi
 }
 runtime_checks fast     "$L" --root "$RFS"
 runtime_checks fallback env LAMPARA_NO_OPENAT2=1 "$L" --root "$RFS"

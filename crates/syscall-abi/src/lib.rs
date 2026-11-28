@@ -37,6 +37,7 @@ impl Errno {
     pub const EROFS: Errno = Errno(30);
     pub const E2BIG: Errno = Errno(7);
     pub const ELOOP: Errno = Errno(40);
+    pub const EOPNOTSUPP: Errno = Errno(95);
 }
 
 #[inline(always)]

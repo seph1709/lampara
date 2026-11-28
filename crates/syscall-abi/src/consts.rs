@@ -13,6 +13,9 @@ pub const O_TMPFILE_BASE: u32 = 0o20_000_000;
 
 pub const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
 pub const AT_EMPTY_PATH: u32 = 0x1000;
+pub const AT_REMOVEDIR: u32 = 0x200;
+pub const AT_SYMLINK_FOLLOW: u32 = 0x400;
+pub const O_WRONLY: u32 = 1;
 
 pub const F_DUPFD_CLOEXEC: u32 = 1030;
 

@@ -73,6 +73,24 @@ pub mod nr {
     pub const OPENAT2: usize = 437;
     pub const FACCESSAT2: usize = 439;
     pub const FCHMODAT2: usize = 452;
+    pub const FCHOWN: usize = 93;
+    pub const FTRUNCATE: usize = 77;
+    pub const GETUID: usize = 102;
+    pub const GETGID: usize = 104;
+    pub const SETUID: usize = 105;
+    pub const SETGID: usize = 106;
+    pub const GETEUID: usize = 107;
+    pub const GETEGID: usize = 108;
+    pub const SETREUID: usize = 113;
+    pub const SETREGID: usize = 114;
+    pub const GETGROUPS: usize = 115;
+    pub const SETGROUPS: usize = 116;
+    pub const SETRESUID: usize = 117;
+    pub const GETRESUID: usize = 118;
+    pub const SETRESGID: usize = 119;
+    pub const GETRESGID: usize = 120;
+    pub const SETFSUID: usize = 122;
+    pub const SETFSGID: usize = 123;
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -116,6 +134,24 @@ pub mod nr {
     pub const OPENAT2: usize = 437;
     pub const FACCESSAT2: usize = 439;
     pub const FCHMODAT2: usize = 452;
+    pub const FCHOWN: usize = 55;
+    pub const FTRUNCATE: usize = 46;
+    pub const SETREGID: usize = 143;
+    pub const SETGID: usize = 144;
+    pub const SETREUID: usize = 145;
+    pub const SETUID: usize = 146;
+    pub const SETRESUID: usize = 147;
+    pub const GETRESUID: usize = 148;
+    pub const SETRESGID: usize = 149;
+    pub const GETRESGID: usize = 150;
+    pub const SETFSUID: usize = 151;
+    pub const SETFSGID: usize = 152;
+    pub const GETGROUPS: usize = 158;
+    pub const SETGROUPS: usize = 159;
+    pub const GETUID: usize = 174;
+    pub const GETEUID: usize = 175;
+    pub const GETGID: usize = 176;
+    pub const GETEGID: usize = 177;
 }
 
 /// Address of the session's syscall trampoline (`syscall; ret`), or 0 before it exists.
