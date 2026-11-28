@@ -30,7 +30,27 @@ mod imp {
         "mov eax, 15", // rt_sigreturn (never trapped by the filter)
         "syscall",
         "ud2",
+        // lampara_on_stack(a, b, c, f, top): calls f(a, b, c) with the stack at `top`
+        // (16-byte aligned), then returns on the original stack.
+        ".globl lampara_on_stack",
+        ".type lampara_on_stack, @function",
+        "lampara_on_stack:",
+        "push rbp",
+        "mov rbp, rsp",
+        "mov rsp, r8",
+        "call rcx",
+        "mov rsp, rbp",
+        "pop rbp",
+        "ret",
     );
+
+    #[inline(always)]
+    pub fn sp() -> usize {
+        let v: usize;
+        // SAFETY: reads the stack pointer.
+        unsafe { core::arch::asm!("mov {}, rsp", out(reg) v, options(nomem, nostack)) };
+        v
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -51,13 +71,43 @@ mod imp {
         "mov x8, #139", // rt_sigreturn (never trapped by the filter)
         "svc #0",
         "brk #0",
+        // lampara_on_stack(a, b, c, f, top): calls f(a, b, c) with the stack at `top`
+        // (16-byte aligned), then returns on the original stack.
+        ".globl lampara_on_stack",
+        ".type lampara_on_stack, %function",
+        "lampara_on_stack:",
+        "stp x29, x30, [sp, #-16]!",
+        "mov x29, sp",
+        "mov sp, x4",
+        "blr x3",
+        "mov sp, x29",
+        "ldp x29, x30, [sp], #16",
+        "ret",
     );
+
+    #[inline(always)]
+    pub fn sp() -> usize {
+        let v: usize;
+        // SAFETY: reads the stack pointer.
+        unsafe { core::arch::asm!("mov {}, sp", out(reg) v, options(nomem, nostack)) };
+        v
+    }
 }
 
-pub use imp::AUDIT_ARCH;
+pub use imp::{sp, AUDIT_ARCH};
 
 extern "C" {
     fn lampara_sigreturn();
+    fn lampara_on_stack(a: usize, b: usize, c: usize, f: extern "C" fn(usize, usize, usize), top: usize);
+}
+
+/// Calls `f(a, b, c)` on the stack whose top is `top` (16-byte aligned).
+///
+/// # Safety
+/// `top` must be the top of a writable stack large enough for `f`, used by nothing else.
+pub unsafe fn on_stack(f: extern "C" fn(usize, usize, usize), a: usize, b: usize, c: usize, top: usize) {
+    // SAFETY: see contract.
+    unsafe { lampara_on_stack(a, b, c, f, top & !15) }
 }
 
 /// Address of the `sa_restorer` that returns from the `SIGSYS` handler.
