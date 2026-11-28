@@ -27,6 +27,7 @@ use super::path::{
     fd_link, have, have_faccessat2, have_openat2, open_in_root, place, resolve, to_guest, At,
     Feature, PathBuf, Place, PATH_MAX,
 };
+use super::procfs;
 
 const SA_SIGINFO: usize = 4;
 const SA_RESTORER: usize = 0x0400_0000;
@@ -286,16 +287,40 @@ unsafe fn rooted(ptr: usize) -> Result<Option<PathBuf>, Errno> {
 
 unsafe fn open_at(dirfd: usize, ptr: usize, flags: usize, mode: usize) -> isize {
     // SAFETY: the guest passed this pointer as a path argument of the trapped call.
-    match unsafe { rooted(ptr) } {
-        Ok(Some(p)) => match open_in_root(config().root_fd, p.as_cstr(), flags as u32, mode as u32)
+    let p = match unsafe { PathBuf::from_guest(ptr) } {
+        Ok(p) => p,
+        Err(e) => return err(e),
+    };
+    match place(p.bytes()) {
+        Place::Root => match open_in_root(config().root_fd, p.as_cstr(), flags as u32, mode as u32)
         {
             Ok(fd) => fd as isize,
             Err(e) => err(e),
         },
-        // Relative or host: openat itself, preserving the guest's dirfd.
-        // SAFETY: the guest's own openat, with its own arguments.
-        Ok(None) => unsafe { syscall6(nr::OPENAT, dirfd, ptr, flags, mode, 0, 0) },
-        Err(e) => err(e),
+        place => {
+            // Relative or host: openat itself, preserving the guest's dirfd.
+            let shim = if place == Place::Host {
+                procfs::shim_for(p.bytes())
+            } else {
+                None
+            };
+            if let Some(shim) = shim {
+                if procfs::forced() {
+                    return procfs::open(config().root_fd, shim, flags as u32)
+                        .map_or_else(err, |fd| fd as isize);
+                }
+            }
+            // SAFETY: the guest's own openat, with its own arguments.
+            let r = unsafe { syscall6(nr::OPENAT, dirfd, ptr, flags, mode, 0, 0) };
+            match shim {
+                // Android refused a /proc file Linux tools read: stand in for it (procfs.rs).
+                Some(shim) if r == err(Errno::EACCES) || r == err(Errno::EPERM) => {
+                    procfs::open(config().root_fd, shim, flags as u32)
+                        .map_or_else(err, |fd| fd as isize)
+                }
+                _ => r,
+            }
+        }
     }
 }
 

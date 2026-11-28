@@ -16,6 +16,12 @@ macro_rules! same {
 
 #[cfg(target_arch = "x86_64")]
 same! {
+    LSEEK = SYS_lseek,
+    GETPID = SYS_getpid,
+    UNAME = SYS_uname,
+    SYSINFO = SYS_sysinfo,
+    SCHED_GETAFFINITY = SYS_sched_getaffinity,
+    CLOCK_GETTIME = SYS_clock_gettime,
     STATFS = SYS_statfs,
     FSTATFS = SYS_fstatfs,
     CONNECT = SYS_connect,
@@ -122,6 +128,12 @@ same! {
 
 #[cfg(target_arch = "aarch64")]
 same! {
+    LSEEK = SYS_lseek,
+    GETPID = SYS_getpid,
+    UNAME = SYS_uname,
+    SYSINFO = SYS_sysinfo,
+    SCHED_GETAFFINITY = SYS_sched_getaffinity,
+    CLOCK_GETTIME = SYS_clock_gettime,
     UMOUNT2 = SYS_umount2,
     MOUNT = SYS_mount,
     PIVOT_ROOT = SYS_pivot_root,

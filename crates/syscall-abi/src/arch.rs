@@ -74,6 +74,12 @@ pub mod nr {
     pub const FACCESSAT2: usize = 439;
     pub const FCHMODAT2: usize = 452;
     pub const FCHOWN: usize = 93;
+    pub const LSEEK: usize = 8;
+    pub const GETPID: usize = 39;
+    pub const UNAME: usize = 63;
+    pub const SYSINFO: usize = 99;
+    pub const SCHED_GETAFFINITY: usize = 204;
+    pub const CLOCK_GETTIME: usize = 228;
     pub const CONNECT: usize = 42;
     pub const BIND: usize = 49;
     pub const UTIME: usize = 132;
@@ -165,6 +171,12 @@ pub mod nr {
     pub const FACCESSAT2: usize = 439;
     pub const FCHMODAT2: usize = 452;
     pub const FCHOWN: usize = 55;
+    pub const LSEEK: usize = 62;
+    pub const CLOCK_GETTIME: usize = 113;
+    pub const SCHED_GETAFFINITY: usize = 123;
+    pub const UNAME: usize = 160;
+    pub const GETPID: usize = 172;
+    pub const SYSINFO: usize = 179;
     pub const UMOUNT2: usize = 39;
     pub const MOUNT: usize = 40;
     pub const PIVOT_ROOT: usize = 41;

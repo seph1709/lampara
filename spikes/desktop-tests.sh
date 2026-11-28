@@ -84,6 +84,8 @@ runtime_checks() {
   check "[$mode] runtime: hard link (a copy where Android refuses links)" 0 "linked-ok" "${G[@]}" /bin/bash -c 'rm -f /tmp/.t-hl; ln /etc/os-release /tmp/.t-hl && cmp -s /etc/os-release /tmp/.t-hl && echo linked-ok; rm -f /tmp/.t-hl'
   check "[$mode] runtime: renameat ignores leftovers in a fifth register" 0 "renameat-ok" "${G[@]}" /bin/bash -c 'echo x > /tmp/.t-ra && /tmp/.t-renameat /tmp/.t-ra /tmp/.t-rb && [ -e /tmp/.t-rb ] && rm -f /tmp/.t-rb'
   check "[$mode] runtime: every path syscall reaches the rootfs" 0 "all-paths-translated" "${G[@]}" /tmp/.t-paths /.lampara-only
+  check "[$mode] runtime: /proc shim stands in for refused files (uptime)" 0 "up " env LAMPARA_SHIM_PROC=1 "${G[@]}" /usr/bin/uptime -p
+  check "[$mode] runtime: /proc shim: loadavg, stat, version readable" 0 "shim-ok" env LAMPARA_SHIM_PROC=1 "${G[@]}" /bin/bash -c 'grep -q "^btime " /proc/stat && [ "$(wc -w < /proc/loadavg)" = 5 ] && grep -q "^Linux version" /proc/version && [ -z "$(ls /.lampara/run 2>/dev/null)" ] && echo shim-ok'
   check "[$mode] runtime: guests start as root" 0 "uid=0(root) gid=0(root)" "${G[@]}" /usr/bin/id
   check "[$mode] runtime: setuid in a child, parent stays root" 0 "child=1000 parent=0" "${G[@]}" /bin/bash -c 'echo child=$(LC_ALL=C perl -e "\$< = \$> = 1000; print \$<") parent=$(id -u)'
   check "[$mode] runtime: su switches user (setgroups/setgid/setuid)" 0 "uid=65534(nobody)" "${G[@]}" /usr/bin/su -s /bin/sh nobody -c id

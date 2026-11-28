@@ -33,6 +33,10 @@ try "su to another user" sh -c "su -s /bin/sh nobody -c id | grep -q nobody"
 try "pipes, subshells, 50 fork+exec" sh -c 'n=0; for i in $(seq 50); do /bin/true && n=$((n+1)); done; test $n = 50'
 try "threads (sort --parallel=4)" sh -c 'seq 100000 | sort -rn --parallel=4 | head -1 | grep -q 100000'
 try "Unix socket in the rootfs" sh -c "perl -MIO::Socket::UNIX -e 'my \$s=IO::Socket::UNIX->new(Local=>\"$D/sock\",Listen=>1) or die \$!; my \$c=IO::Socket::UNIX->new(Peer=>\"$D/sock\") or die \$!; print \"ok\"'"
+try "uptime (/proc/uptime, shimmed if Android refuses it)" uptime -p
+try "load average (/proc/loadavg)" sh -c "test \"\$(wc -w < /proc/loadavg)\" = 5"
+try "memory (free)" free -h
+try "processes (ps)" sh -c "ps -e | grep -q bash"
 try "DNS lookup" getent hosts ports.ubuntu.com
 try "apt package database consistent" apt-get check
 try "dpkg database readable" sh -c "dpkg -l coreutils | grep -q '^ii'"
