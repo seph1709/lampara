@@ -7,7 +7,8 @@
 
     <application
         android:label="Lampara spike"
-        android:extractNativeLibs="true">
+        android:extractNativeLibs="true"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
         <activity
             android:name=".UbuntuActivity"
             android:label="Lampara Ubuntu"

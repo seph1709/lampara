@@ -1,0 +1,137 @@
+package dev.lampara.spike;
+
+import android.content.Context;
+import android.view.MotionEvent;
+import android.view.View;
+import android.widget.ScrollView;
+
+/**
+ * The output's scroll view.
+ *
+ * <ul>
+ *   <li>Follows new output to the bottom by default.</li>
+ *   <li>A finger scrolling up pauses following, so text being read never moves; reaching the
+ *       bottom again (or {@link #follow()}) resumes it.</li>
+ *   <li>Two fingers dragging scroll four times as far, to move through long output quickly.</li>
+ * </ul>
+ */
+final class TerminalScroll extends ScrollView {
+    interface Listener {
+        void onFollowingChanged(boolean following);
+    }
+
+    private static final int FAST = 4;
+
+    private boolean following = true;
+    private boolean touching;
+    private float twoFingerY = Float.NaN;
+    /** A two-finger drag happened in this gesture. */
+    private boolean multi;
+    private Listener listener;
+
+    TerminalScroll(Context c) {
+        super(c);
+    }
+
+    void setListener(Listener l) {
+        listener = l;
+    }
+
+    boolean isFollowing() {
+        return following;
+    }
+
+    /** Jumps to the newest output and keeps following it. */
+    void follow() {
+        setFollowing(true);
+        toBottom();
+    }
+
+    /** Called after output is appended. */
+    void onContentAdded() {
+        if (following) post(this::followNow);
+    }
+
+    /** Deferred follow: re-checked when it runs, so a scroll-up made meanwhile wins. */
+    private void followNow() {
+        if (following) toBottom();
+    }
+
+    private void toBottom() {
+        View child = getChildAt(0);
+        if (child != null) scrollTo(0, Math.max(0, child.getBottom() - getHeight()));
+    }
+
+    private boolean atBottom() {
+        View child = getChildAt(0);
+        return child == null || child.getBottom() - (getHeight() + getScrollY()) < Theme.dp(getContext(), 24);
+    }
+
+    private void setFollowing(boolean f) {
+        if (f == following) return;
+        following = f;
+        if (listener != null) listener.onFollowingChanged(f);
+    }
+
+    @Override
+    protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+        super.onSizeChanged(w, h, oldw, oldh);
+        if (following) post(this::followNow); // the keyboard opening must not hide the newest line
+    }
+
+    @Override
+    protected void onScrollChanged(int l, int t, int oldl, int oldt) {
+        super.onScrollChanged(l, t, oldl, oldt);
+        if (atBottom()) setFollowing(true);
+        // Programmatic scrolls only ever go to the bottom; anything else is the reader.
+        else if (touching || t < oldt) setFollowing(false);
+    }
+
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent e) {
+        int a = e.getActionMasked();
+        if (a == MotionEvent.ACTION_DOWN) touching = true;
+        boolean handled = super.dispatchTouchEvent(e);
+        if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
+            touching = false;
+            multi = false;
+            twoFingerY = Float.NaN;
+        }
+        return handled;
+    }
+
+    @Override
+    public boolean onInterceptTouchEvent(MotionEvent e) {
+        if (e.getPointerCount() >= 2) return true; // two fingers: ours, for fast scrolling
+        return super.onInterceptTouchEvent(e);
+    }
+
+    @Override
+    public boolean onTouchEvent(MotionEvent e) {
+        if (e.getPointerCount() >= 2) {
+            multi = true;
+            int a = e.getActionMasked();
+            if (a == MotionEvent.ACTION_MOVE) {
+                float y = averageY(e);
+                // The event that made us intercept never reaches here; start from the first move.
+                if (!Float.isNaN(twoFingerY)) scrollBy(0, Math.round((twoFingerY - y) * FAST));
+                twoFingerY = y;
+            } else if (a == MotionEvent.ACTION_POINTER_DOWN || a == MotionEvent.ACTION_POINTER_UP) {
+                twoFingerY = Float.NaN; // finger set changed: re-anchor on the next move
+            }
+            return true;
+        }
+        if (multi) {
+            // Back to one finger after a two-finger drag: stay put until the hand lifts.
+            return true;
+        }
+        return super.onTouchEvent(e);
+    }
+
+    private static float averageY(MotionEvent e) {
+        float sum = 0;
+        int n = Math.min(2, e.getPointerCount());
+        for (int i = 0; i < n; i++) sum += e.getY(i);
+        return sum / n;
+    }
+}
