@@ -159,7 +159,7 @@ unsafe fn dispatch(number: usize, a: [usize; 6], ctx: *mut u8) -> isize {
                 nr::MKNOD => Some(mknodat([CWD, a[0], a[1], a[2], 0, 0])),
                 nr::LINK => Some(linkat([CWD, a[0], CWD, a[1], 0, 0])),
                 nr::SYMLINK => Some(symlinkat([a[0], CWD, a[1], 0, 0, 0])),
-                nr::RENAME => Some(renameat([CWD, a[0], CWD, a[1], 0, 0])),
+                nr::RENAME => Some(renameat([CWD, a[0], CWD, a[1], 0, 0], 0)),
                 _ => None,
             };
             if let Some(r) = r {
@@ -190,8 +190,10 @@ unsafe fn dispatch(number: usize, a: [usize; 6], ctx: *mut u8) -> isize {
             nr::FCHMODAT2 => fchmodat(a, true),
             nr::FCHOWNAT | nr::FCHOWN => 0, // ownership is faked (see identity.rs)
             nr::UTIMENSAT => utimensat(a),
-            nr::RENAMEAT => renameat(a),
-            nr::RENAMEAT2 => renameat(a),
+            // renameat has four arguments: a fifth register holds leftovers, never flags
+            // (glibc's rename() on arm64 is renameat; reading a[4] gave EINVAL on a phone).
+            nr::RENAMEAT => renameat(a, 0),
+            nr::RENAMEAT2 => renameat(a, a[4]),
             nr::LINKAT => linkat(a),
             nr::SYMLINKAT => symlinkat(a),
             _ => pass(number, a),
@@ -722,28 +724,25 @@ unsafe fn truncate(a: [usize; 6]) -> isize {
     }
 }
 
-/// `renameat` and `renameat2` (flags in a[4]); flags need renameat2, used only where the
-/// start-up probe found it allowed.
-unsafe fn renameat(a: [usize; 6]) -> isize {
-    let flags = a[4];
-    if flags != 0 && !have(Feature::Renameat2) {
-        return err(Errno::EINVAL);
+/// `rename`, `renameat` and `renameat2`: `renameat` without flags (both architectures have
+/// it), `renameat2` only when flags are asked for and the probe found it usable.
+unsafe fn renameat(a: [usize; 6], flags: usize) -> isize {
+    let usable = have(Feature::Renameat2);
+    if !usable && flags != 0 {
+        return err(Errno::EINVAL); // flags need renameat2, as an older kernel would answer
     }
-    // SAFETY: the guest passed these pointers as arguments of the trapped call; `one`/`two`
-    // resolve them and pass our own descriptor and name to the kernel.
+    // SAFETY: the guest passed these pointers as arguments of the trapped call; `two`
+    // resolves them and passes our own descriptor and name to the kernel.
     unsafe {
         two(a[0], a[1], false, a[2], a[3], |d1, n1, d2, n2| {
             if flags == 0 {
-                sys6(RENAMEAT, [d1, n1, d2, n2, 0, 0])
+                sys6(nr::RENAMEAT, [d1, n1, d2, n2, 0, 0])
             } else {
                 sys6(nr::RENAMEAT2, [d1, n1, d2, n2, flags, 0])
             }
         })
     }
 }
-
-/// x86_64 and aarch64 both have plain renameat (aarch64 through the generic table).
-const RENAMEAT: usize = nr::RENAMEAT;
 
 unsafe fn linkat(a: [usize; 6]) -> isize {
     let follow = a[4] & AT_SYMLINK_FOLLOW as usize != 0;
