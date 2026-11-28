@@ -20,6 +20,7 @@ AL="$ROOT/target/android_like"
 cc -O2 -static -o "$RFS/tmp/.t-renameat" "$ROOT/spikes/regress/renameat_garbage.c" || exit 1
 cc -O2 -static -o "$RFS/tmp/.t-paths" "$ROOT/spikes/regress/path_coverage.c" 2>/dev/null || exit 1
 cc -O2 -static -o "$RFS/tmp/.t-dontneed" "$ROOT/spikes/regress/dontneed_image.c" || exit 1
+cc -O2 -static -o "$RFS/tmp/.t-spawn" "$ROOT/spikes/regress/spawn_stack.c" || exit 1
 # A directory that exists only in the rootfs, so an untranslated call cannot succeed by
 # finding the same path on the (Ubuntu) host.
 rm -rf "$RFS/.lampara-only" && mkdir -p "$RFS/.lampara-only" && echo x > "$RFS/.lampara-only/f"
@@ -85,6 +86,8 @@ runtime_checks() {
   check "[$mode] root writes its own read-only file; the mode stays (CAP_DAC_OVERRIDE)" 0 "w-ok|x more|400" "${G[@]}" /bin/bash -c 'rm -f /tmp/.t-ro; echo x > /tmp/.t-ro; chmod 400 /tmp/.t-ro; test -w /tmp/.t-ro && w=w-ok; echo more >> /tmp/.t-ro; echo "$w|$(tr "\n" " " < /tmp/.t-ro | sed "s/ $//")|$(stat -c %a /tmp/.t-ro)"; rm -f /tmp/.t-ro'
   check "[$mode] root creates a file in its own read-only directory" 0 "created|555" "${G[@]}" /bin/bash -c 'rm -rf /tmp/.t-rd; mkdir /tmp/.t-rd; chmod 555 /tmp/.t-rd; echo hi > /tmp/.t-rd/f && echo -n created; echo "|$(stat -c %a /tmp/.t-rd)"; chmod 755 /tmp/.t-rd; rm -rf /tmp/.t-rd'
   check "[$mode] root changes its own read-only directories (mkdir, mv, ln, rm)" 0 "ok ok ok ok ok|555 555" "${G[@]}" /bin/bash -c 'cd /tmp && rm -rf .t-d1 .t-d2 && mkdir .t-d1 .t-d2 && echo a > .t-d1/a && chmod 555 .t-d1 .t-d2; o=""; mkdir .t-d1/s && o="$o ok"; mv .t-d1/a .t-d2/b && o="$o ok"; ln -s x .t-d1/l && o="$o ok"; rm .t-d2/b .t-d1/l && o="$o ok"; rmdir .t-d1/s && o="$o ok"; echo "${o# }|$(stat -c %a .t-d1) $(stat -c %a .t-d2)"; chmod 755 .t-d1 .t-d2; rm -rf .t-d1 .t-d2'
+  check "[$mode] exec from a posix_spawn child's 32 KiB stack, as glibc gives (make, build tools)" 0 "spawned" "${G[@]}" /bin/sh -c '/tmp/.t-spawn 32 /bin/echo spawned'
+  check "[$mode] exec of a #! script through a symlinked interpreter path" 0 "script-ok" "${G[@]}" /bin/bash -c 'printf "#!/usr/bin/env sh\necho script-ok\n" > /tmp/.t-sh && chmod +x /tmp/.t-sh && /tmp/.t-spawn 32 /tmp/.t-sh; rm -f /tmp/.t-sh'
   check "[$mode] /proc links name guest paths (cwd, fd, exe of a child)" 0 "/etc|/etc/hostname|/usr/bin/sleep" "${G[@]}" /bin/bash -c 'sleep 3 & p=$!; sleep 0.2; cd /etc; exec 7</etc/hostname; echo "$(readlink /proc/self/cwd)|$(readlink /proc/self/fd/7)|$(readlink /proc/$p/exe)"; kill $p'
   check "[$mode] runtime: guest signal handlers work"        0   "got-USR1"          "${G[@]}" /bin/bash -c 'trap "echo got-USR1" USR1; kill -USR1 $$'
   check "[$mode] runtime: guest cannot block SIGSYS"         0   "still-alive"       "${G[@]}" /usr/bin/perl -MPOSIX -e 'sigprocmask(SIG_BLOCK, POSIX::SigSet->new(31)); stat("/etc") or die; print "still-alive\\n"'
