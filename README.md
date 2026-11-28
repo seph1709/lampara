@@ -64,7 +64,7 @@ spikes/run-spike.sh spikes/fixtures/amd64/pkg/usr/bin/busybox loader echo hello
 
 Syscall numbers for both architectures are checked at compile time against `libc`
 (`cargo test -p syscall-abi`; `cargo ndk -t aarch64-linux-android test --no-run -p syscall-abi`).
-Desktop checks run with `spikes/desktop-tests.sh` (97 checks; 110 with `LAMPARA_NET_TESTS=1`,
+Desktop checks run with `spikes/desktop-tests.sh` (103 checks; 116 with `LAMPARA_NET_TESTS=1`,
 which adds `apt` against Ubuntu's archive and the app's fresh-install flow). Runtime checks run in fast, fallback and device modes. Device checks: install
 `out/lampara-spike.apk` (built by `spikes/build-apk.sh`) and open it; no PC needed. Next optimization: program
 start-up, dominated by copying program images (~0.4 ms per MB per start, ADR-0005).

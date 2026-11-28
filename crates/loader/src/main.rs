@@ -51,6 +51,7 @@ unsafe extern "C" fn loader_main(sp: *const usize) -> ! {
     let initial = unsafe { InitialStack::parse(sp) };
     let page = initial.page_size();
     runtime::set_debug(initial.env_is(b"LAMPARA_DEBUG", b"1"));
+    runtime::procfs::force(initial.env_is(b"LAMPARA_SHIM_PROC", b"1"));
 
     // Options come first; the program is the first argument after them.
     let mut first = 1;

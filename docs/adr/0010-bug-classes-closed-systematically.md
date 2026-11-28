@@ -49,3 +49,14 @@ One fix per device round trip is slow and leaves the rest of each class waiting.
   `/proc/self/fd` links report host paths; Unix-socket paths are not confined against symlinks
   inside the rootfs; `sendto`/`sendmsg` to a Unix-socket path are not translated (relative
   and `/dev/log` work).
+
+## Addendum (2026-11-28): /proc files Android refuses
+
+On the phone, `uptime` failed: "Cannot get system uptime: Permission denied". Android's
+SELinux policy refuses apps some `/proc` files (`/proc/uptime`; on most devices also
+`/proc/stat`, `/proc/loadavg`, which `top`, `htop`, `w`, `ps` read). `runtime/procfs.rs`
+stands in for `/proc/uptime`, `/proc/loadavg`, `/proc/stat` and `/proc/version` when opening
+them is refused: content built from the boot clock, `sysinfo`, `uname` and the CPU affinity
+mask, served from an unlinked scratch file in the rootfs. On desktop the shim's uptime and
+load averages equal the kernel's. `LAMPARA_SHIM_PROC=1` forces it; checked in every mode and in
+the device diagnose suite. Per-CPU times and context switches, which Android hides, read 0.
