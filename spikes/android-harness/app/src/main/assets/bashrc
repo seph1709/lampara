@@ -1,0 +1,10 @@
+# Lampara's rcfile for the console's bash (pipes, not a terminal).
+# Ubuntu's own startup first, then the console protocol:
+#  - no prompts: the app draws its own;
+#  - after each command, a marker the app reads for the exit status and the directory:
+#    RS <status> US <cwd> RS (0x1e, 0x1f; never in ordinary output).
+[ -f /etc/bash.bashrc ] && . /etc/bash.bashrc
+[ -f /root/.bashrc ] && . /root/.bashrc
+PS1=''
+PS2=''
+PROMPT_COMMAND='printf "\036%d\037%s\036" "$?" "$PWD"'
