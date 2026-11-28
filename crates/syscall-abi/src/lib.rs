@@ -8,11 +8,13 @@
 //! Return convention: the kernel returns `-errno` in `-4095..=-1` on failure. The wrappers turn
 //! that into [`Result<usize, Errno>`].
 
-#![no_std]
+#![cfg_attr(not(test), no_std)]
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 compile_error!("syscall-abi supports only x86_64 and aarch64");
 
+#[cfg(test)]
+mod abi_check;
 mod arch;
 pub mod consts;
 

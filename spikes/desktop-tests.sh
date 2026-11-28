@@ -13,6 +13,8 @@ L="$ROOT/target/x86_64-unknown-linux-gnu/debug/gloader"
 (cd "$ROOT" && cargo build -q -p loader --target x86_64-unknown-linux-gnu) || exit 1
 # Android-like app filter: rseq and clone3 raise SIGSYS, as on a Huawei GOA-LX9 (Android 12).
 AL="$ROOT/target/android_like"
+# Regression programs run inside the rootfs (static, so they need nothing from it).
+cc -O2 -static -o "$RFS/tmp/.t-renameat" "$ROOT/spikes/regress/renameat_garbage.c" || exit 1
 cc -O2 -o "$AL" "$ROOT/spikes/platform-filter/android_like.c" || exit 1
 
 pass=0 fail=0
@@ -69,6 +71,7 @@ runtime_checks() {
   check "[$mode] runtime: realpath through readlink (EINVAL on non-links)" 0 "/var/lib/dpkg/status /usr/bin/mawk" "${G[@]}" /bin/bash -c 'echo $(readlink -f /var/lib/dpkg/status /usr/bin/awk)'
   check "[$mode] runtime: relative-path access check (faccessat2 pass-through)" 0 "rel-ok" "${G[@]}" /bin/bash -c 'cd /etc && [ -r os-release ] && [ -x ../usr/bin/env ] && echo rel-ok'
   check "[$mode] runtime: hard link (a copy where Android refuses links)" 0 "linked-ok" "${G[@]}" /bin/bash -c 'rm -f /tmp/.t-hl; ln /etc/os-release /tmp/.t-hl && cmp -s /etc/os-release /tmp/.t-hl && echo linked-ok; rm -f /tmp/.t-hl'
+  check "[$mode] runtime: renameat ignores leftovers in a fifth register" 0 "renameat-ok" "${G[@]}" /bin/bash -c 'echo x > /tmp/.t-ra && /tmp/.t-renameat /tmp/.t-ra /tmp/.t-rb && [ -e /tmp/.t-rb ] && rm -f /tmp/.t-rb'
   check "[$mode] runtime: guests start as root" 0 "uid=0(root) gid=0(root)" "${G[@]}" /usr/bin/id
   check "[$mode] runtime: setuid in a child, parent stays root" 0 "child=1000 parent=0" "${G[@]}" /bin/bash -c 'echo child=$(LC_ALL=C perl -e "\$< = \$> = 1000; print \$<") parent=$(id -u)'
   check "[$mode] runtime: su switches user (setgroups/setgid/setuid)" 0 "uid=65534(nobody)" "${G[@]}" /usr/bin/su -s /bin/sh nobody -c id
