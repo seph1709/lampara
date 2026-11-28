@@ -1,0 +1,11 @@
+[?2004hbash-5.2# echo one two three[K[K[K[K[KFOUR
+[?2004lone two FOUR
+[?2004hbash-5.2# printf 'line %s\n' 1 2 3
+[?2004lline 1
+line 2
+line 3
+[?2004hbash-5.2# printf 'line %s\n' 1 2 3
+[?2004lline 1
+line 2
+line 3
+[?2004hbash-5.2# 

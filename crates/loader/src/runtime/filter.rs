@@ -206,6 +206,8 @@ enum Cond {
 }
 
 const AF_NETLINK: u32 = 16;
+const SO_PEERCRED: u32 = 17;
+const MAX_CONDITIONAL: usize = 8;
 
 #[cfg(target_arch = "x86_64")]
 const CONDITIONAL: &[(usize, Cond)] = &[
@@ -214,16 +216,19 @@ const CONDITIONAL: &[(usize, Cond)] = &[
     (nr::DUP3, Cond::IsRootFd(1)),
     // Netlink sockets: the audit family is answered as a kernel without audit (handler).
     (nr::SOCKET, Cond::Eq(0, AF_NETLINK)),
+    // A Unix socket peer's credentials: shown with the guest's identity (handler).
+    (nr::GETSOCKOPT, Cond::Eq(2, SO_PEERCRED)),
 ];
 #[cfg(target_arch = "aarch64")]
 const CONDITIONAL: &[(usize, Cond)] = &[
     (nr::CLOSE, Cond::IsRootFd(0)),
     (nr::DUP3, Cond::IsRootFd(1)),
     (nr::SOCKET, Cond::Eq(0, AF_NETLINK)),
+    (nr::GETSOCKOPT, Cond::Eq(2, SO_PEERCRED)),
 ];
 
 const MAX_TRAPPED: usize = 160;
-const PROG_LEN: usize = 4 + MAX_TRAPPED + 3 * 4 + 1 + 7;
+const PROG_LEN: usize = 4 + MAX_TRAPPED + 3 * MAX_CONDITIONAL + 1 + 7;
 
 // struct seccomp_data: args[i] at 16 + 8 * i; the low 32 bits first (little endian).
 const fn arg_lo(i: u32) -> u32 {
@@ -237,7 +242,7 @@ const fn arg_lo(i: u32) -> u32 {
 pub fn install(trampoline: usize, root_fd: usize) -> Result<(), Errno> {
     let n = TRAPPED.len() + TRAPPED_COMMON.len();
     let c = CONDITIONAL.len();
-    if n > MAX_TRAPPED || c > 4 {
+    if n > MAX_TRAPPED || c > MAX_CONDITIONAL {
         return Err(Errno::E2BIG);
     }
     let mut p = [stmt(0, 0); PROG_LEN];

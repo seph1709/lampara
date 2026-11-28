@@ -18,13 +18,22 @@ final class CodeStrip extends ReplacementSpan {
     /** Advanced by the console's animation tick while running. */
     volatile int phase;
 
-    private final float block;
-    private final float gap;
+    private float block;
+    private float gap;
 
     CodeStrip(State state, float blockPx) {
         this.state = state;
         this.block = blockPx;
         this.gap = Math.max(1f, blockPx * 0.45f);
+    }
+
+    float blockPx() {
+        return block;
+    }
+
+    void setBlockPx(float px) {
+        block = px;
+        gap = Math.max(1f, px * 0.45f);
     }
 
     @Override

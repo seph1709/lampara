@@ -1,0 +1,24 @@
+http            80/tcp          www             # WorldWideWeb HTTP
+kerberos        88/tcp          kerberos5 krb5 kerberos-sec     # Kerberos v5
+kerberos        88/udp          kerberos5 krb5 kerberos-sec     # Kerberos v5
+iso-tsap        102/tcp         tsap            # part of ISODE
+acr-nema        104/tcp         dicom           # Digital Imag. & Comm. 300
+pop3            110/tcp         pop-3           # POP version 3
+sunrpc          111/tcp         portmapper      # RPC 4.0 portmapper
+sunrpc          111/udp         portmapper
+auth            113/tcp         authentication tap ident
+nntp            119/tcp         readnews untp   # USENET News Transfer Protocol
+ntp             123/udp                         # Network Time Protocol
+epmap           135/tcp         loc-srv         # DCE endpoint resolution
+netbios-ns      137/udp                         # NETBIOS Name Service
+netbios-dgm     138/udp                         # NETBIOS Datagram Service
+netbios-ssn     139/tcp                         # NETBIOS session service
+imap2           143/tcp         imap            # Interim Mail Access P 2 and 4
+snmp            161/tcp                         # Simple Net Mgmt Protocol
+snmp            161/udp
+snmp-trap       162/tcp         snmptrap        # Traps for SNMP
+snmp-trap       162/udp         snmptrap
+cmip-man        163/tcp                         # ISO mgmt over IP (CMOT)
+cmip-man        163/udp
+cmip-agent      164/tcp
+:

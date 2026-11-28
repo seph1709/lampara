@@ -43,33 +43,34 @@ in order:
 
 All actions other than typing live in the one menu.
 
-## Entries
+## Terminal
 
-`[strip]   001   command`, then the output, then `exit N · T s` (DIM; red when N ≠ 0).
+The console is a real terminal (ADR-0014): bash runs on a pseudo-terminal, drawn by an
+xterm-compatible emulator.
 
-The strip has five 6dp blocks:
-
-- **Running:** a yellow block travels the strip every 140 ms. This is the signature move. When
-  the system animator scale is 0, it doesn't move.
-- **Done:** the first block is white.
-- **Failed:** the first block is red.
-- **System:** the first block is blue, and the label reads LAMPARA.
-
-bash reports each command's status and directory with a marker after each command
-(`assets/bashrc`: `RS status US cwd RS`); the app never shows the marker.
+- **Grid:** system monospace, 13sp by default, pinch to change. Default text is OUTPUT on
+  GROUND.
+- **Palette:**
+  - The 16 ANSI colours are tuned to the code colours: red is CODE_FAILED, yellow is
+    CODE_RUNNING, white is OUTPUT, and bright white is INK.
+  - 256-colour and 24-bit colours are drawn as given.
+- **Cursor:** a solid INK block with its character in GROUND.
+- **Top bar:** the five-block code strip shows the last command's state from the shell's
+  OSC 133 marks: a yellow block travels while it runs, white means done, red means failed. The
+  directory comes from OSC 7. The pulse stops when the system animator scale is 0.
+- **Extra keys** (48dp): ESC, CTRL and ALT (armed for the next key and shown in
+  CODE_RUNNING while armed), TAB, drawn arrows, the shell symbols, HOME, END, PGUP and PGDN.
+  Named keys use the wide caps; symbols use mono.
 
 ## Scrolling
 
-- Output follows the newest line by default.
-- Scrolling up with a finger pauses following and shows the jump button: a 48dp square,
-  outlined, with a drawn arrow-to-baseline. Tapping it or reaching the bottom resumes following,
-  and so does running a command.
-- While nothing prints, earlier output stays put to be read.
-- New output returns to the newest line unless a finger is on the screen. Holding the screen
-  keeps the text still while a command prints. There's a 600 ms grace after lifting so a fling
-  isn't cut short.
+- A drag reads back through scrollback (5000 lines). In full-screen programs it sends arrow
+  keys, or wheel events when the program asked for the mouse.
+- Reading back shows the jump button: a 48dp outlined square with an arrow-to-baseline.
+- New output returns to the newest line unless a finger is on the screen. There's a grace
+  after lifting so a fling isn't cut short (up to 1.5 s).
 - A two-finger drag scrolls 4× as far.
-- A queued follow re-checks at run time, so a scroll-up always wins.
+- Long press offers Copy screen and Paste (bracketed when the program asked for it).
 
 ## Icons
 
