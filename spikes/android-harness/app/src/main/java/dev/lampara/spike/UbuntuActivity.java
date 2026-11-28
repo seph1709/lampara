@@ -71,9 +71,9 @@ public final class UbuntuActivity extends Activity {
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        installCrashReporter();
         buildUi();
-        // Any failure in a worker thread is shown on screen instead of closing the app.
-        Thread.setDefaultUncaughtExceptionHandler((t, e) -> append("\n[" + t.getName() + " failed: " + e + "]\n"));
+        showLastCrash();
         if (new File(rootfs(), MARKER).exists()) {
             startShell();
         } else {
@@ -140,8 +140,11 @@ public final class UbuntuActivity extends Activity {
         output.setTextSize(13);
         output.setLineSpacing(0, 1.1f);
         output.setPadding(dp(14), dp(4), dp(14), dp(8));
-        output.setText("", TextView.BufferType.EDITABLE);
+        // Selection first: turning it on re-sets the buffer as non-editable text. Output is
+        // added with TextView.append, which keeps the buffer editable (a null editable buffer
+        // crashed the app at launch on a phone).
         output.setTextIsSelectable(true);
+        output.setText("", TextView.BufferType.EDITABLE);
         output.setHighlightColor(Color.argb(90, 242, 179, 61));
         scroll = new ScrollView(this);
         scroll.setFillViewport(true);
@@ -165,7 +168,7 @@ public final class UbuntuActivity extends Activity {
         for (String[] sc : shortcuts) {
             TextView chip = pill(sc[0], AMBER);
             chip.setOnClickListener(v -> {
-                if (sc[0].equals("clear")) output.getEditableText().clear();
+                if (sc[0].equals("clear")) output.setText("", TextView.BufferType.EDITABLE);
                 else if (sc[1] == null) restartShell();
                 else send(sc[1]);
             });
@@ -237,6 +240,32 @@ public final class UbuntuActivity extends Activity {
 
         setContentView(root);
         input.requestFocus();
+    }
+
+    /** Saves any crash's stack trace; the next launch shows it, so a crash explains itself. */
+    private void installCrashReporter() {
+        File report = new File(getFilesDir(), "last-crash.txt");
+        Thread.UncaughtExceptionHandler previous = Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler((t, e) -> {
+            try (java.io.PrintWriter w = new java.io.PrintWriter(new FileOutputStream(report))) {
+                w.println("Lampara " + Build.MODEL + " Android " + Build.VERSION.RELEASE + " thread " + t.getName());
+                e.printStackTrace(w);
+            } catch (Throwable ignored) {
+                // nothing more we can do while crashing
+            }
+            if (previous != null) previous.uncaughtException(t, e);
+        });
+    }
+
+    private void showLastCrash() {
+        File report = new File(getFilesDir(), "last-crash.txt");
+        if (!report.exists()) return;
+        try (InputStream in = new java.io.FileInputStream(report)) {
+            append("The app crashed last time. Please copy this report:\n" + new String(readAll(in), StandardCharsets.UTF_8) + "\n");
+        } catch (IOException ignored) {
+            // unreadable report: drop it
+        }
+        report.delete();
     }
 
     private TextView pill(String text, int color) {
@@ -316,9 +345,9 @@ public final class UbuntuActivity extends Activity {
         // Follow the output only if the reader is already at the bottom.
         View content = scroll.getChildAt(0);
         boolean atBottom = content == null || content.getBottom() - (scroll.getHeight() + scroll.getScrollY()) < dp(48);
+        output.append(chunk);
         android.text.Editable buf = output.getEditableText();
-        buf.append(chunk);
-        if (buf.length() > MAX_CHARS) buf.delete(0, buf.length() - MAX_CHARS);
+        if (buf != null && buf.length() > MAX_CHARS) buf.delete(0, buf.length() - MAX_CHARS);
         if (atBottom) scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
     }
 
@@ -328,7 +357,7 @@ public final class UbuntuActivity extends Activity {
             flush();
             android.text.SpannableString sp = new android.text.SpannableString("› " + line + "\n");
             sp.setSpan(new android.text.style.ForegroundColorSpan(AMBER), 0, sp.length(), 0);
-            output.getEditableText().append(sp);
+            output.append(sp);
             scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
             input.requestFocus();
         });

@@ -27,8 +27,19 @@ android {
         }
     }
 
+    testOptions {
+        // Robolectric runs the real Android UI framework on the JVM; it needs the app's
+        // resources and manifest merged into the unit-test classpath.
+        unitTests.isIncludeAndroidResources = true
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+}
+
+dependencies {
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.18.1")
 }

@@ -29,10 +29,12 @@ done
 
 echo "==> APK"
 printf 'sdk.dir=%s\n' "${ANDROID_HOME:?}" > "$HARNESS/local.properties"
-# Lint first: errors (such as an API newer than minSdk) fail the build, so they never reach a
-# device. Found when Android 12 crashed on InputStream.readAllBytes (API 33).
-(cd "$HARNESS" && ./gradlew --quiet lintDebug assembleDebug) || {
-  echo "lint or build failed; report: $HARNESS/app/build/reports/lint-results-debug.txt" >&2
+# Gates before an APK exists, so these failures never reach a device:
+#  - lint: errors such as an API newer than minSdk (Android 12 crashed on readAllBytes, API 33);
+#  - unit tests: Robolectric launch tests on the real Android UI framework (the console crashed
+#    at launch on a null editable buffer).
+(cd "$HARNESS" && ./gradlew --quiet lintDebug testDebugUnitTest assembleDebug) || {
+  echo "lint, tests or build failed; reports under $HARNESS/app/build/reports/" >&2
   exit 1
 }
 mkdir -p "$ROOT/out"
