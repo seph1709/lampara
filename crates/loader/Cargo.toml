@@ -1,0 +1,19 @@
+[package]
+name = "loader"
+description = "Lampara's ELF loader: maps a guest program into anonymous memory and starts it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "gloader"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+syscall-abi = { path = "../syscall-abi" }
+
+[lints]
+workspace = true

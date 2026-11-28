@@ -1,0 +1,661 @@
+//! The `SIGSYS` handler: runs in the thread whose syscall was trapped, rewrites the call and
+//! stores its result in the saved registers. No allocation, no locks; every syscall it makes
+//! goes through the session trampoline, so the filter lets it through.
+//!
+//! Rules:
+//! - relative paths and the host's `/proc`, `/dev`, `/sys` pass through unchanged;
+//! - absolute paths resolve inside the rootfs (`openat2` with `RESOLVE_IN_ROOT`);
+//! - `execve` re-enters the loader with the same root and trampoline (scripts with `#!` too);
+//! - `getcwd` answers the guest's view; `/proc/self/exe` names the guest program;
+//! - a trap from Android's own app filter (not tagged with our mark) answers `ENOSYS`;
+//! - `SIGSYS` can never be blocked or replaced by the guest (that would kill the process at
+//!   its next trapped call);
+//! - calls that change the filesystem through an absolute path are refused with `EROFS`
+//!   until their translation is implemented: fail closed, never touch host files.
+
+use syscall_abi::consts::*;
+use syscall_abi::{self as sys, nr, syscall6, Errno};
+
+use super::arch;
+use super::config;
+use super::filter::TRAP_MARK;
+use super::path::{open_in_root, place, to_guest, PathBuf, Place, PATH_MAX};
+
+const SA_SIGINFO: usize = 4;
+const SA_RESTORER: usize = 0x0400_0000;
+const SIGSYS_BIT: u64 = 1 << 30; // signal 31
+const SIG_UNBLOCK: usize = 1;
+const SIG_SETMASK: usize = 2;
+/// Offset of `si_errno` in `siginfo_t`: for a seccomp trap, the filter's data value.
+const SI_ERRNO: usize = 4;
+/// Offset of `si_syscall` in `siginfo_t` for `SIGSYS`.
+const SI_SYSCALL: usize = 24;
+
+#[repr(C)]
+struct KSigaction {
+    handler: usize,
+    flags: usize,
+    restorer: usize,
+    mask: u64,
+}
+
+/// Installs the handler with every signal blocked while it runs, so a guest signal handler
+/// can never run (and trap) in the middle of it.
+pub fn install(sig: usize) -> Result<(), Errno> {
+    let act = KSigaction {
+        handler: on_sigsys as *const () as usize,
+        flags: SA_SIGINFO | SA_RESTORER,
+        restorer: arch::sigreturn(),
+        mask: !0,
+    };
+    // SAFETY: rt_sigaction reads `act` (kernel layout) for the duration of the call.
+    sys::check(unsafe {
+        syscall6(
+            nr::RT_SIGACTION,
+            sig,
+            &act as *const KSigaction as usize,
+            0,
+            8,
+            0,
+            0,
+        )
+    })?;
+    Ok(())
+}
+
+extern "C" fn on_sigsys(_sig: i32, info: *mut u8, ctx: *mut u8) {
+    // SAFETY: the kernel passes a valid siginfo and ucontext for SIGSYS.
+    unsafe {
+        let number = (info.add(SI_SYSCALL) as *const i32).read_unaligned() as usize;
+        let mark = (info.add(SI_ERRNO) as *const i32).read_unaligned() as u32;
+        let ret = if mark == TRAP_MARK {
+            dispatch(number, arch::args(ctx), ctx)
+        } else {
+            // Android's app filter (or any filter but ours) refused this syscall. Answer
+            // "not implemented", as a kernel without it would: glibc and other libraries
+            // fall back (clone3 -> clone, rseq -> none) instead of the process dying.
+            super::note_platform_block(number);
+            err(Errno::ENOSYS)
+        };
+        arch::set_result(ctx, ret);
+    }
+}
+
+fn err(e: Errno) -> isize {
+    -(e.0 as isize)
+}
+
+fn pass(number: usize, a: [usize; 6]) -> isize {
+    // SAFETY: the guest's own call, issued unchanged.
+    unsafe { syscall6(number, a[0], a[1], a[2], a[3], a[4], a[5]) }
+}
+
+unsafe fn dispatch(number: usize, a: [usize; 6], ctx: *mut u8) -> isize {
+    // SAFETY: every argument is the trapped call's own; each helper reads guest memory only
+    // where that syscall's contract says the guest passed it.
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        {
+            match number {
+                nr::OPEN => return open_at(AT_FDCWD as isize as usize, a[0], a[1], a[2], a),
+                nr::CREAT => {
+                    return open_at(
+                        AT_FDCWD as isize as usize,
+                        a[0],
+                        (O_CREAT | 0o1 | 0o1000) as usize,
+                        a[1],
+                        a,
+                    )
+                }
+                nr::STAT => return stat_at(AT_FDCWD as isize as usize, a[0], a[1], 0, number, a),
+                nr::LSTAT => {
+                    return stat_at(
+                        AT_FDCWD as isize as usize,
+                        a[0],
+                        a[1],
+                        AT_SYMLINK_NOFOLLOW as usize,
+                        number,
+                        a,
+                    )
+                }
+                nr::ACCESS => return access_at(a[0], a[1], 0, number, a),
+                nr::READLINK => return readlink_at(a[0], a[1], a[2], number, a),
+                nr::MKDIR
+                | nr::RMDIR
+                | nr::UNLINK
+                | nr::CHMOD
+                | nr::CHOWN
+                | nr::LCHOWN
+                | nr::MKNOD => return refuse_absolute(number, a, &[0]),
+                nr::LINK | nr::RENAME => return refuse_absolute(number, a, &[0, 1]),
+                nr::SYMLINK => return refuse_absolute(number, a, &[1]),
+                _ => {}
+            }
+        }
+        match number {
+            nr::OPENAT => open_at(a[0], a[1], a[2], a[3], a),
+            nr::OPENAT2 => openat2_guest(a),
+            nr::NEWFSTATAT => stat_at(a[0], a[1], a[2], a[3], number, a),
+            nr::STATX => statx_at(a),
+            nr::FACCESSAT => access_at(a[1], a[2], 0, number, a),
+            nr::FACCESSAT2 => access_at(a[1], a[2], a[3], number, a),
+            nr::READLINKAT => readlink_at(a[1], a[2], a[3], number, a),
+            nr::EXECVE => execve(a, ctx),
+            nr::CHDIR => chdir(a),
+            nr::GETCWD => getcwd(a[0], a[1]),
+            nr::RT_SIGACTION => sigaction(a),
+            nr::RT_SIGPROCMASK => sigprocmask(a),
+            nr::TRUNCATE => refuse_absolute(number, a, &[0]),
+            nr::MKDIRAT
+            | nr::MKNODAT
+            | nr::FCHOWNAT
+            | nr::UNLINKAT
+            | nr::FCHMODAT
+            | nr::FCHMODAT2
+            | nr::UTIMENSAT => refuse_absolute(number, a, &[1]),
+            nr::RENAMEAT | nr::RENAMEAT2 | nr::LINKAT => refuse_absolute(number, a, &[1, 3]),
+            nr::SYMLINKAT => refuse_absolute(number, a, &[2]),
+            _ => pass(number, a),
+        }
+    }
+}
+
+/// Reads the guest path at `ptr` and says where it points; `None` means "pass through".
+unsafe fn rooted(ptr: usize) -> Result<Option<PathBuf>, Errno> {
+    // SAFETY: forwarded; see PathBuf::from_guest.
+    let p = unsafe { PathBuf::from_guest(ptr) }?;
+    Ok(if place(p.bytes()) == Place::Root {
+        Some(p)
+    } else {
+        None
+    })
+}
+
+unsafe fn open_at(dirfd: usize, ptr: usize, flags: usize, mode: usize, a: [usize; 6]) -> isize {
+    // SAFETY: the guest passed this pointer as a path argument of the trapped call.
+    match unsafe { rooted(ptr) } {
+        Ok(Some(p)) => match open_in_root(config().root_fd, p.as_cstr(), flags as u32, mode as u32)
+        {
+            Ok(fd) => fd as isize,
+            Err(e) => err(e),
+        },
+        // Relative or host: openat itself, preserving the guest's dirfd.
+        // SAFETY: the guest's own openat, with its own arguments.
+        Ok(None) => unsafe { syscall6(nr::OPENAT, dirfd, ptr, flags, mode, 0, 0) },
+        Err(e) => {
+            let _ = a;
+            err(e)
+        }
+    }
+}
+
+#[repr(C)]
+struct GuestHow {
+    flags: u64,
+    mode: u64,
+    resolve: u64,
+}
+
+unsafe fn openat2_guest(a: [usize; 6]) -> isize {
+    // SAFETY: the guest passed this pointer as a path argument of the trapped call.
+    match unsafe { rooted(a[1]) } {
+        Ok(Some(p)) => {
+            if a[2] == 0 || a[3] < core::mem::size_of::<GuestHow>() {
+                return err(Errno::EINVAL);
+            }
+            // SAFETY: the guest passed a struct open_how of at least this size.
+            let g = unsafe { (a[2] as *const GuestHow).read_unaligned() };
+            let how = sys::OpenHow {
+                flags: g.flags,
+                mode: g.mode,
+                resolve: g.resolve | RESOLVE_IN_ROOT,
+            };
+            match sys::openat2(config().root_fd, p.as_cstr(), &how) {
+                Ok(fd) => fd as isize,
+                Err(e) => err(e),
+            }
+        }
+        Ok(None) => pass(nr::OPENAT2, a),
+        Err(e) => err(e),
+    }
+}
+
+/// Opens an absolute guest path as an `O_PATH` descriptor in the rootfs.
+fn opath(p: &PathBuf, nofollow: bool) -> Result<i32, Errno> {
+    let mut flags = O_PATH | O_CLOEXEC;
+    if nofollow {
+        flags |= O_NOFOLLOW;
+    }
+    open_in_root(config().root_fd, p.as_cstr(), flags, 0)
+}
+
+/// Runs `op` on an `O_PATH` descriptor for the guest path, or passes the call through.
+unsafe fn with_opath(
+    ptr: usize,
+    nofollow: bool,
+    number: usize,
+    a: [usize; 6],
+    op: impl FnOnce(i32) -> isize,
+) -> isize {
+    // SAFETY: the guest passed this pointer as a path argument of the trapped call.
+    match unsafe { rooted(ptr) } {
+        Ok(Some(p)) => match opath(&p, nofollow) {
+            Ok(fd) => {
+                let r = op(fd);
+                let _ = sys::close(fd);
+                r
+            }
+            Err(e) => err(e),
+        },
+        Ok(None) => pass(number, a),
+        Err(e) => err(e),
+    }
+}
+
+const EMPTY: &[u8; 1] = b"\0";
+
+unsafe fn stat_at(
+    _dirfd: usize,
+    ptr: usize,
+    buf: usize,
+    flags: usize,
+    number: usize,
+    a: [usize; 6],
+) -> isize {
+    let nofollow = flags & AT_SYMLINK_NOFOLLOW as usize != 0;
+    let rest = flags & !((AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) as usize);
+    // SAFETY: the guest passed these pointers as arguments of the trapped call; the syscall reads or
+    // writes them exactly as the guest's own call would.
+    unsafe {
+        with_opath(ptr, nofollow, number, a, |fd| {
+            syscall6(
+                nr::NEWFSTATAT,
+                fd as usize,
+                EMPTY.as_ptr() as usize,
+                buf,
+                rest | AT_EMPTY_PATH as usize,
+                0,
+                0,
+            )
+        })
+    }
+}
+
+unsafe fn statx_at(a: [usize; 6]) -> isize {
+    let flags = a[2];
+    let nofollow = flags & AT_SYMLINK_NOFOLLOW as usize != 0;
+    let rest = flags & !((AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) as usize);
+    // SAFETY: the guest passed these pointers as arguments of the trapped call; the syscall reads or
+    // writes them exactly as the guest's own call would.
+    unsafe {
+        with_opath(a[1], nofollow, nr::STATX, a, |fd| {
+            syscall6(
+                nr::STATX,
+                fd as usize,
+                EMPTY.as_ptr() as usize,
+                rest | AT_EMPTY_PATH as usize,
+                a[3],
+                a[4],
+                0,
+            )
+        })
+    }
+}
+
+unsafe fn access_at(ptr: usize, mode: usize, flags: usize, number: usize, a: [usize; 6]) -> isize {
+    let nofollow = flags & AT_SYMLINK_NOFOLLOW as usize != 0;
+    let rest = flags & !((AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) as usize);
+    // SAFETY: the guest passed these pointers as arguments of the trapped call; the syscall reads or
+    // writes them exactly as the guest's own call would.
+    unsafe {
+        with_opath(ptr, nofollow, number, a, |fd| {
+            syscall6(
+                nr::FACCESSAT2,
+                fd as usize,
+                EMPTY.as_ptr() as usize,
+                mode,
+                rest | AT_EMPTY_PATH as usize,
+                0,
+                0,
+            )
+        })
+    }
+}
+
+unsafe fn readlink_at(ptr: usize, buf: usize, size: usize, number: usize, a: [usize; 6]) -> isize {
+    // /proc/self/exe names the guest program, not the loader.
+    // SAFETY: the guest passed this pointer as a path argument of the trapped call.
+    if let Ok(p) = unsafe { PathBuf::from_guest(ptr) } {
+        if p.bytes() == b"/proc/self/exe" {
+            return copy_out(config().exe.bytes(), buf, size, false);
+        }
+    }
+    // SAFETY: the guest passed these pointers as arguments of the trapped call; the syscall reads or
+    // writes them exactly as the guest's own call would.
+    unsafe {
+        with_opath(ptr, true, number, a, |fd| {
+            syscall6(
+                nr::READLINKAT,
+                fd as usize,
+                EMPTY.as_ptr() as usize,
+                buf,
+                size,
+                0,
+                0,
+            )
+        })
+    }
+}
+
+/// Copies `bytes` to guest memory: readlink style (truncate, no NUL) or getcwd style (NUL,
+/// `ERANGE` if it does not fit; returns the length including the NUL).
+fn copy_out(bytes: &[u8], buf: usize, size: usize, nul: bool) -> isize {
+    let need = bytes.len() + nul as usize;
+    let n = if nul {
+        if size < need {
+            return err(Errno::ERANGE);
+        }
+        bytes.len()
+    } else {
+        bytes.len().min(size)
+    };
+    // SAFETY: the guest gave a buffer of `size` bytes; we write at most that many.
+    unsafe {
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf as *mut u8, n);
+        if nul {
+            *(buf as *mut u8).add(n) = 0;
+        }
+    }
+    if nul {
+        need as isize
+    } else {
+        n as isize
+    }
+}
+
+unsafe fn chdir(a: [usize; 6]) -> isize {
+    // SAFETY: the guest passed this pointer as a path argument of the trapped call.
+    match unsafe { rooted(a[0]) } {
+        Ok(Some(p)) => match open_in_root(
+            config().root_fd,
+            p.as_cstr(),
+            O_PATH | O_DIRECTORY | O_CLOEXEC,
+            0,
+        ) {
+            Ok(fd) => {
+                // SAFETY: fchdir on a descriptor we own.
+                let r = unsafe { syscall6(nr::FCHDIR, fd as usize, 0, 0, 0, 0, 0) };
+                let _ = sys::close(fd);
+                r
+            }
+            Err(e) => err(e),
+        },
+        Ok(None) => pass(nr::CHDIR, a),
+        Err(e) => err(e),
+    }
+}
+
+/// The guest's working directory as the guest sees it.
+fn guest_cwd(out: &mut PathBuf) -> Result<(), Errno> {
+    let mut host = [0u8; PATH_MAX];
+    // SAFETY: getcwd writes at most PATH_MAX bytes into `host`.
+    let n = sys::check(unsafe {
+        syscall6(nr::GETCWD, host.as_mut_ptr() as usize, PATH_MAX, 0, 0, 0, 0)
+    })?;
+    let host = &host[..n.saturating_sub(1)];
+    *out = PathBuf::new();
+    out.push(to_guest(config().root.bytes(), host).unwrap_or(host))
+}
+
+fn getcwd(buf: usize, size: usize) -> isize {
+    let mut cwd = PathBuf::new();
+    match guest_cwd(&mut cwd) {
+        Ok(()) => copy_out(cwd.bytes(), buf, size, true),
+        Err(e) => err(e),
+    }
+}
+
+unsafe fn sigaction(a: [usize; 6]) -> isize {
+    if a[0] == 31 {
+        // SIGSYS belongs to the runtime: report "default, no handler" and change nothing.
+        if a[2] != 0 {
+            // SAFETY: the guest passed a struct sigaction to fill.
+            unsafe {
+                core::ptr::write_bytes(a[2] as *mut u8, 0, core::mem::size_of::<KSigaction>())
+            };
+        }
+        return 0;
+    }
+    pass(nr::RT_SIGACTION, a)
+}
+
+unsafe fn sigprocmask(a: [usize; 6]) -> isize {
+    if a[1] == 0 || a[0] == SIG_UNBLOCK {
+        return pass(nr::RT_SIGPROCMASK, a);
+    }
+    // SAFETY: the guest passed a sigset of at least 8 bytes.
+    let set = unsafe { (a[1] as *const u64).read_unaligned() } & !SIGSYS_BIT;
+    // SAFETY: as the guest's call, with SIGSYS removed from the set.
+    unsafe {
+        syscall6(
+            nr::RT_SIGPROCMASK,
+            a[0],
+            &set as *const u64 as usize,
+            a[2],
+            a[3],
+            0,
+            0,
+        )
+    }
+}
+
+unsafe fn refuse_absolute(number: usize, a: [usize; 6], path_args: &[usize]) -> isize {
+    for &i in path_args {
+        if a[i] == 0 {
+            continue; // utimensat(fd, NULL, ...) acts on the descriptor
+        }
+        // SAFETY: the guest passed this pointer as a path argument of the trapped call.
+        match unsafe { rooted(a[i]) } {
+            Ok(Some(_)) => return err(Errno::EROFS),
+            Ok(None) => {}
+            Err(e) => return err(e),
+        }
+    }
+    pass(number, a)
+}
+
+// ---------------------------------------------------------------- execve
+
+/// Re-enters the loader for the new program:
+/// `loader --root <root> --tramp <hex> <program> [interp-arg] [script] argv[1..]`.
+unsafe fn execve(a: [usize; 6], ctx: *mut u8) -> isize {
+    let c = config();
+    // SAFETY: the guest passed this pointer as a path argument of the trapped call.
+    let path = match unsafe { PathBuf::from_guest(a[0]) } {
+        Ok(p) => p,
+        Err(e) => return err(e),
+    };
+    let target = if path.bytes() == b"/proc/self/exe" {
+        PathBuf::from_cstr(c.exe.as_cstr())
+    } else {
+        Ok(path)
+    };
+    let Ok(target) = target else {
+        return err(Errno::ENAMETOOLONG);
+    };
+
+    // The program as an absolute guest path.
+    let mut program = PathBuf::new();
+    let built = match place(target.bytes()) {
+        Place::Host => return pass(nr::EXECVE, a), // a host program (e.g. Android's own tools)
+        Place::Root => program.push(target.bytes()),
+        Place::Relative => guest_cwd(&mut program).and_then(|_| {
+            if program.bytes() != b"/" {
+                program.push(b"/")?;
+            }
+            program.push(target.bytes())
+        }),
+    };
+    if let Err(e) = built {
+        return err(e);
+    }
+
+    // `#!interpreter [arg]` scripts run their interpreter through the loader.
+    let mut interp = PathBuf::new();
+    let mut interp_arg = PathBuf::new();
+    let script = match shebang(&program, &mut interp, &mut interp_arg) {
+        Ok(s) => s,
+        Err(e) => return err(e),
+    };
+
+    let mut hex = [0u8; 19];
+    let hex = format_hex(c.trampoline, &mut hex);
+
+    // Count the guest's argv (skipping argv[0], which the program path replaces).
+    let argv = a[1] as *const usize;
+    let mut argc = 0usize;
+    if !argv.is_null() {
+        // SAFETY: the guest's NULL-terminated argv.
+        while unsafe { *argv.add(argc) } != 0 {
+            argc += 1;
+        }
+    }
+    let extra = if script {
+        // SAFETY: the guest passed these pointers as arguments of the trapped call; the syscall reads or
+        // writes them exactly as the guest's own call would.
+        2 + (!interp_arg.bytes().is_empty()) as usize
+    } else {
+        1
+    };
+    let slots = 5 + extra + argc.saturating_sub(1) + 1;
+    let bytes = (slots * 8 + 4095) & !4095;
+    // SAFETY: a fresh private mapping for the new argv; released if execve fails.
+    let block = match unsafe {
+        sys::mmap(
+            0,
+            bytes,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    } {
+        Ok(b) => b as *mut usize,
+        Err(e) => return err(e),
+    };
+    let mut i = 0;
+    let mut put = |v: usize| {
+        // SAFETY: `slots` entries fit in the mapping.
+        unsafe { *block.add(i) = v };
+        i += 1;
+    };
+    put(c.loader.as_ptr());
+    // SAFETY: the guest passed these pointers as arguments of the trapped call; the syscall reads or
+    // writes them exactly as the guest's own call would.
+    put(c"--root".as_ptr() as usize);
+    put(c.root.as_ptr());
+    // SAFETY: the guest passed these pointers as arguments of the trapped call; the syscall reads or
+    // writes them exactly as the guest's own call would.
+    put(c"--tramp".as_ptr() as usize);
+    put(hex.as_ptr() as usize);
+    if script {
+        put(interp.as_ptr());
+        if !interp_arg.bytes().is_empty() {
+            put(interp_arg.as_ptr());
+        }
+        put(program.as_ptr());
+    } else {
+        put(program.as_ptr());
+    }
+    for k in 1..argc {
+        // SAFETY: k < argc.
+        put(unsafe { *argv.add(k) });
+    }
+    put(0);
+
+    // The new program must start with the guest's signal mask, not the handler's (all
+    // blocked); it is preserved across execve.
+    // SAFETY: the saved mask comes from the kernel's ucontext.
+    let mask = unsafe { arch::saved_mask(ctx) } & !SIGSYS_BIT;
+    // SAFETY: plain sigprocmask and execve with valid pointers that outlive the calls.
+    let r = unsafe {
+        syscall6(
+            nr::RT_SIGPROCMASK,
+            SIG_SETMASK,
+            &mask as *const u64 as usize,
+            0,
+            8,
+            0,
+            0,
+        );
+        syscall6(nr::EXECVE, c.loader.as_ptr(), block as usize, a[2], 0, 0, 0)
+    };
+    // execve failed: back to the handler's mask and release the argv block.
+    let all: u64 = !0;
+    // SAFETY: as above; the block is ours.
+    unsafe {
+        syscall6(
+            nr::RT_SIGPROCMASK,
+            SIG_SETMASK,
+            &all as *const u64 as usize,
+            0,
+            8,
+            0,
+            0,
+        );
+        syscall6(nr::MUNMAP, block as usize, bytes, 0, 0, 0, 0);
+    }
+    r
+}
+
+/// If `program` starts with `#!`, fills in the interpreter and its optional argument.
+fn shebang(program: &PathBuf, interp: &mut PathBuf, arg: &mut PathBuf) -> Result<bool, Errno> {
+    let fd = open_in_root(config().root_fd, program.as_cstr(), O_RDONLY | O_CLOEXEC, 0)?;
+    let mut head = [0u8; 256];
+    let n = sys::pread(fd, &mut head, 0);
+    let _ = sys::close(fd);
+    let n = n?;
+    let head = &head[..n];
+    if !head.starts_with(b"#!") {
+        return Ok(false);
+    }
+    let line = &head[2..];
+    let line = &line[..line.iter().position(|&b| b == b'\n').unwrap_or(line.len())];
+    let is_space = |b: &u8| *b == b' ' || *b == b'\t';
+    let start = line.iter().position(|b| !is_space(b)).unwrap_or(line.len());
+    let line = &line[start..];
+    let end = line.iter().position(is_space).unwrap_or(line.len());
+    if end == 0 {
+        return Err(Errno::ENOEXEC);
+    }
+    interp.push(&line[..end])?;
+    let rest = &line[end..];
+    let s = rest.iter().position(|b| !is_space(b)).unwrap_or(rest.len());
+    let e = rest.iter().rposition(|b| !is_space(b)).map_or(s, |p| p + 1);
+    if s < e {
+        arg.push(&rest[s..e])?;
+    }
+    Ok(true)
+}
+
+/// `0x...` lowercase hex, NUL-terminated, in `buf`.
+fn format_hex(mut v: usize, buf: &mut [u8; 19]) -> &[u8] {
+    let mut digits = [0u8; 16];
+    let mut n = 0;
+    loop {
+        let d = (v & 0xf) as u8;
+        digits[n] = if d < 10 { b'0' + d } else { b'a' + d - 10 };
+        n += 1;
+        v >>= 4;
+        if v == 0 {
+            break;
+        }
+    }
+    buf[0] = b'0';
+    buf[1] = b'x';
+    for k in 0..n {
+        buf[2 + k] = digits[n - 1 - k];
+    }
+    buf[2 + n] = 0;
+    &buf[..3 + n]
+}

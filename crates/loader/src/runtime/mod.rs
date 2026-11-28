@@ -1,0 +1,222 @@
+//! The guest runtime: the part of Lampara that lives inside every guest process.
+//!
+//! A seccomp filter traps the syscalls that take a path (see `filter.rs`); the `SIGSYS`
+//! handler (see `handler.rs`) translates the path into the rootfs and issues the real call.
+//! Every other syscall runs untouched (ADR-0004).
+//!
+//! **One trampoline per session.** The runtime's own syscalls go through a tiny `syscall;
+//! ret` stub at a random page chosen when the session starts. The filter allows trapped
+//! syscalls only from that page. Every process in the session maps the stub at the same
+//! address (the loader receives it as `--tramp`), so the filter, installed once and inherited
+//! across `fork` and `execve`, stays valid for the whole process tree and filters never stack.
+//!
+//! This is a compatibility layer, not a security boundary: the Android app sandbox is.
+
+mod arch;
+mod filter;
+mod handler;
+mod path;
+
+use core::cell::UnsafeCell;
+use core::ffi::CStr;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use syscall_abi::consts::*;
+use syscall_abi::{self as sys, nr, syscall6, Errno};
+
+pub use path::PathBuf;
+
+/// Signal number of `SIGSYS` on both supported architectures.
+const SIGSYS: usize = 31;
+/// Root directory descriptors are moved to this number or above, out of the guest's way.
+const ROOT_FD_MIN: usize = 900;
+
+/// Session-wide settings, written once before the handler is installed, then only read.
+pub struct Config {
+    /// Descriptor of the rootfs directory (`O_PATH`), at or above `ROOT_FD_MIN`.
+    pub root_fd: i32,
+    /// Canonical host path of the rootfs, no trailing slash.
+    pub root: PathBuf,
+    /// Host path of the loader executable, for re-entering it on `execve`.
+    pub loader: PathBuf,
+    /// The guest path of the running program, answered for `/proc/self/exe`.
+    pub exe: PathBuf,
+    /// Page address of the session trampoline.
+    pub trampoline: usize,
+}
+
+struct Global(UnsafeCell<Option<Config>>);
+// SAFETY: written once by the single thread that exists before the guest starts, read-only
+// afterwards (including from signal handlers on other threads).
+unsafe impl Sync for Global {}
+static CONFIG: Global = Global(UnsafeCell::new(None));
+
+/// The session configuration. Only called after `start` stored it.
+pub fn config() -> &'static Config {
+    // SAFETY: see `Global`; `start` stores it before any reader can run.
+    match unsafe { &*CONFIG.0.get() } {
+        Some(c) => c,
+        None => sys::exit_group(127),
+    }
+}
+
+/// Maps the trampoline page at `addr` and routes this process's syscalls through it.
+/// Must be the first thing a loader does when it joins an existing session, because the
+/// inherited filter traps path syscalls from anywhere else.
+pub fn join_trampoline(addr: usize, page: usize) -> Result<(), Errno> {
+    map_trampoline(addr, page)?;
+    // SAFETY: the page now holds the trampoline code, executable.
+    unsafe { sys::use_trampoline(addr) };
+    Ok(())
+}
+
+fn map_trampoline(addr: usize, page: usize) -> Result<(), Errno> {
+    // SAFETY: MAP_FIXED_NOREPLACE never replaces an existing mapping.
+    let at = unsafe {
+        sys::mmap(
+            addr,
+            page,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+            -1,
+            0,
+        )
+    }?;
+    if at != addr {
+        return Err(Errno::EEXIST);
+    }
+    // SAFETY: the page was just mapped writable and is ours alone.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            sys::TRAMPOLINE_CODE.as_ptr(),
+            addr as *mut u8,
+            sys::TRAMPOLINE_CODE.len(),
+        );
+        sys::mprotect(addr, page, PROT_READ | PROT_EXEC)?;
+    }
+    Ok(())
+}
+
+/// Picks a random page for a new session's trampoline and maps it. The range stays inside a
+/// 39-bit address space, the smallest used by arm64 Android kernels.
+fn new_trampoline(random: u64, page: usize) -> Result<usize, Errno> {
+    const LO: u64 = 0x10_0000_0000;
+    const SPAN: u64 = 0x20_0000_0000;
+    let mut r = random;
+    for _ in 0..16 {
+        let addr = ((LO + r % SPAN) as usize) & !(page - 1);
+        match map_trampoline(addr, page) {
+            Ok(()) => return Ok(addr),
+            Err(Errno::EEXIST) => r = r.rotate_left(17) ^ 0x9e37_79b9_7f4a_7c15,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(Errno::EEXIST)
+}
+
+static DEBUG: AtomicBool = AtomicBool::new(false);
+
+/// Reports platform-blocked syscalls on stderr (`LAMPARA_DEBUG=1`).
+pub fn set_debug(on: bool) {
+    DEBUG.store(on, Ordering::Relaxed);
+}
+
+/// Called by the handler when Android's filter, not ours, trapped a syscall.
+fn note_platform_block(number: usize) {
+    if !DEBUG.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut line = [0u8; 64];
+    let prefix = b"lampara: platform blocked syscall ";
+    line[..prefix.len()].copy_from_slice(prefix);
+    let mut n = prefix.len();
+    let mut digits = [0u8; 20];
+    let mut d = 0;
+    let mut v = number;
+    loop {
+        digits[d] = b'0' + (v % 10) as u8;
+        d += 1;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    while d > 0 {
+        d -= 1;
+        line[n] = digits[d];
+        n += 1;
+    }
+    let suffix = b", answered ENOSYS\n";
+    line[n..n + suffix.len()].copy_from_slice(suffix);
+    n += suffix.len();
+    let _ = sys::write_all(2, &line[..n]);
+}
+
+/// Installs the `SIGSYS` handler alone. Every guest gets it, with or without a rootfs, so a
+/// syscall that Android's app filter refuses fails with `ENOSYS` instead of killing the
+/// process. Must run before the loader's own first syscall that the platform might refuse.
+pub fn install_platform_handler() -> Result<(), Errno> {
+    handler::install(SIGSYS)
+}
+
+/// Moves the root descriptor out of the guest's usual range and returns the new number.
+pub fn park_root_fd(fd: i32) -> Result<i32, Errno> {
+    // SAFETY: fcntl(F_DUPFD_CLOEXEC) on a descriptor we own.
+    let high = sys::check(unsafe {
+        syscall6(
+            nr::FCNTL,
+            fd as usize,
+            F_DUPFD_CLOEXEC as usize,
+            ROOT_FD_MIN,
+            0,
+            0,
+            0,
+        )
+    })? as i32;
+    let _ = sys::close(fd);
+    Ok(high)
+}
+
+/// How this process joins the runtime.
+#[derive(Clone, Copy, Debug)]
+pub enum Session {
+    /// First process: create the trampoline and install the filter.
+    New { random: u64 },
+    /// Started by the runtime's `execve`: trampoline already joined, filter inherited.
+    Joined { trampoline: usize },
+}
+
+/// Stores the configuration, installs the `SIGSYS` handler and, for a new session, the
+/// trampoline and filter. After this, the guest may run.
+pub fn start(
+    session: Session,
+    root_fd: i32,
+    loader_path: &CStr,
+    exe: &CStr,
+    page: usize,
+) -> Result<(), Errno> {
+    let trampoline = match session {
+        Session::New { random } => new_trampoline(random, page)?,
+        Session::Joined { trampoline } => trampoline,
+    };
+
+    let mut root = PathBuf::new();
+    path::fd_path(root_fd, &mut root)?;
+    let config = Config {
+        root_fd,
+        root,
+        loader: PathBuf::from_cstr(loader_path)?,
+        exe: PathBuf::from_cstr(exe)?,
+        trampoline,
+    };
+    // SAFETY: single-threaded, before the handler exists (see `Global`).
+    unsafe { *CONFIG.0.get() = Some(config) };
+
+    handler::install(SIGSYS)?;
+    if let Session::New { .. } = session {
+        // SAFETY: the trampoline page holds the stub.
+        unsafe { sys::use_trampoline(trampoline) };
+        filter::install(trampoline)?;
+    }
+    Ok(())
+}

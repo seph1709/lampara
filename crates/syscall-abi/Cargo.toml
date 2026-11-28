@@ -1,0 +1,10 @@
+[package]
+name = "syscall-abi"
+description = "Raw Linux syscalls, numbers and constants for aarch64 and x86_64. No libc, no allocation."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

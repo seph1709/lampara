@@ -1,0 +1,190 @@
+//! The seccomp filter. Its shape keeps ordinary syscalls free (ADR-0004):
+//!
+//! 1. wrong architecture: kill (a guest can't switch syscall ABI to slip past the list);
+//! 2. syscall number not in the trapped list: allow. This decision depends only on the
+//!    number, so the kernel caches it and never runs the filter for these calls again;
+//! 3. trapped number from the session's trampoline page: allow (the runtime's own calls);
+//! 4. otherwise: `SECCOMP_RET_TRAP` tagged with `TRAP_MARK`, which raises `SIGSYS` in the
+//!    calling thread.
+
+use syscall_abi::{nr, syscall6, Errno};
+
+use super::arch::AUDIT_ARCH;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Insn {
+    code: u16,
+    jt: u8,
+    jf: u8,
+    k: u32,
+}
+
+#[repr(C)]
+struct Prog {
+    len: u16,
+    filter: *const Insn,
+}
+
+const LD_W_ABS: u16 = 0x20;
+const JEQ_K: u16 = 0x15;
+const AND_K: u16 = 0x54;
+const RET_K: u16 = 0x06;
+
+const RET_ALLOW: u32 = 0x7fff_0000;
+const RET_TRAP: u32 = 0x0003_0000;
+/// Data carried by our traps (`si_errno` in the handler). Android's own app filter traps
+/// with data 0, so the handler can tell the two apart.
+pub const TRAP_MARK: u32 = 0x4c4d; // "LM"
+const RET_KILL_PROCESS: u32 = 0x8000_0000;
+
+// struct seccomp_data offsets
+const OFF_NR: u32 = 0;
+const OFF_ARCH: u32 = 4;
+const OFF_IP_LO: u32 = 8;
+const OFF_IP_HI: u32 = 12;
+
+const fn stmt(code: u16, k: u32) -> Insn {
+    Insn {
+        code,
+        jt: 0,
+        jf: 0,
+        k,
+    }
+}
+const fn jump(code: u16, k: u32, jt: u8, jf: u8) -> Insn {
+    Insn { code, jt, jf, k }
+}
+
+/// Every syscall the runtime handles. Kept in one place so the filter and the handler cannot
+/// disagree (the handler passes through anything it does not rewrite).
+#[cfg(target_arch = "x86_64")]
+pub const TRAPPED: &[usize] = &[
+    nr::OPEN,
+    nr::OPENAT,
+    nr::OPENAT2,
+    nr::CREAT,
+    nr::STAT,
+    nr::LSTAT,
+    nr::NEWFSTATAT,
+    nr::STATX,
+    nr::ACCESS,
+    nr::FACCESSAT,
+    nr::FACCESSAT2,
+    nr::READLINK,
+    nr::READLINKAT,
+    nr::EXECVE,
+    nr::CHDIR,
+    nr::GETCWD,
+    nr::RT_SIGACTION,
+    nr::RT_SIGPROCMASK,
+    nr::MKDIR,
+    nr::RMDIR,
+    nr::UNLINK,
+    nr::CHMOD,
+    nr::CHOWN,
+    nr::LCHOWN,
+    nr::TRUNCATE,
+    nr::MKNOD,
+    nr::LINK,
+    nr::SYMLINK,
+    nr::RENAME,
+    nr::MKDIRAT,
+    nr::MKNODAT,
+    nr::FCHOWNAT,
+    nr::UNLINKAT,
+    nr::RENAMEAT,
+    nr::RENAMEAT2,
+    nr::LINKAT,
+    nr::SYMLINKAT,
+    nr::FCHMODAT,
+    nr::FCHMODAT2,
+    nr::UTIMENSAT,
+];
+
+#[cfg(target_arch = "aarch64")]
+pub const TRAPPED: &[usize] = &[
+    nr::OPENAT,
+    nr::OPENAT2,
+    nr::NEWFSTATAT,
+    nr::STATX,
+    nr::FACCESSAT,
+    nr::FACCESSAT2,
+    nr::READLINKAT,
+    nr::EXECVE,
+    nr::CHDIR,
+    nr::GETCWD,
+    nr::RT_SIGACTION,
+    nr::RT_SIGPROCMASK,
+    nr::TRUNCATE,
+    nr::MKDIRAT,
+    nr::MKNODAT,
+    nr::FCHOWNAT,
+    nr::UNLINKAT,
+    nr::RENAMEAT,
+    nr::RENAMEAT2,
+    nr::LINKAT,
+    nr::SYMLINKAT,
+    nr::FCHMODAT,
+    nr::FCHMODAT2,
+    nr::UTIMENSAT,
+];
+
+const MAX_TRAPPED: usize = 64;
+const PROG_LEN: usize = 4 + MAX_TRAPPED + 1 + 7;
+
+/// Installs the filter for this process and every descendant.
+///
+/// `trampoline` is the page-aligned address of the session trampoline.
+pub fn install(trampoline: usize) -> Result<(), Errno> {
+    let n = TRAPPED.len();
+    if n > MAX_TRAPPED {
+        return Err(Errno::E2BIG);
+    }
+    let mut p = [stmt(0, 0); PROG_LEN];
+    let mut i = 0;
+    let mut push = |insn: Insn| {
+        p[i] = insn;
+        i += 1;
+    };
+
+    push(stmt(LD_W_ABS, OFF_ARCH));
+    push(jump(JEQ_K, AUDIT_ARCH, 1, 0));
+    push(stmt(RET_K, RET_KILL_PROCESS));
+    push(stmt(LD_W_ABS, OFF_NR));
+    for (j, &number) in TRAPPED.iter().enumerate() {
+        // A match jumps over the remaining comparisons and the ALLOW, to the IP check.
+        push(jump(JEQ_K, number as u32, (n - j) as u8, 0));
+    }
+    push(stmt(RET_K, RET_ALLOW));
+    // IP check: allowed only when the call comes from the trampoline page.
+    push(stmt(LD_W_ABS, OFF_IP_HI));
+    push(jump(JEQ_K, (trampoline >> 32) as u32, 0, 4));
+    push(stmt(LD_W_ABS, OFF_IP_LO));
+    push(stmt(AND_K, 0xffff_f000));
+    push(jump(JEQ_K, (trampoline as u32) & 0xffff_f000, 0, 1));
+    push(stmt(RET_K, RET_ALLOW));
+    push(stmt(RET_K, RET_TRAP | TRAP_MARK));
+
+    let prog = Prog {
+        len: i as u16,
+        filter: p.as_ptr(),
+    };
+    const PR_SET_NO_NEW_PRIVS: usize = 38;
+    const SECCOMP_SET_MODE_FILTER: usize = 1;
+    // SAFETY: prctl with plain integers; seccomp reads `prog` and the `i` instructions it
+    // points to, all alive for the call.
+    unsafe {
+        syscall_abi::check(syscall6(nr::PRCTL, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0, 0))?;
+        syscall_abi::check(syscall6(
+            nr::SECCOMP,
+            SECCOMP_SET_MODE_FILTER,
+            0,
+            &prog as *const Prog as usize,
+            0,
+            0,
+            0,
+        ))?;
+    }
+    Ok(())
+}
