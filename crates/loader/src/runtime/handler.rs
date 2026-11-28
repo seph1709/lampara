@@ -17,7 +17,7 @@
 //!   at start-up (`path::probe`) or emulated with older ones.
 
 use syscall_abi::consts::*;
-use syscall_abi::{self as sys, nr, syscall6, Errno};
+use syscall_abi::{self as sys, nr, syscall6, unified, Errno};
 
 use super::arch;
 use super::config;
@@ -160,6 +160,10 @@ unsafe fn dispatch(number: usize, a: [usize; 6], ctx: *mut u8) -> isize {
                 nr::LINK => Some(linkat([CWD, a[0], CWD, a[1], 0, 0])),
                 nr::SYMLINK => Some(symlinkat([a[0], CWD, a[1], 0, 0, 0])),
                 nr::RENAME => Some(renameat([CWD, a[0], CWD, a[1], 0, 0], 0)),
+                nr::UTIME => Some(utime_legacy(a)),
+                nr::UTIMES => Some(utimes_legacy(CWD, a[0], a[1])),
+                nr::FUTIMESAT => Some(utimes_legacy(a[0], a[1], a[2])),
+                nr::USELIB => Some(err(Errno::ENOSYS)),
                 _ => None,
             };
             if let Some(r) = r {
@@ -168,6 +172,9 @@ unsafe fn dispatch(number: usize, a: [usize; 6], ctx: *mut u8) -> isize {
         }
         if let Some(call) = identity_call(number) {
             return identity::answer(call, a);
+        }
+        if let Some(e) = refusal(number) {
+            return err(e);
         }
         match number {
             nr::OPENAT => open_at(a[0], a[1], a[2], a[3]),
@@ -178,10 +185,21 @@ unsafe fn dispatch(number: usize, a: [usize; 6], ctx: *mut u8) -> isize {
             nr::FACCESSAT2 => access_at(a[1], a[2], a[3], number, a),
             nr::READLINKAT => readlink_at(a[1], a[2], a[3], number, a),
             nr::EXECVE => execve(a, ctx),
+            nr::EXECVEAT => execveat(a, ctx),
+            nr::BIND | nr::CONNECT => unix_address(number, a),
             nr::CHDIR => chdir(a),
             nr::GETCWD => getcwd(a[0], a[1]),
             nr::RT_SIGACTION => sigaction(a),
             nr::RT_SIGPROCMASK => sigprocmask(a),
+            nr::STATFS => statfs(a),
+            nr::GETXATTR | nr::SETXATTR | nr::LISTXATTR | nr::REMOVEXATTR => {
+                via_fd_link(number, a, false, number)
+            }
+            nr::LGETXATTR => via_fd_link(number, a, true, nr::GETXATTR),
+            nr::LSETXATTR => via_fd_link(number, a, true, nr::SETXATTR),
+            nr::LLISTXATTR => via_fd_link(number, a, true, nr::LISTXATTR),
+            nr::LREMOVEXATTR => via_fd_link(number, a, true, nr::REMOVEXATTR),
+            nr::INOTIFY_ADD_WATCH => inotify_add_watch(a),
             nr::TRUNCATE => truncate(a),
             nr::MKDIRAT => mkdirat(a),
             nr::MKNODAT => mknodat(a),
@@ -199,6 +217,38 @@ unsafe fn dispatch(number: usize, a: [usize; 6], ctx: *mut u8) -> isize {
             _ => pass(number, a),
         }
     }
+}
+
+/// Path syscalls that are never translated, answered as Linux would answer an unprivileged
+/// process or an older kernel, so none of them reaches the host's own filesystem.
+fn refusal(number: usize) -> Option<Errno> {
+    Some(match number {
+        // Need real kernel privileges, which an Android app never has.
+        nr::CHROOT
+        | nr::MOUNT
+        | nr::UMOUNT2
+        | nr::PIVOT_ROOT
+        | nr::SWAPON
+        | nr::SWAPOFF
+        | nr::ACCT
+        | nr::QUOTACTL
+        | nr::FANOTIFY_MARK => Errno::EPERM,
+        // No file handles on the app's filesystem from here.
+        nr::NAME_TO_HANDLE_AT => Errno::EOPNOTSUPP,
+        // Newer calls: callers fall back to the older ones, which are translated.
+        unified::OPEN_TREE
+        | unified::MOVE_MOUNT
+        | unified::FSCONFIG
+        | unified::MOUNT_SETATTR
+        | unified::SETXATTRAT
+        | unified::GETXATTRAT
+        | unified::LISTXATTRAT
+        | unified::REMOVEXATTRAT
+        | unified::OPEN_TREE_ATTR
+        | unified::FILE_GETATTR
+        | unified::FILE_SETATTR => Errno::ENOSYS,
+        _ => return None,
+    })
 }
 
 fn identity_call(number: usize) -> Option<Call> {
@@ -708,6 +758,120 @@ unsafe fn utimensat(a: [usize; 6]) -> isize {
     }
 }
 
+/// `statfs(path, buf)`: the filesystem holding the rootfs file, through an `O_PATH` descriptor.
+unsafe fn statfs(a: [usize; 6]) -> isize {
+    // SAFETY: the guest passed these pointers as arguments of the trapped call.
+    unsafe {
+        with_opath(a[0], false, nr::STATFS, a, |fd| {
+            sys6(nr::FSTATFS, [fd as usize, a[1], 0, 0, 0, 0])
+        })
+    }
+}
+
+/// Calls whose path is the first argument and that have no `*at` form (the xattr family):
+/// opens the rootfs path as `O_PATH` (without following a final symlink for the `l*` forms),
+/// then issues `target` on `/proc/self/fd/N`, which the kernel resolves to that very inode.
+unsafe fn via_fd_link(number: usize, a: [usize; 6], nofollow: bool, target: usize) -> isize {
+    // SAFETY: the guest passed these pointers as arguments of the trapped call.
+    unsafe {
+        with_opath(a[0], nofollow, number, a, |fd| {
+            let mut link = PathBuf::new();
+            match fd_link(fd, &mut link) {
+                Ok(()) => sys6(target, [link.as_ptr(), a[1], a[2], a[3], a[4], a[5]]),
+                Err(e) => err(e),
+            }
+        })
+    }
+}
+
+/// `inotify_add_watch(fd, path, mask)`: watches the rootfs inode. `IN_DONT_FOLLOW` is applied
+/// while resolving, then dropped (the /proc link must be followed to reach the inode).
+unsafe fn inotify_add_watch(a: [usize; 6]) -> isize {
+    const IN_DONT_FOLLOW: usize = 0x0200_0000;
+    let nofollow = a[2] & IN_DONT_FOLLOW != 0;
+    // SAFETY: the guest passed these pointers as arguments of the trapped call.
+    unsafe {
+        with_opath(a[1], nofollow, nr::INOTIFY_ADD_WATCH, a, |fd| {
+            let mut link = PathBuf::new();
+            match fd_link(fd, &mut link) {
+                Ok(()) => sys6(
+                    nr::INOTIFY_ADD_WATCH,
+                    [a[0], link.as_ptr(), a[2] & !IN_DONT_FOLLOW, 0, 0, 0],
+                ),
+                Err(e) => err(e),
+            }
+        })
+    }
+}
+
+/// `bind`/`connect` on a Unix socket with an absolute path: the socket file lives in the
+/// rootfs. Abstract sockets (leading NUL), relative paths and other families pass through.
+unsafe fn unix_address(number: usize, a: [usize; 6]) -> isize {
+    const AF_UNIX: u16 = 1;
+    const SUN_PATH: usize = 108;
+    let (addr, len) = (a[1], a[2]);
+    if addr == 0 || !(3..=2 + SUN_PATH).contains(&len) {
+        return pass(number, a);
+    }
+    // SAFETY: the guest passed a sockaddr of `len` bytes.
+    let raw = unsafe { core::slice::from_raw_parts(addr as *const u8, len) };
+    if u16::from_ne_bytes([raw[0], raw[1]]) != AF_UNIX || raw[2] == 0 {
+        return pass(number, a);
+    }
+    let path = &raw[2..];
+    let path = &path[..path.iter().position(|&b| b == 0).unwrap_or(path.len())];
+    if place(path) != Place::Root {
+        return pass(number, a);
+    }
+    let root = config().root.bytes();
+    if root.len() + path.len() + 1 > SUN_PATH {
+        return err(Errno::ENAMETOOLONG); // the host path does not fit in sun_path
+    }
+    let mut un = [0u8; 2 + SUN_PATH];
+    un[..2].copy_from_slice(&AF_UNIX.to_ne_bytes());
+    un[2..2 + root.len()].copy_from_slice(root);
+    un[2 + root.len()..2 + root.len() + path.len()].copy_from_slice(path);
+    let un_len = 2 + root.len() + path.len() + 1;
+    sys6(number, [a[0], un.as_ptr() as usize, un_len, 0, 0, 0])
+}
+
+/// x86_64 `utimes(path, timeval[2])` and `futimesat(dirfd, path, timeval[2])`, as
+/// `utimensat` on the resolved rootfs path (microseconds become nanoseconds).
+#[cfg(target_arch = "x86_64")]
+unsafe fn utimes_legacy(dirfd: usize, ptr: usize, tv: usize) -> isize {
+    let mut ts = [0i64; 4];
+    if tv != 0 {
+        // SAFETY: the guest passed two struct timeval.
+        let t = unsafe { core::slice::from_raw_parts(tv as *const i64, 4) };
+        ts = [t[0], t[1] * 1000, t[2], t[3] * 1000];
+    }
+    let times = if tv == 0 { 0 } else { ts.as_ptr() as usize };
+    // SAFETY: the guest passed this pointer as a path argument of the trapped call.
+    unsafe {
+        one(dirfd, ptr, true, |d, n| {
+            sys6(nr::UTIMENSAT, [d, n, times, 0, 0, 0])
+        })
+    }
+}
+
+/// x86_64 `utime(path, struct utimbuf *)`: whole seconds.
+#[cfg(target_arch = "x86_64")]
+unsafe fn utime_legacy(a: [usize; 6]) -> isize {
+    let mut ts = [0i64; 4];
+    if a[1] != 0 {
+        // SAFETY: the guest passed a struct utimbuf (actime, modtime).
+        let t = unsafe { core::slice::from_raw_parts(a[1] as *const i64, 2) };
+        ts = [t[0], 0, t[1], 0];
+    }
+    let times = if a[1] == 0 { 0 } else { ts.as_ptr() as usize };
+    // SAFETY: the guest passed this pointer as a path argument of the trapped call.
+    unsafe {
+        one(AT_FDCWD as isize as usize, a[0], true, |d, n| {
+            sys6(nr::UTIMENSAT, [d, n, times, 0, 0, 0])
+        })
+    }
+}
+
 unsafe fn truncate(a: [usize; 6]) -> isize {
     // SAFETY: the guest passed this pointer as a path argument of the trapped call.
     match unsafe { rooted(a[0]) } {
@@ -887,21 +1051,75 @@ unsafe fn symlinkat(a: [usize; 6]) -> isize {
 /// Re-enters the loader for the new program:
 /// `loader --root <root> --tramp <hex> --ids <ids> <program> [interp-arg] [script] argv[1..]`.
 unsafe fn execve(a: [usize; 6], ctx: *mut u8) -> isize {
-    let c = config();
     // SAFETY: the guest passed this pointer as a path argument of the trapped call.
     let path = match unsafe { PathBuf::from_guest(a[0]) } {
         Ok(p) => p,
         Err(e) => return err(e),
     };
-    let target = if path.bytes() == b"/proc/self/exe" {
-        PathBuf::from_cstr(c.exe.as_cstr())
+    match exec_name(path) {
+        // SAFETY: argv and envp are the guest's own.
+        Ok(target) => unsafe { exec_target(target, a[1], a[2], ctx) },
+        Err(e) => err(e),
+    }
+}
+
+/// `execveat(dirfd, path, argv, envp, flags)`, as an `execve` of the guest path it names.
+unsafe fn execveat(a: [usize; 6], ctx: *mut u8) -> isize {
+    // SAFETY: the guest passed this pointer as a path argument of the trapped call.
+    let path = match unsafe { PathBuf::from_guest(a[1]) } {
+        Ok(p) => p,
+        Err(e) => return err(e),
+    };
+    let named = if path.bytes().is_empty() && a[4] & AT_EMPTY_PATH as usize != 0 {
+        host_to_guest_fd(a[0] as i32, b"") // fexecve: the descriptor itself
+    } else if place(path.bytes()) == Place::Relative && a[0] as isize as i32 != AT_FDCWD {
+        host_to_guest_fd(a[0] as i32, path.bytes())
     } else {
         Ok(path)
     };
-    let Ok(target) = target else {
-        return err(Errno::ENAMETOOLONG);
-    };
+    match named.and_then(exec_name) {
+        // SAFETY: argv and envp are the guest's own.
+        Ok(target) => unsafe { exec_target(target, a[2], a[3], ctx) },
+        Err(e) => err(e),
+    }
+}
 
+/// The guest path of `dirfd` (plus `rest`), for descriptors inside the rootfs.
+fn host_to_guest_fd(dirfd: i32, rest: &[u8]) -> Result<PathBuf, Errno> {
+    let mut host = PathBuf::new();
+    super::path::fd_path(dirfd, &mut host)?;
+    let guest = to_guest(config().root.bytes(), host.bytes()).ok_or(Errno::EACCES)?;
+    let mut out = PathBuf::new();
+    out.push(guest)?;
+    if !rest.is_empty() {
+        if out.bytes() != b"/" {
+            out.push(b"/")?;
+        }
+        out.push(rest)?;
+    }
+    Ok(out)
+}
+
+/// Maps the names that do not point into the rootfs by spelling: `/proc/self/exe` is the
+/// running guest program; `/proc/self/fd/N` (glibc's `fexecve` fallback) is what N holds.
+fn exec_name(path: PathBuf) -> Result<PathBuf, Errno> {
+    let b = path.bytes();
+    if b == b"/proc/self/exe" {
+        return PathBuf::from_cstr(config().exe.as_cstr());
+    }
+    if let Some(digits) = b.strip_prefix(b"/proc/self/fd/") {
+        if !digits.is_empty() && digits.iter().all(u8::is_ascii_digit) && digits.len() < 10 {
+            let fd = digits.iter().fold(0i32, |n, d| n * 10 + (d - b'0') as i32);
+            return host_to_guest_fd(fd, b"");
+        }
+    }
+    Ok(path)
+}
+
+/// Re-enters the loader for `target` (a guest path), with the guest's argv and envp.
+unsafe fn exec_target(target: PathBuf, argv_ptr: usize, envp: usize, ctx: *mut u8) -> isize {
+    let c = config();
+    let a = [target.as_ptr(), argv_ptr, envp, 0, 0, 0];
     // The program as an absolute guest path.
     let mut program = PathBuf::new();
     let built = match place(target.bytes()) {
