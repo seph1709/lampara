@@ -64,6 +64,10 @@ bash reports each command's status and directory with a marker after each comman
 - Scrolling up with a finger pauses following and shows the jump button: a 48dp square,
   outlined, with a drawn arrow-to-baseline. Tapping it or reaching the bottom resumes following,
   and so does running a command.
+- While nothing prints, earlier output stays put to be read.
+- New output returns to the newest line unless a finger is on the screen. Holding the screen
+  keeps the text still while a command prints. There's a 600 ms grace after lifting so a fling
+  isn't cut short.
 - A two-finger drag scrolls 4× as far.
 - A queued follow re-checks at run time, so a scroll-up always wins.
 
