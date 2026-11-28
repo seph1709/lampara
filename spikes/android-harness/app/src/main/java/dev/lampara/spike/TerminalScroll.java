@@ -45,16 +45,12 @@ final class TerminalScroll extends ScrollView {
     void follow() {
         setFollowing(true);
         toBottom();
+        requestLayout(); // and again once any text added this frame is laid out
     }
 
-    /** Called after output is appended. */
+    /** Called after output is appended: the layout it triggers pins the view to the bottom. */
     void onContentAdded() {
-        if (following) post(this::followNow);
-    }
-
-    /** Deferred follow: re-checked when it runs, so a scroll-up made meanwhile wins. */
-    private void followNow() {
-        if (following) toBottom();
+        if (following) requestLayout();
     }
 
     private void toBottom() {
@@ -73,18 +69,30 @@ final class TerminalScroll extends ScrollView {
         if (listener != null) listener.onFollowingChanged(f);
     }
 
+    /**
+     * Following is applied after every layout, when the new text's height is known. (Scrolling
+     * from a posted callback could run before the layout and stop one chunk short of the end.)
+     * Covers new output, the keyboard opening, and rotation alike.
+     */
     @Override
-    protected void onSizeChanged(int w, int h, int oldw, int oldh) {
-        super.onSizeChanged(w, h, oldw, oldh);
-        if (following) post(this::followNow); // the keyboard opening must not hide the newest line
+    protected void onLayout(boolean changed, int l, int t, int r, int b) {
+        super.onLayout(changed, l, t, r, b);
+        if (following) toBottom();
+    }
+
+    /** The text never moves the view (e.g. to its selection cursor); only the reader does. */
+    @Override
+    public boolean requestChildRectangleOnScreen(View child, android.graphics.Rect rect, boolean immediate) {
+        return touching && super.requestChildRectangleOnScreen(child, rect, immediate);
     }
 
     @Override
     protected void onScrollChanged(int l, int t, int oldl, int oldt) {
         super.onScrollChanged(l, t, oldl, oldt);
         if (atBottom()) setFollowing(true);
-        // Programmatic scrolls only ever go to the bottom; anything else is the reader.
-        else if (touching || t < oldt) setFollowing(false);
+        // Only a finger pauses following (a fling continues a drag that already paused it).
+        else if (touching) setFollowing(false);
+        else if (following) post(() -> { if (following && !touching) toBottom(); });
     }
 
     @Override

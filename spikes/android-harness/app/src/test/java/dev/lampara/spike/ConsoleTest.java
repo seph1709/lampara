@@ -105,11 +105,31 @@ public class ConsoleTest {
         View scroll = (View) find(a.getWindow().getDecorView()).getParent();
         layout(a);
         int bottom = ((android.view.ViewGroup) scroll).getChildAt(0).getHeight() - scroll.getHeight();
-        scroll.scrollTo(0, bottom);
-        idle();
+        assertEquals("new output is followed to the very last line", bottom, scroll.getScrollY());
         assertTrue("follows at the bottom", ((TerminalScroll) scroll).isFollowing());
-        scroll.scrollTo(0, bottom - 1500); // upward: the reader scrolled back
+
+        // More output arrives: still pinned to the last line once it is laid out.
+        a.append("Reading package lists... Done\n");
+        a.drain();
+        layout(a);
+        int bottom2 = ((android.view.ViewGroup) scroll).getChildAt(0).getHeight() - scroll.getHeight();
+        assertTrue(bottom2 > bottom);
+        assertEquals("keeps following new lines", bottom2, scroll.getScrollY());
+
+        // A program asking to show the top (the text's cursor) does not pull the view away.
+        scroll.scrollTo(0, 0);
         idle();
+        assertTrue("only a finger pauses following", ((TerminalScroll) scroll).isFollowing());
+        layout(a);
+        assertEquals(bottom2, scroll.getScrollY());
+
+        // The reader drags up with a finger: following pauses.
+        long now = android.os.SystemClock.uptimeMillis();
+        scroll.dispatchTouchEvent(android.view.MotionEvent.obtain(now, now, android.view.MotionEvent.ACTION_DOWN, 100, 300, 0));
+        scroll.scrollTo(0, bottom2 - 1500);
+        scroll.dispatchTouchEvent(android.view.MotionEvent.obtain(now, now + 50, android.view.MotionEvent.ACTION_UP, 100, 300, 0));
+        idle();
+        layout(a);
         assertFalse("scrolling up pauses following", ((TerminalScroll) scroll).isFollowing());
         shot(a, "2-scrolled-up");
     }
