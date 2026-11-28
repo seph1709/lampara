@@ -1,0 +1,24 @@
+bash-5.2# echo one two FOUR
+one two FOUR
+bash-5.2# printf 'line %s\n' 1 2 3
+line 1
+line 2
+line 3
+bash-5.2# printf 'line %s\n' 1 2 3
+line 1
+line 2
+line 3
+bash-5.2#
+
+
+
+
+
+
+
+
+
+
+
+
+

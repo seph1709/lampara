@@ -1,21 +1,23 @@
-# Lampara's rcfile for the console's bash (pipes, not a terminal; started with --noediting,
-# since the line editor echoes every command back when reading from a pipe).
-# Ubuntu's own startup first, then the console protocol:
-#  - after each command, a marker the app reads for the exit status and the directory:
-#    RS <status> US <cwd> RS (0x1e, 0x1f; never in ordinary output);
-#  - an invisible prompt: the app draws its own. PS1 stays non-empty, because Ubuntu's
-#    bashrc files stop at `[ -z "$PS1" ] && return`; with it empty, `source ~/.bashrc`
-#    silently did nothing. Re-applied before every prompt, so re-sourcing a bashrc that sets
-#    a visible prompt never puts it in the output.
+# Lampara's rcfile for the console's bash (on a real terminal).
+#
 # A login shell's startup, as in a terminal on any Ubuntu machine: /etc/profile (which runs
 # /etc/bash.bashrc and /etc/profile.d/*.sh: tools such as rustup and nvm install there) and
 # ~/.profile (which runs ~/.bashrc). Fallbacks for a rootfs without them.
 if [ -f /etc/profile ]; then . /etc/profile; elif [ -f /etc/bash.bashrc ]; then . /etc/bash.bashrc; fi
 if [ -f "$HOME/.profile" ]; then . "$HOME/.profile"; elif [ -f "$HOME/.bashrc" ]; then . "$HOME/.bashrc"; fi
+
+# Shell integration, the marks many terminals understand (invisible on screen):
+#  - OSC 133;C when a command starts (bash prints PS0 after reading a command line);
+#  - OSC 133;D;<status> when it ends, and OSC 7 with the directory, before each prompt.
+# Lampara's top bar shows the command state and directory from them. Ubuntu's own prompt
+# (PS1) is left as it is.
 __lampara_prompt() {
   local s=$?
-  PS1='\[\]'
-  PS2=''
-  printf '\036%d\037%s\036' "$s" "$PWD"
+  printf '\033]133;D;%d\007\033]7;file://%s%s\007' "$s" "${HOSTNAME:-localhost}" "$PWD"
+  return $s
 }
-PROMPT_COMMAND=__lampara_prompt
+case ";${PROMPT_COMMAND:-};" in
+  *";__lampara_prompt;"*) ;;
+  *) PROMPT_COMMAND="__lampara_prompt${PROMPT_COMMAND:+;$PROMPT_COMMAND}" ;;
+esac
+PS0=$'\033]133;C\007'

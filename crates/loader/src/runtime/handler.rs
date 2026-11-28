@@ -216,6 +216,7 @@ unsafe fn dispatch(number: usize, a: [usize; 6], ctx: *mut u8) -> isize {
             nr::DUP3 => err(Errno::EBADF),
             unified::CLOSE_RANGE => close_range(a),
             nr::SOCKET => netlink_socket(a),
+            nr::GETSOCKOPT => peer_credentials(a),
             nr::FSTAT => {
                 let r = pass(nr::FSTAT, a);
                 if r == 0 {
@@ -871,6 +872,30 @@ fn netlink_socket(a: [usize; 6]) -> isize {
         return err(Errno::EPROTONOSUPPORT);
     }
     pass(nr::SOCKET, a)
+}
+
+/// `getsockopt(SO_PEERCRED)` (the filter traps no other option): a Unix socket peer's
+/// uid and gid as the guest's identity sees owners. The kernel reports the app's real uid
+/// for every peer, while each guest believes it is root: tmux's server refused its own
+/// client ("access not allowed"); D-Bus, PostgreSQL peer authentication and screen make the
+/// same check.
+fn peer_credentials(a: [usize; 6]) -> isize {
+    const SOL_SOCKET: usize = 1;
+    let r = pass(nr::GETSOCKOPT, a);
+    if r == 0 && a[1] as u32 as usize == SOL_SOCKET && a[3] != 0 {
+        // struct ucred { pid_t pid; uid_t uid; gid_t gid; }
+        // SAFETY: the kernel just filled the guest's buffer with a struct ucred.
+        unsafe {
+            let len = if a[4] != 0 { (a[4] as *const u32).read_unaligned() } else { 0 };
+            if len >= 12 {
+                let p = (a[3] + 4) as *mut u32;
+                let (u, g) = identity::view_owner(p.read_unaligned(), p.add(1).read_unaligned());
+                p.write_unaligned(u);
+                p.add(1).write_unaligned(g);
+            }
+        }
+    }
+    r
 }
 
 /// `close_range` around the root fd: Python's subprocess, `closefrom` and daemons close every

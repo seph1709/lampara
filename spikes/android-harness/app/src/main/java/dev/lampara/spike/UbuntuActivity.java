@@ -11,20 +11,14 @@ import android.net.LinkProperties;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
-import android.text.Editable;
-import android.text.InputType;
-import android.text.SpannableStringBuilder;
+import android.text.SpannableString;
 import android.text.Spanned;
 import android.text.TextUtils;
-import android.text.style.ForegroundColorSpan;
-import android.text.style.TypefaceSpan;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
-import android.view.inputmethod.EditorInfo;
-import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.ImageButton;
@@ -36,9 +30,7 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.InputStreamReader;
 import java.io.OutputStream;
-import java.io.Reader;
 import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.URL;
@@ -47,43 +39,37 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.security.MessageDigest;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.Locale;
-import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 /**
- * The Lampara console: real Ubuntu on the phone.
+ * The Lampara console: real Ubuntu on the phone, in a real terminal.
  *
  * <p>First run downloads Ubuntu Base 24.04 for the device's ABI from cdimage.ubuntu.com over
  * HTTPS, checks it against Canonical's SHA256SUMS, and unpacks it with Ubuntu's busybox tar
- * (bundled), run inside the new rootfs under the runtime. Then it runs Ubuntu's bash under the
- * runtime ({@code libgloader.so --root <rootfs>}).
+ * (bundled), run inside the new rootfs under the runtime. Then Ubuntu's bash runs under the
+ * runtime ({@code libgloader.so --root <rootfs>}) on a pseudo-terminal (Pty), drawn by
+ * TerminalView from an xterm-compatible TerminalEmulator: line programs and full-screen ones
+ * (vim, htop, nano, less, tmux, Claude Code) work as in any Linux terminal.
  *
- * <p>The console shows each command as a numbered entry: a five-block code strip (yellow block
- * travelling = running, white = done, red = failed, blue = Lampara's own messages), the command,
- * its output, and an "exit N · T s" line. bash reports each command's status and directory with
- * a marker (see assets/bashrc). I/O is pipes, not a terminal: line-based programs work (bash,
- * apt, gcc, git); full-screen ones (vim, top) need the terminal engine (M3).
+ * <p>The shell reports each command's start, exit status and directory with invisible
+ * terminal marks (OSC 133 and OSC 7, from assets/bashrc): the top bar's code strip shows the
+ * command state (yellow block travelling: running; white: done; red: failed) and the directory.
  */
-public final class UbuntuActivity extends Activity {
+public final class UbuntuActivity extends Activity implements TerminalView.Listener, TerminalView.ModifierListener {
     private static final String RELEASE_URL = "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/";
     private static final String MARKER = ".lampara-installed";
-    private static final int MAX_CHARS = 200_000;
-    private static final Pattern ANSI = Pattern.compile("\u001B\\[[0-9;?]*[ -/]*[@-~]|\u001B\\][^\u0007]*(\u0007|\u001B\\\\)|\u001B[()][0-9A-B]");
-    private static final char RS = '\u001e', US = '\u001f';
     private static final long PULSE_MS = 140;
 
     private TextView status;
-    private TextView output;
-    private TerminalScroll scroll;
+    private TerminalView term;
+    private TerminalSession session;
     private View latest;
-    private EditText input;
-    private volatile Process shell;
-    private volatile OutputStream shellIn;
+    private TextView ctrlKey, altKey;
+    private final CodeStrip strip = new CodeStrip(CodeStrip.State.SYSTEM, 1);
+    private boolean commandRunning;
+    private String cwd = "";
 
     private File rootfs() {
         return new File(getFilesDir(), "ubuntu");
@@ -94,9 +80,11 @@ public final class UbuntuActivity extends Activity {
         super.onCreate(state);
         installCrashReporter();
         buildUi();
+        session = newSession();
+        term.attach(session, this);
         showLastCrash();
         if (new File(rootfs(), MARKER).exists()) {
-            startShell();
+            runOnUiThread(this::startShell); // the terminal and the top bar belong to the main thread
         } else {
             new Thread(this::install, "install").start();
         }
@@ -104,19 +92,36 @@ public final class UbuntuActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        Process p = shell;
-        if (p != null) p.destroy();
-        output.removeCallbacks(pulse);
+        if (session != null) session.close();
+        status.removeCallbacks(pulse);
         super.onDestroy();
+    }
+
+    /** For tests and previews. */
+    TerminalView terminalView() {
+        return term;
+    }
+
+    TerminalSession session() {
+        return session;
+    }
+
+    private TerminalSession newSession() {
+        return new TerminalSession(24, 80, new TerminalEmulator.Client() {
+            @Override public void reply(byte[] b) { }
+            @Override public void onDirectory(String path) { setDirectory(path); }
+            @Override public void onCommandStart() { commandStarted(); }
+            @Override public void onCommandDone(int code) { commandDone(code); }
+        }, new TerminalSession.Listener() {
+            @Override public void onScreenChanged() { term.onScreenChanged(); }
+            @Override public void onExit(int code) { shellExited(code); }
+        });
     }
 
     // ------------------------------------------------------------------ layout
     //
-    // Familiar terminal layout (output fills the screen; input and an extra-keys row above the
+    // Familiar terminal layout (the terminal fills the screen; an extra-keys row above the
     // keyboard; everything else in one menu) in Lampara's own look: see Theme and DESIGN.md.
-
-    private final List<String> history = new ArrayList<>();
-    private int historyPos;
 
     private void buildUi() {
         getWindow().setStatusBarColor(Theme.GROUND);
@@ -141,27 +146,11 @@ public final class UbuntuActivity extends Activity {
         root.addView(topBar(), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56)));
         root.addView(hairline());
 
-        // Output: one selectable text, appended in place, so scrolled-up text never moves.
-        output = new TextView(this);
-        output.setTextColor(Theme.OUTPUT);
-        output.setTypeface(Theme.MONO);
-        output.setTextSize(13);
-        output.setLineSpacing(0, 1.15f);
-        output.setPadding(dp(16), dp(12), dp(16), dp(20));
-        // Selection first: turning it on re-sets the buffer as non-editable text. Output is
-        // added with TextView.append, which keeps the buffer editable (a null editable buffer
-        // crashed the app at launch on a phone).
-        output.setTextIsSelectable(true);
-        output.setText("", TextView.BufferType.EDITABLE);
-        output.setHighlightColor(0x5534_62D6);
-        scroll = new TerminalScroll(this);
-        scroll.setFillViewport(true);
-        scroll.setVerticalScrollBarEnabled(true);
-        scroll.addView(output);
-        scroll.setListener(following -> latest.setVisibility(following ? View.GONE : View.VISIBLE));
+        term = new TerminalView(this);
+        term.setPadding(dp(8), dp(6), dp(8), dp(6));
 
-        // Shown while the reader is scrolled up: back to the newest output.
-        latest = iconButton(Icons.Kind.LATEST, "Jump to latest output", v -> scroll.follow());
+        // Shown while the reader is scrolled back: return to the newest output.
+        latest = iconButton(Icons.Kind.LATEST, "Jump to latest output", v -> term.follow());
         GradientDrawable box = new GradientDrawable();
         box.setColor(Theme.SURFACE);
         box.setStroke(dp(1), Theme.HAIRLINE_STRONG);
@@ -169,22 +158,20 @@ public final class UbuntuActivity extends Activity {
         latest.setVisibility(View.GONE);
 
         FrameLayout stage = new FrameLayout(this);
-        stage.addView(scroll, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        stage.addView(term, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(dp(48), dp(48), Gravity.BOTTOM | Gravity.END);
         lp.setMargins(0, 0, dp(16), dp(16));
         stage.addView(latest, lp);
         root.addView(stage, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
 
         root.addView(hairline());
-        root.addView(inputRow());
-        root.addView(hairline());
         root.addView(extraKeys(), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
 
         setContentView(root);
-        input.requestFocus();
+        term.requestFocus();
     }
 
-    /** LAMPARA, the current directory, and the one menu. */
+    /** LAMPARA, the command state strip and directory, and the one menu. */
     private View topBar() {
         LinearLayout bar = new LinearLayout(this);
         bar.setGravity(Gravity.CENTER_VERTICAL);
@@ -210,10 +197,11 @@ public final class UbuntuActivity extends Activity {
     private static final String[][] ACTIONS = {
         {"Health check", "sh /.lampara/diagnose.sh"},
         {"System info", "head -2 /etc/os-release; uname -srm; id"},
-        {"Update package lists", "apt-get update"},
+        {"Update packages", "apt-get update && apt-get upgrade -y"},
         {"Try: install hello", "apt-get install -y hello && hello"},
         {"Try: compile C", "apt-get install -y gcc libc6-dev && printf '#include <stdio.h>\\nint main(){puts(\"C compiled on Android\");}' > /tmp/t.c && gcc /tmp/t.c -o /tmp/t && /tmp/t"},
         {"Benchmark: 100 processes", "time (for i in $(seq 100); do /bin/true; done)"},
+        {"Paste", null},
         {"Clear screen", null},
         {"Restart shell", null},
     };
@@ -224,6 +212,7 @@ public final class UbuntuActivity extends Activity {
         menu.setOnMenuItemClickListener(item -> {
             String[] a = ACTIONS[item.getItemId()];
             if (a[1] != null) runCommand(a[1]);
+            else if (a[0].equals("Paste")) pasteClipboard();
             else if (a[0].startsWith("Clear")) clear();
             else restartShell();
             return true;
@@ -231,65 +220,28 @@ public final class UbuntuActivity extends Activity {
         menu.show();
     }
 
-    private View inputRow() {
-        LinearLayout row = new LinearLayout(this);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(16), 0, dp(4), 0);
-        row.setMinimumHeight(dp(52));
-        TextView prompt = new TextView(this);
-        prompt.setText("#"); // root's prompt, as on any Linux machine
-        prompt.setTextColor(Theme.DIM);
-        prompt.setTypeface(Theme.MONO);
-        prompt.setTextSize(15);
-        row.addView(prompt);
-        input = new EditText(this);
-        input.setBackground(null);
-        input.setTextColor(Theme.INK);
-        input.setHintTextColor(Theme.DIM);
-        input.setHint("command");
-        input.setTypeface(Theme.MONO);
-        input.setTextSize(15);
-        input.setPadding(dp(12), dp(12), dp(8), dp(12));
-        input.setSingleLine(true);
-        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
-        input.setImeOptions(EditorInfo.IME_ACTION_SEND | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
-        input.setOnEditorActionListener((v, actionId, event) -> {
-            boolean enter = event != null && event.getKeyCode() == KeyEvent.KEYCODE_ENTER && event.getAction() == KeyEvent.ACTION_DOWN;
-            if (actionId == EditorInfo.IME_ACTION_SEND || enter) {
-                submit();
-                return true;
-            }
-            return false;
-        });
-        tintCursor(input);
-        row.addView(input, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        row.addView(iconButton(Icons.Kind.SEND, "Run", v -> submit()), new LinearLayout.LayoutParams(dp(48), dp(48)));
-        return row;
-    }
-
-    private void tintCursor(EditText e) {
-        if (Build.VERSION.SDK_INT >= 29) {
-            GradientDrawable caret = new GradientDrawable();
-            caret.setColor(Theme.INK);
-            caret.setSize(dp(2), dp(20));
-            e.setTextCursorDrawable(caret);
-        }
-        e.setHighlightColor(0x5534_62D6);
-    }
-
-    /** The keys a phone keyboard hides. Arrows are drawn; the rest are the characters they type. */
+    /** The keys a phone keyboard lacks. Modifiers stay armed (highlighted) for the next key. */
     private View extraKeys() {
         LinearLayout keys = new LinearLayout(this);
         keys.setGravity(Gravity.CENTER_VERTICAL);
         keys.setPadding(dp(4), 0, dp(4), 0);
-        keys.addView(textKey("^C", "Interrupt", v -> interrupt()));
-        keys.addView(drawnKey(Icons.Kind.UP, "Previous command", v -> historyStep(-1)));
-        keys.addView(drawnKey(Icons.Kind.DOWN, "Next command", v -> historyStep(1)));
-        keys.addView(drawnKey(Icons.Kind.LEFT, "Cursor left", v -> input.setSelection(Math.max(0, input.getSelectionStart() - 1))));
-        keys.addView(drawnKey(Icons.Kind.RIGHT, "Cursor right", v -> input.setSelection(Math.min(input.length(), input.getSelectionStart() + 1))));
+        keys.addView(textKey("ESC", "Escape", v -> term.pressKey(KeyEvent.KEYCODE_ESCAPE)));
+        ctrlKey = textKey("CTRL", "Control (applies to the next key)", v -> { term.armCtrl(); onModifiersUsed(); });
+        keys.addView(ctrlKey);
+        altKey = textKey("ALT", "Alt (applies to the next key)", v -> { term.armAlt(); onModifiersUsed(); });
+        keys.addView(altKey);
+        keys.addView(textKey("TAB", "Tab", v -> term.pressKey(KeyEvent.KEYCODE_TAB)));
+        keys.addView(drawnKey(Icons.Kind.LEFT, "Left", v -> term.pressKey(KeyEvent.KEYCODE_DPAD_LEFT)));
+        keys.addView(drawnKey(Icons.Kind.DOWN, "Down", v -> term.pressKey(KeyEvent.KEYCODE_DPAD_DOWN)));
+        keys.addView(drawnKey(Icons.Kind.UP, "Up", v -> term.pressKey(KeyEvent.KEYCODE_DPAD_UP)));
+        keys.addView(drawnKey(Icons.Kind.RIGHT, "Right", v -> term.pressKey(KeyEvent.KEYCODE_DPAD_RIGHT)));
         for (String k : new String[] {"-", "/", "|", "~", ">", "&", ";", "$", "*", "'", "\""}) {
-            keys.addView(textKey(k, null, v -> insert(k)));
+            keys.addView(textKey(k, null, v -> term.typeText(k)));
         }
+        keys.addView(textKey("HOME", "Home", v -> term.pressKey(KeyEvent.KEYCODE_MOVE_HOME)));
+        keys.addView(textKey("END", "End", v -> term.pressKey(KeyEvent.KEYCODE_MOVE_END)));
+        keys.addView(textKey("PGUP", "Page up", v -> term.pressKey(KeyEvent.KEYCODE_PAGE_UP)));
+        keys.addView(textKey("PGDN", "Page down", v -> term.pressKey(KeyEvent.KEYCODE_PAGE_DOWN)));
         HorizontalScrollView sv = new HorizontalScrollView(this);
         sv.setHorizontalScrollBarEnabled(false);
         sv.setBackgroundColor(Theme.SURFACE);
@@ -297,15 +249,27 @@ public final class UbuntuActivity extends Activity {
         return sv;
     }
 
-    private View textKey(String label, String description, View.OnClickListener l) {
+    /** Armed modifiers are shown in the running colour; used up, back to ink. */
+    @Override
+    public void onModifiersUsed() {
+        if (ctrlKey == null) return;
+        ctrlKey.setTextColor(term.ctrlArmed() ? Theme.CODE_RUNNING : Theme.INK);
+        altKey.setTextColor(term.altArmed() ? Theme.CODE_RUNNING : Theme.INK);
+    }
+
+    private TextView textKey(String label, String description, View.OnClickListener l) {
         TextView key = new TextView(this);
         key.setText(label);
         key.setTextColor(Theme.INK);
-        key.setTypeface(Theme.MONO);
-        key.setTextSize(15);
+        if (label.length() > 1) {
+            Theme.caps(key, this, 11); // named keys in the wide caps; symbols in mono
+        } else {
+            key.setTypeface(Theme.MONO);
+            key.setTextSize(15);
+        }
         key.setGravity(Gravity.CENTER);
         key.setMinWidth(dp(44));
-        key.setPadding(dp(8), 0, dp(8), 0);
+        key.setPadding(dp(10), 0, dp(10), 0);
         key.setBackground(ripple());
         key.setOnClickListener(l);
         if (description != null) key.setContentDescription(description);
@@ -346,6 +310,100 @@ public final class UbuntuActivity extends Activity {
         return Theme.dp(this, v);
     }
 
+    // ------------------------------------------------------------------ terminal events
+
+    @Override
+    public void onFollowingChanged(boolean following) {
+        latest.setVisibility(following ? View.GONE : View.VISIBLE);
+    }
+
+    @Override
+    public void onGridChanged(int rows, int cols) {
+        // the session already told the program its new size
+    }
+
+    private void setDirectory(String path) {
+        cwd = path;
+        showStatus();
+    }
+
+    private void commandStarted() {
+        commandRunning = true;
+        strip.state = CodeStrip.State.RUNNING;
+        status.removeCallbacks(pulse);
+        if (animations()) status.postDelayed(pulse, PULSE_MS);
+        showStatus();
+    }
+
+    private void commandDone(int code) {
+        if (!commandRunning) return; // the first prompt: nothing ran yet
+        commandRunning = false;
+        status.removeCallbacks(pulse);
+        strip.state = code == 0 ? CodeStrip.State.OK : CodeStrip.State.FAILED;
+        showStatus();
+    }
+
+    /** The code strip (command state) followed by the directory, ~ for /root. */
+    private void showStatus() {
+        String dir = cwd.equals("/root") ? "~" : cwd.startsWith("/root/") ? "~" + cwd.substring(5) : cwd;
+        SpannableString s = new SpannableString("   " + dir);
+        if (strip.blockPx() == 1) strip.setBlockPx(dp(5));
+        s.setSpan(strip, 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        status.setText(s);
+    }
+
+    private void setStatus(String s) {
+        runOnUiThread(() -> status.setText(s));
+    }
+
+    /** The signature move: a yellow block travelling the strip while a command runs. */
+    private final Runnable pulse = new Runnable() {
+        @Override
+        public void run() {
+            if (!commandRunning) return;
+            strip.phase++;
+            status.invalidate();
+            status.postDelayed(this, PULSE_MS);
+        }
+    };
+
+    /** Off when the system's animator scale is 0 (reduced motion): the strip then stays lit. */
+    private boolean animations() {
+        return Settings.Global.getFloat(getContentResolver(), Settings.Global.ANIMATOR_DURATION_SCALE, 1f) > 0f;
+    }
+
+    /** Lampara's own messages in the terminal: a blue block, then the text. */
+    void system(String text) {
+        runOnUiThread(() -> session.print("\033[38;2;52;98;214m■\033[0m \033[1mLampara\033[0m  " + text + "\n"));
+    }
+
+    /** Plain text from the app (install progress) in the terminal. */
+    void append(String text) {
+        runOnUiThread(() -> session.print(text));
+    }
+
+    /** Types a command line into the shell, as if typed. */
+    private void runCommand(String line) {
+        if (session == null || !session.running()) return;
+        term.follow();
+        session.write(line + "\r");
+    }
+
+    private void pasteClipboard() {
+        android.content.ClipboardManager cm = getSystemService(android.content.ClipboardManager.class);
+        if (cm == null || cm.getPrimaryClip() == null || cm.getPrimaryClip().getItemCount() == 0) return;
+        term.paste(cm.getPrimaryClip().getItemAt(0).coerceToText(this).toString());
+    }
+
+    /** Clears the screen and scrollback; the shell redraws its prompt (Ctrl-L). */
+    void clear() {
+        session.emulator.append("\033[H\033[2J\033[3J");
+        term.onScreenChanged();
+        if (session.running()) session.write("\f");
+    }
+
+    // ------------------------------------------------------------------ crash reports
+
     /** Saves any crash's stack trace; the next launch shows it, so a crash explains itself. */
     private void installCrashReporter() {
         File report = new File(getFilesDir(), "last-crash.txt");
@@ -373,256 +431,45 @@ public final class UbuntuActivity extends Activity {
         report.delete();
     }
 
-    // ------------------------------------------------------------------ input
+    // ------------------------------------------------------------------ shell
 
-    private void submit() {
-        String line = input.getText().toString();
-        input.setText("");
-        if (!line.trim().isEmpty() && (history.isEmpty() || !history.get(history.size() - 1).equals(line))) history.add(line);
-        historyPos = history.size();
-        runCommand(line);
-    }
-
-    private void historyStep(int d) {
-        if (d < 0 && historyPos > 0) setInput(history.get(--historyPos));
-        else if (d > 0 && historyPos < history.size() - 1) setInput(history.get(++historyPos));
-        else if (d > 0) {
-            historyPos = history.size();
-            setInput("");
+    private void startShell() {
+        try {
+            File root = rootfs();
+            installTools(root);
+            ensureHostname(root);
+            String loader = loader().getAbsolutePath();
+            String[] argv = {loader, "--root", root.getAbsolutePath(), "/bin/bash", "--rcfile", "/.lampara/bashrc", "-i"};
+            String[] env = {
+                // Nothing of Android's environment leaks into Ubuntu. ~/.local/bin first, as
+                // Ubuntu's ~/.profile does: user installers (pipx, uv, Claude Code) put
+                // programs there, and they should work without editing PATH.
+                "PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                "HOME=/root", "USER=root", "LOGNAME=root", "SHELL=/bin/bash",
+                "TERM=xterm-256color", "COLORTERM=truecolor", "LANG=C.UTF-8",
+                "TMPDIR=/tmp", "TZ=" + java.util.TimeZone.getDefault().getID(),
+            };
+            session.start(loader, argv, env, new File(root, "root").getAbsolutePath());
+            showStatus();
+        } catch (Throwable e) { // UnsatisfiedLinkError too: the terminal library is missing
+            system("Cannot start the terminal: " + e);
         }
     }
 
-    private void insert(String k) {
-        int at = Math.max(0, input.getSelectionStart());
-        input.getText().insert(at, k);
+    private void shellExited(int code) {
+        commandRunning = false;
+        status.removeCallbacks(pulse);
+        system("The shell exited (status " + code + "). Open the menu and choose Restart shell.");
     }
 
-    private void setInput(String s) {
-        input.setText(s);
-        input.setSelection(s.length());
+    private void restartShell() {
+        if (session != null) session.close();
+        session = newSession();
+        term.attach(session, this);
+        system("Restarting bash");
+        startShell();
     }
 
-    private void setStatus(String s) {
-        runOnUiThread(() -> status.setText(s));
-    }
-
-    // ------------------------------------------------------------------ entries
-    //
-    // Everything shown goes through one ordered queue of events (text, entry starts, bash's
-    // status markers), drained once per frame on the UI thread, so output and entry state can
-    // never be shown out of order and a fast producer costs one layout per frame.
-
-    /** A running command, or a block of Lampara's own messages. */
-    private static final class Entry {
-        final CodeStrip strip;
-        final long started = System.nanoTime();
-
-        Entry(CodeStrip strip) {
-            this.strip = strip;
-        }
-    }
-
-    private static final class Start {
-        final String command; // null: a system entry, titled by `title`
-        final String title;
-
-        Start(String command, String title) {
-            this.command = command;
-            this.title = title;
-        }
-    }
-
-    private static final class Mark {
-        final int status;
-        final String cwd;
-
-        Mark(int status, String cwd) {
-            this.status = status;
-            this.cwd = cwd;
-        }
-    }
-
-    private final List<Object> events = new ArrayList<>();
-    private boolean drainScheduled;
-    /** UI thread only. */
-    private Entry running;
-    private int entryCount;
-    private boolean lineOpen; // the last text appended did not end with a newline
-    private String cwd = "";
-
-    private void post(Object event) {
-        synchronized (events) {
-            int last = events.size() - 1;
-            if (event instanceof String && last >= 0 && events.get(last) instanceof String) {
-                events.set(last, events.get(last) + (String) event);
-            } else {
-                events.add(event);
-            }
-            if (drainScheduled) return;
-            drainScheduled = true;
-        }
-        runOnUiThread(() -> output.postOnAnimation(this::drain));
-    }
-
-    /** Output text, under the current entry. */
-    void append(String s) {
-        if (!s.isEmpty()) post(s);
-    }
-
-    /** Opens a command's entry without a shell behind it (tests, previews). */
-    void showCommand(String line) {
-        post(new Start(line, null));
-    }
-
-    /** Opens a block of Lampara's own messages (blue strip). */
-    void system(String title) {
-        post(new Start(null, title));
-    }
-
-    void drain() {
-        List<Object> batch;
-        synchronized (events) {
-            batch = new ArrayList<>(events);
-            events.clear();
-            drainScheduled = false;
-        }
-        if (batch.isEmpty()) return;
-        for (Object e : batch) {
-            if (e instanceof String) text((String) e);
-            else if (e instanceof Start) start((Start) e);
-            else if (e instanceof Mark) mark((Mark) e);
-        }
-        Editable buf = output.getEditableText();
-        if (buf != null && buf.length() > MAX_CHARS) {
-            // Cut at a line boundary so no entry header is left half drawn.
-            int cut = buf.length() - MAX_CHARS;
-            int nl = TextUtils.indexOf(buf, '\n', cut);
-            buf.delete(0, nl < 0 ? cut : nl + 1);
-        }
-        scroll.onContentAdded();
-    }
-
-    private void text(String s) {
-        output.append(s);
-        lineOpen = !s.endsWith("\n");
-    }
-
-    private void start(Start s) {
-        finishRunning(-1);
-        CodeStrip strip = new CodeStrip(s.command == null ? CodeStrip.State.SYSTEM : CodeStrip.State.RUNNING, dp(6));
-        String label = s.command == null ? "Lampara" : String.format(Locale.ROOT, "%03d", ++entryCount);
-        header(strip, label, s.command == null ? s.title : s.command);
-        if (s.command != null) {
-            running = new Entry(strip);
-            if (animations()) {
-                output.removeCallbacks(pulse);
-                output.postDelayed(pulse, PULSE_MS);
-            }
-        }
-    }
-
-    /** An entry's first line: code strip, number (wide caps), then the command in full ink. */
-    private void header(CodeStrip strip, String label, String title) {
-        SpannableStringBuilder b = new SpannableStringBuilder();
-        if (output.length() > 0) b.append(lineOpen ? "\n\n" : "\n");
-        int at = b.length();
-        b.append('\u2007');
-        b.setSpan(strip, at, b.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        b.append("   ");
-        at = b.length();
-        b.append(label.toUpperCase(Locale.ROOT));
-        b.setSpan(new TypefaceSpan(Theme.wide(this)), at, b.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        b.setSpan(new android.text.style.RelativeSizeSpan(0.85f), at, b.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        b.setSpan(new ForegroundColorSpan(Theme.DIM), at, b.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        b.append("   ");
-        at = b.length();
-        b.append(title);
-        b.setSpan(new ForegroundColorSpan(Theme.INK), at, b.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        b.append('\n');
-        output.append(b);
-        lineOpen = false;
-    }
-
-    /** bash finished a command (or started): its status and directory. */
-    private void mark(Mark m) {
-        if (!m.cwd.equals(cwd)) {
-            cwd = m.cwd;
-            status.setText(cwd.equals("/root") ? "~" : cwd.startsWith("/root/") ? "~" + cwd.substring(5) : cwd);
-        }
-        finishRunning(m.status);
-    }
-
-    /** Closes the running entry: strip state and its exit line (status < 0: superseded). */
-    private void finishRunning(int code) {
-        Entry e = running;
-        if (e == null) return;
-        running = null;
-        output.removeCallbacks(pulse);
-        if (code < 0) {
-            e.strip.state = CodeStrip.State.OK;
-            output.invalidate();
-            return;
-        }
-        e.strip.state = code == 0 ? CodeStrip.State.OK : CodeStrip.State.FAILED;
-        double secs = (System.nanoTime() - e.started) / 1e9;
-        SpannableStringBuilder b = new SpannableStringBuilder();
-        if (lineOpen) b.append('\n');
-        int at = b.length();
-        b.append(String.format(Locale.ROOT, "exit %d · %.2f s", code, secs));
-        b.setSpan(new ForegroundColorSpan(code == 0 ? Theme.DIM : Theme.CODE_FAILED), at, b.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        b.append('\n');
-        output.append(b);
-        lineOpen = false;
-        output.invalidate();
-    }
-
-    /** The signature move: a yellow block travelling the running entry's strip. */
-    private final Runnable pulse = new Runnable() {
-        @Override
-        public void run() {
-            Entry e = running;
-            if (e == null) return;
-            e.strip.phase++;
-            output.invalidate();
-            output.postDelayed(this, PULSE_MS);
-        }
-    };
-
-    /** Off when the system's animator scale is 0 (reduced motion): the strip then stays lit. */
-    private boolean animations() {
-        return Settings.Global.getFloat(getContentResolver(), Settings.Global.ANIMATOR_DURATION_SCALE, 1f) > 0f;
-    }
-
-    void clear() {
-        drain();
-        output.setText("", TextView.BufferType.EDITABLE);
-        lineOpen = false;
-        // A command still going keeps its entry: same strip, same number, still pulsing.
-        if (running != null) header(running.strip, String.format(Locale.ROOT, "%03d", entryCount), "(running)");
-        scroll.follow();
-    }
-
-    /** Runs a command line as a new entry, or, while a command runs, sends it to that command. */
-    private void runCommand(String line) {
-        OutputStream in = shellIn;
-        if (in == null || line == null) return;
-        drain(); // `running` must reflect everything bash has reported so far
-        if (running == null) {
-            if (line.trim().isEmpty()) return;
-            post(new Start(line, null));
-        } else {
-            append(line + "\n"); // no terminal echo over pipes: show what was typed to the program
-        }
-        scroll.follow();
-        new Thread(() -> {
-            try {
-                in.write((line + "\n").getBytes(StandardCharsets.UTF_8));
-                in.flush();
-            } catch (IOException e) {
-                append("[cannot write to bash: " + e.getMessage() + "]\n");
-            }
-        }, "shell-in").start();
-    }
     // ------------------------------------------------------------------ install
 
     private void install() {
@@ -680,7 +527,7 @@ public final class UbuntuActivity extends Activity {
             configureNetwork(root);
             write(new File(root, MARKER), name + "\n");
             system("Ubuntu is installed. Type a command below, or open the menu for shortcuts.");
-            startShell();
+            runOnUiThread(this::startShell); // the terminal and the top bar belong to the main thread
         } catch (Throwable e) {
             system("Install failed. Close and reopen the app to retry.");
             append(e + "\n");
@@ -740,50 +587,6 @@ public final class UbuntuActivity extends Activity {
         ensureHostname(root);
     }
 
-    // ------------------------------------------------------------------ shell
-
-    private void startShell() {
-        setStatus("ubuntu 24.04");
-        try {
-            File root = rootfs();
-            installTools(root);
-            ensureHostname(root);
-            List<String> cmd = new ArrayList<>();
-            cmd.add(loader().getAbsolutePath());
-            cmd.add("--root");
-            cmd.add(root.getAbsolutePath());
-            cmd.add("/bin/bash");
-            cmd.add("--noediting"); // the line editor echoes each command back over a pipe
-            cmd.add("--rcfile");
-            cmd.add("/.lampara/bashrc");
-            cmd.add("-i");
-            ProcessBuilder pb = new ProcessBuilder(cmd).redirectErrorStream(true).directory(new File(root, "root"));
-            Map<String, String> env = pb.environment();
-            env.clear(); // nothing of Android's environment leaks into Ubuntu
-            // ~/.local/bin first, as Ubuntu's ~/.profile does: user installers (Claude Code, pipx) put
-            // programs there, and they should work without editing PATH.
-            env.put("PATH", "/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
-            env.put("HOME", "/root");
-            env.put("USER", "root");
-            env.put("SHELL", "/bin/bash");
-            env.put("TERM", "dumb");
-            env.put("LANG", "C.UTF-8");
-            env.put("TMPDIR", "/tmp");
-            env.put("DEBIAN_FRONTEND", "noninteractive");
-            // Output is a pipe, so programs buffer it in blocks; Python then shows a script's
-            // progress only when it ends. (Every program prints as it goes once the terminal
-            // engine gives it a real terminal.)
-            env.put("PYTHONUNBUFFERED", "1");
-            Process p = pb.start();
-            shell = p;
-            shellIn = p.getOutputStream();
-            new Thread(() -> pump(p), "shell-out").start();
-        } catch (Exception e) {
-            system("Cannot start bash");
-            append(e + "\n");
-        }
-    }
-
     /**
      * The machine's own name resolves, as on any Ubuntu install: sudo and others look it up
      * ("sudo: unable to resolve host"). Added once, keeping whatever else /etc/hosts holds.
@@ -815,129 +618,6 @@ public final class UbuntuActivity extends Activity {
         copyAsset("diagnose.sh", new File(tools, "diagnose.sh"));
         copyAsset("bashrc", new File(tools, "bashrc"));
     }
-
-    private void pump(Process p) {
-        StringBuilder carry = new StringBuilder();
-        try (Reader r = new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8)) {
-            char[] buf = new char[8192];
-            int n;
-            while ((n = r.read(buf)) > 0) {
-                carry.append(buf, 0, n);
-                parse(carry);
-            }
-            if (carry.length() > 0) append(clean(carry.toString()));
-            int code = p.waitFor();
-            system("bash exited with status " + code + ". Open the menu and choose Restart shell.");
-        } catch (Throwable e) {
-            system("Shell output closed: " + e);
-        }
-    }
-
-    /**
-     * Splits bash's output into text and status markers (RS status US cwd RS, from
-     * assets/bashrc). A marker cut across reads stays in {@code carry} for the next read.
-     */
-    void parse(StringBuilder carry) {
-        int from = 0;
-        while (true) {
-            int open = carry.indexOf(String.valueOf(RS), from);
-            if (open < 0) {
-                emit(carry, from, carry.length());
-                carry.setLength(0);
-                return;
-            }
-            emit(carry, from, open);
-            int sep = carry.indexOf(String.valueOf(US), open + 1);
-            int close = sep < 0 ? -1 : carry.indexOf(String.valueOf(RS), sep + 1);
-            if (close < 0) {
-                if (carry.length() - open > 8192) { // not a marker after all: show it as text
-                    emit(carry, open, carry.length());
-                    carry.setLength(0);
-                } else {
-                    carry.delete(0, open);
-                }
-                return;
-            }
-            int code;
-            try {
-                code = Integer.parseInt(carry.substring(open + 1, sep));
-            } catch (NumberFormatException e) {
-                emit(carry, open, close + 1);
-                from = close + 1;
-                continue;
-            }
-            post(new Mark(code, carry.substring(sep + 1, close)));
-            from = close + 1;
-        }
-    }
-
-    private void emit(CharSequence s, int from, int to) {
-        if (to > from) append(clean(s.subSequence(from, to).toString()));
-    }
-
-    private static String clean(String s) {
-        s = ANSI.matcher(s).replaceAll("").replace("\r\n", "\n").replace("\r", "");
-        // bash's job-control warnings without a terminal are expected noise
-        return s.replaceAll("bash: cannot set terminal process group[^\n]*\n|bash: no job control in this shell\n", "");
-    }
-
-    /** Ctrl-C: SIGINT to every process under the shell (the running command), not the shell. */
-    private void interrupt() {
-        int shellPid = pidOf(shell);
-        if (shellPid <= 0) return;
-        int sent = 0;
-        for (int pid : descendants(shellPid)) {
-            android.os.Process.sendSignal(pid, 2);
-            sent++;
-        }
-        if (sent > 0) append("^C\n");
-    }
-
-    /** Android's Process implementation prints "pid=N" in toString. */
-    private static int pidOf(Process p) {
-        if (p == null) return -1;
-        Matcher m = Pattern.compile("pid=(\\d+)").matcher(p.toString());
-        return m.find() ? Integer.parseInt(m.group(1)) : -1;
-    }
-
-    /** Every process whose parent chain leads to `ancestor` (from /proc/N/stat). */
-    private static List<Integer> descendants(int ancestor) {
-        java.util.Map<Integer, Integer> parent = new java.util.HashMap<>();
-        File[] procs = new File("/proc").listFiles();
-        if (procs != null) for (File f : procs) {
-            String n = f.getName();
-            if (!n.matches("\\d+")) continue;
-            try {
-                String stat = new String(readAll(new java.io.FileInputStream(new File(f, "stat"))), StandardCharsets.UTF_8);
-                String[] after = stat.substring(stat.lastIndexOf(')') + 2).split(" ");
-                parent.put(Integer.parseInt(n), Integer.parseInt(after[1]));
-            } catch (Exception ignored) {
-                // process gone or not readable
-            }
-        }
-        List<Integer> out = new ArrayList<>();
-        for (Map.Entry<Integer, Integer> e : parent.entrySet()) {
-            int p = e.getValue();
-            for (int hops = 0; p > 1 && hops < 64; hops++) {
-                if (p == ancestor) { out.add(e.getKey()); break; }
-                Integer next = parent.get(p);
-                if (next == null) break;
-                p = next;
-            }
-        }
-        return out;
-    }
-
-    private void restartShell() {
-        Process p = shell;
-        if (p != null) p.destroy();
-        drain();
-        finishRunning(-1);
-        system("Restarting bash");
-        startShell();
-    }
-
-    // ------------------------------------------------------------------ helpers
 
     private File loader() {
         return new File(getApplicationInfo().nativeLibraryDir, "libgloader.so");
