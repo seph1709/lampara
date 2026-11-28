@@ -13,12 +13,18 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WORK="${WORK:-$ROOT/target/campaign}"
 RFS="$WORK/rootfs"
 LOGS="$WORK/logs"
-L="$ROOT/target/x86_64-unknown-linux-gnu/debug/gloader"
+# The release build: what ships, and fast enough for real installs (the debug build is ~10x
+# slower on syscall-heavy work).
+L="$ROOT/target/x86_64-unknown-linux-gnu/release/gloader"
 AL="$ROOT/target/android_like"
 
-(cd "$ROOT" && cargo build -q -p loader --target x86_64-unknown-linux-gnu) || exit 1
+(cd "$ROOT" && cargo build -q -p loader --target x86_64-unknown-linux-gnu --release) || exit 1
+# A private copy, so rebuilding the loader during a run cannot change it under running cases.
+cp "$L" "$WORK/gloader" 2>/dev/null || { mkdir -p "$WORK" && cp "$L" "$WORK/gloader"; }
+L="$WORK/gloader"
 cc -O2 -o "$AL" "$ROOT/spikes/platform-filter/android_like.c" || exit 1
 mkdir -p "$LOGS"
+[ "${FRESH:-0}" = 1 ] && rm -rf "$RFS"
 if [ ! -e "$RFS/.campaign-base" ]; then
   rm -rf "$RFS" && cp -a "$ROOT/spikes/fixtures/rootfs-amd64" "$RFS" || exit 1
   printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > "$RFS/etc/resolv.conf"
