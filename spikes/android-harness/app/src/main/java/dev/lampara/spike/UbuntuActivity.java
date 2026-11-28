@@ -73,6 +73,8 @@ public final class UbuntuActivity extends Activity {
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         buildUi();
+        // Any failure in a worker thread is shown on screen instead of closing the app.
+        Thread.setDefaultUncaughtExceptionHandler((t, e) -> append("\n[" + t.getName() + " failed: " + e + "]\n"));
         if (new File(rootfs(), MARKER).exists()) {
             startShell();
         } else {
@@ -225,7 +227,7 @@ public final class UbuntuActivity extends Activity {
             write(new File(root, MARKER), name + "\n");
             append("Ubuntu is installed.\n\n");
             startShell();
-        } catch (Exception e) {
+        } catch (Throwable e) {
             append("\nInstall failed: " + e + "\nClose and reopen the app to retry.\n");
             setStatus("Install failed");
         }
@@ -234,7 +236,7 @@ public final class UbuntuActivity extends Activity {
     private String fetchText(String url) throws IOException {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         try (InputStream in = c.getInputStream()) {
-            return new String(in.readAllBytes(), StandardCharsets.UTF_8);
+            return new String(readAll(in), StandardCharsets.UTF_8);
         } finally {
             c.disconnect();
         }
@@ -326,8 +328,8 @@ public final class UbuntuActivity extends Activity {
                 if (!s.isEmpty()) append(s);
             }
             append("\n[bash exited with " + p.waitFor() + " — tap restart]\n");
-        } catch (Exception e) {
-            append("\n[shell output closed: " + e.getMessage() + "]\n");
+        } catch (Throwable e) {
+            append("\n[shell output closed: " + e + "]\n");
         }
     }
 
@@ -360,9 +362,18 @@ public final class UbuntuActivity extends Activity {
 
     private int run(File dir, String... cmd) throws Exception {
         Process p = new ProcessBuilder(cmd).directory(dir).redirectErrorStream(true).start();
-        String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        String out = new String(readAll(p.getInputStream()), StandardCharsets.UTF_8);
         if (!out.isEmpty()) append(out);
         return p.waitFor();
+    }
+
+    /** Reads a stream to the end (InputStream.readAllBytes needs API 33; minSdk is 29). */
+    private static byte[] readAll(InputStream in) throws IOException {
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        byte[] buf = new byte[1 << 14];
+        int n;
+        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+        return out.toByteArray();
     }
 
     private void copyAsset(String name, File dest) throws IOException {

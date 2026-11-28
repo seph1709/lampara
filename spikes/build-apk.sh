@@ -23,7 +23,12 @@ done
 
 echo "==> APK"
 printf 'sdk.dir=%s\n' "${ANDROID_HOME:?}" > "$HARNESS/local.properties"
-(cd "$HARNESS" && ./gradlew --quiet assembleDebug)
+# Lint first: errors (such as an API newer than minSdk) fail the build, so they never reach a
+# device. Found when Android 12 crashed on InputStream.readAllBytes (API 33).
+(cd "$HARNESS" && ./gradlew --quiet lintDebug assembleDebug) || {
+  echo "lint or build failed; report: $HARNESS/app/build/reports/lint-results-debug.txt" >&2
+  exit 1
+}
 mkdir -p "$ROOT/out"
 cp "$HARNESS/app/build/outputs/apk/debug/app-debug.apk" "$ROOT/out/lampara-spike.apk"
 (cd "$ROOT/out" && sha256sum lampara-spike.apk | tee lampara-spike.apk.sha256)
