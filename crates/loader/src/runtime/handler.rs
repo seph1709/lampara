@@ -36,6 +36,8 @@ const SIG_UNBLOCK: usize = 1;
 const SIG_SETMASK: usize = 2;
 /// Offset of `si_errno` in `siginfo_t`: for a seccomp trap, the filter's data value.
 const SI_ERRNO: usize = 4;
+/// Offset of `si_code` in `siginfo_t`.
+const SI_CODE: usize = 8;
 /// Offset of `si_syscall` in `siginfo_t` for `SIGSYS`.
 const SI_SYSCALL: usize = 24;
 
@@ -47,14 +49,22 @@ struct KSigaction {
     mask: u64,
 }
 
-/// Installs the handler with every signal blocked while it runs, so a guest signal handler
-/// can never run (and trap) in the middle of it.
+/// Installs the handler with every signal but SIGSYS blocked while it runs, so a guest signal
+/// handler can never run (and trap) in the middle of it.
+///
+/// SIGSYS itself stays deliverable (`SA_NODEFER`, not in the mask): if Android's app filter
+/// refuses a call the handler issues (one the device's kernel or allowlist lacks), the handler
+/// is entered again for that trap alone and answers ENOSYS to itself. With SIGSYS blocked, the
+/// kernel killed the process instead: python3-minimal's postinst died with "Bad system call"
+/// on a phone whose kernel (5.4) predates `close_range`. The runtime's own calls come from the
+/// trampoline, which our filter allows, so a nested entry is always a platform trap.
 pub fn install(sig: usize) -> Result<(), Errno> {
+    const SA_NODEFER: usize = 0x4000_0000;
     let act = KSigaction {
         handler: on_sigsys as *const () as usize,
-        flags: SA_SIGINFO | SA_RESTORER,
+        flags: SA_SIGINFO | SA_RESTORER | SA_NODEFER,
         restorer: arch::sigreturn(),
-        mask: !0,
+        mask: !SIGSYS_BIT,
     };
     // SAFETY: rt_sigaction reads `act` (kernel layout) for the duration of the call.
     sys::check(unsafe {
@@ -74,6 +84,12 @@ pub fn install(sig: usize) -> Result<(), Errno> {
 extern "C" fn on_sigsys(_sig: i32, info: *mut u8, ctx: *mut u8) {
     // SAFETY: the kernel passes a valid siginfo and ucontext for SIGSYS.
     unsafe {
+        // Only seccomp traps carry a syscall. A SIGSYS sent with kill() has none: changing the
+        // result register would corrupt whatever the thread was doing.
+        const SYS_SECCOMP: i32 = 1;
+        if (info.add(SI_CODE) as *const i32).read_unaligned() != SYS_SECCOMP {
+            return;
+        }
         let number = (info.add(SI_SYSCALL) as *const i32).read_unaligned() as usize;
         let mark = (info.add(SI_ERRNO) as *const i32).read_unaligned() as u32;
         let ret = if mark == TRAP_MARK {

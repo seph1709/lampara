@@ -60,3 +60,21 @@ needs it.
 - On-device versions of the checks are in `diagnose.sh`.
 - Python `subprocess`, `closefrom`, low `ulimit -n`, `ps`, `pidof`, `pgrep -f` and `lsof`-style
   `/proc` readers work.
+
+## Addendum: platform refusals inside the handler (same day)
+
+Trapping `close_range` (decision 2) meant the runtime re-issued it from inside its SIGSYS
+handler. On a phone whose kernel (5.4) predates `close_range`, Android's filter refused it
+there. With SIGSYS blocked in the handler, the kernel killed the process:
+python3-minimal's postinst died with "Bad system call" (exit 159).
+
+Probing calls one at a time (ADR-0006) only covers the ones someone thought of. So the handler
+now runs with SIGSYS deliverable (`SA_NODEFER`, SIGSYS not in its mask). A platform refusal of
+any call the handler issues enters the handler again, and the nested entry answers ENOSYS.
+
+The runtime's own calls come from the trampoline, which our filter allows, so a nested entry is
+always a platform trap. The handler also ignores SIGSYS signals that aren't seccomp traps
+(`kill`).
+
+The desktop "device" profile (`android_like.c`) now refuses `close_range` as that phone does.
+The new checks run in all three modes, so this failure reproduces on the desktop.
