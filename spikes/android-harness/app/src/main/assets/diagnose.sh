@@ -26,6 +26,7 @@ try "rename / mv" sh -c "echo x > $D/m && mv $D/m $D/n && test -e $D/n"
 try "hard link (copy where Android refuses)" sh -c "ln $D/f $D/h && cmp -s $D/f $D/h"
 try "symlink and readlink -f" sh -c "test \"\$(readlink -f $D/l)\" = $D/f"
 try "statfs (df)" df -h /
+try "root filesystem writable in /proc/mounts" sh -c "grep -qE '^[^ ]+ / [^ ]+ rw[, ]' /proc/mounts"
 try "chmod and stat" sh -c "chmod 600 $D/f && test \"\$(stat -c %a $D/f)\" = 600"
 try "mkdir -p / rm -r" sh -c "mkdir -p $D/x/y/z && rm -r $D/x && test ! -e $D/x"
 try "root identity" sh -c "test \"\$(id -u)\" = 0"

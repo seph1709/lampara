@@ -89,6 +89,7 @@ runtime_checks() {
   check "[$mode] runtime: relative path through an absolute symlink stays in the rootfs" 0 "inside" "${G[@]}" /bin/bash -c 'cd /.lampara-only && echo inside > target && ln -sfn /.lampara-only/target rel-abs && cat rel-abs'
   check "[$mode] runtime: relative .. cannot climb out of the rootfs" 0 "confined" "${G[@]}" /bin/bash -c 'cd / && ls ../../../ | grep -qx etc && ! ls ../../../ | grep -qx Cargo.toml && [ -e ../../../etc/os-release ] && echo confined'
   check "[$mode] runtime: *at calls with a directory fd resolve inside the rootfs" 0 "dirfd-ok" "${G[@]}" /usr/bin/perl -e 'opendir(my $d, "/.lampara-only") or die; use POSIX; my $fd = POSIX::open("/.lampara-only", 0); chdir("/"); open(my $f, "<", "/.lampara-only/f") or die; print "dirfd-ok\n"'
+  check "[$mode] runtime: /proc/mounts shows the writable rootfs as /" 0 "rw-root" "${G[@]}" /bin/bash -c 'grep -qE "^[^ ]+ / [^ ]+ rw[, ]" /proc/mounts && ! grep -qE "^[^ ]+ / [^ ]+ ro[, ]" /proc/mounts && grep -q " / / rw" /proc/self/mountinfo && [ "$(findmnt -n -o TARGET /)" = / ] && echo rw-root'
   check "[$mode] runtime: guests start as root" 0 "uid=0(root) gid=0(root)" "${G[@]}" /usr/bin/id
   check "[$mode] runtime: setuid in a child, parent stays root" 0 "child=1000 parent=0" "${G[@]}" /bin/bash -c 'echo child=$(LC_ALL=C perl -e "\$< = \$> = 1000; print \$<") parent=$(id -u)'
   check "[$mode] runtime: su switches user (setgroups/setgid/setuid)" 0 "uid=65534(nobody)" "${G[@]}" /usr/bin/su -s /bin/sh nobody -c id

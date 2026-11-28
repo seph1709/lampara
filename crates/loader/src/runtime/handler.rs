@@ -355,7 +355,7 @@ unsafe fn open_at(dirfd: usize, ptr: usize, flags: usize, mode: usize) -> isize 
             .map_or(&[][..], |q| q.bytes()),
     );
     if let Some(shim) = shim {
-        if procfs::forced() {
+        if procfs::forced() || shim.always() {
             return procfs::open(config().root_fd, shim, flags as u32)
                 .map_or_else(err, |fd| fd as isize);
         }
