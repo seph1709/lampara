@@ -49,12 +49,22 @@ try "system calls from small stacks (Go, coroutines)" /.lampara/small_stack
 try "programs start from small spawn stacks (make, build tools)" /.lampara/spawn_stack 32 /bin/true
 try "io_uring refused (its file operations would bypass Ubuntu's folder)" /.lampara/io_uring_refused
 try "root writes read-only files and folders (dpkg, installers)" sh -c 'cd /tmp && rm -rf .diag-ro && mkdir .diag-ro && echo x > .diag-ro/f && chmod 400 .diag-ro/f && chmod 555 .diag-ro && echo y >> .diag-ro/f && mkdir .diag-ro/s && rmdir .diag-ro/s; r=$?; chmod 755 .diag-ro; rm -rf .diag-ro; exit $r'
+try "shared memory in /dev/shm (Python multiprocessing)" sh -c 'echo x > /dev/shm/.diag && test -s /dev/shm/.diag; r=$?; rm -f /dev/shm/.diag; exit $r'
+# Ubuntu's own (glibc) busybox lists interfaces over netlink, as glibc's getifaddrs does.
+try "network interfaces (Node os.networkInterfaces, ip addr)" sh -c '/.lampara/busybox ip -o addr | grep -q inet'
+
 try "/proc links show Ubuntu paths" sh -c 'cd /etc && test "$(readlink /proc/self/cwd)" = /etc'
 try "own files look owned by you (git, ssh, Claude Code check this)" sh -c 'echo x > /tmp/.diag-own; test "$(stat -c %u /tmp/.diag-own)" = "$(id -u)" && perl -e "open(my \$f, q(<), q(/tmp/.diag-own)); exit(((stat(\$f))[4]) == $(id -u) ? 0 : 1)"; r=$?; rm -f /tmp/.diag-own; exit $r'
 try "open a path-only descriptor with extra flags (Bun programs)" perl -e 'my $p = "/etc/hostname"; my $n = (`uname -m` =~ /aarch64/) ? 56 : 257; my $fd = syscall($n, -100, $p, ($n == 56 ? 010400000 : 010100000)); exit($fd >= 0 ? 0 : 1)'
 try "DNS lookup" getent hosts ports.ubuntu.com
 try "apt package database consistent" apt-get check
 try "dpkg database readable" sh -c "dpkg -l coreutils | grep -q '^ii'"
+
+# Information only (not failures): what Android itself allows apps here.
+info() { name="$1"; shift; if "$@" >/tmp/.diag.out 2>&1; then echo "INFO  $name: yes"; else echo "INFO  $name: no ($(head -1 /tmp/.diag.out))"; fi; }
+info "open port 80 (else use 8080; sshd on 2222)" perl -MIO::Socket::INET -e 'IO::Socket::INET->new(LocalPort => 80, Listen => 1, ReuseAddr => 1) or die "$!\n"'
+info "list /proc/net/dev (netstat, ifconfig)" sh -c 'head -3 /proc/net/dev'
+info "ping (ICMP)" sh -c 'command -v ping >/dev/null || exit 0; ping -c1 -W3 1.1.1.1'
 
 rm -rf "$D" /tmp/.diag.out
 echo
