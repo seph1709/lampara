@@ -213,7 +213,7 @@ unsafe fn dispatch(number: usize, a: [usize; 6], ctx: *mut u8) -> isize {
             nr::CHDIR => chdir(a),
             nr::GETCWD => getcwd(a[0], a[1]),
             nr::RT_SIGACTION => sigaction(a),
-            nr::RT_SIGPROCMASK => sigprocmask(a),
+            nr::RT_SIGPROCMASK => sigprocmask(a, ctx),
             // The filter traps these only when they target the root fd (or always, for
             // close_range): the guest never sees or touches that descriptor (ADR-0011).
             nr::CLOSE => err(Errno::EBADF),
@@ -928,24 +928,39 @@ fn close_range(a: [usize; 6]) -> isize {
     r
 }
 
-unsafe fn sigprocmask(a: [usize; 6]) -> isize {
-    if a[1] == 0 || a[0] == SIG_UNBLOCK {
-        return pass(nr::RT_SIGPROCMASK, a);
+/// `rt_sigprocmask` on the mask the guest gets back when the handler returns.
+///
+/// Changing the mask with a real call inside the handler did nothing: sigreturn restores the
+/// mask saved at the trap. Every block and unblock was lost, and queries answered with the
+/// handler's own mask. bash blocks SIGTTOU while a new job takes the terminal; with the block
+/// lost, a job that ran before its parent handed it the terminal got SIGTTOU and stopped
+/// ("[1]+ Stopped id" for every command on a phone).
+unsafe fn sigprocmask(a: [usize; 6], ctx: *mut u8) -> isize {
+    const SIG_BLOCK: usize = 0;
+    // SIGKILL and SIGSTOP cannot be blocked; SIGSYS belongs to the runtime.
+    const NEVER: u64 = (1 << 8) | (1 << 18) | SIGSYS_BIT;
+    if a[1] != 0 && a[3] != 8 {
+        return err(Errno::EINVAL); // the kernel's sigset is 8 bytes on both architectures
     }
-    // SAFETY: the guest passed a sigset of at least 8 bytes.
-    let set = unsafe { (a[1] as *const u64).read_unaligned() } & !SIGSYS_BIT;
-    // SAFETY: as the guest's call, with SIGSYS removed from the set.
-    unsafe {
-        syscall6(
-            nr::RT_SIGPROCMASK,
-            a[0],
-            &set as *const u64 as usize,
-            a[2],
-            a[3],
-            0,
-            0,
-        )
+    // SAFETY: the kernel passes a valid ucontext for SIGSYS.
+    let old = unsafe { arch::saved_mask(ctx) };
+    if a[1] != 0 {
+        // SAFETY: the guest passed a sigset of 8 bytes.
+        let set = unsafe { (a[1] as *const u64).read_unaligned() };
+        let new = match a[0] {
+            SIG_BLOCK => old | set,
+            SIG_UNBLOCK => old & !set,
+            SIG_SETMASK => set,
+            _ => return err(Errno::EINVAL),
+        };
+        // SAFETY: as above.
+        unsafe { arch::set_saved_mask(ctx, new & !NEVER) };
     }
+    if a[2] != 0 {
+        // SAFETY: the guest passed a writable sigset for the old mask.
+        unsafe { (a[2] as *mut u64).write_unaligned(old & !SIGSYS_BIT) };
+    }
+    0
 }
 
 // ---------------------------------------------------------------- filesystem changes

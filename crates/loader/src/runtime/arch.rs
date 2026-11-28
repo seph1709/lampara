@@ -93,3 +93,13 @@ pub unsafe fn saved_mask(ctx: *mut u8) -> u64 {
     // SAFETY: uc_sigmask is a 64-bit kernel sigset at SIGMASK.
     unsafe { (ctx.wrapping_add(imp::SIGMASK) as *const u64).read_unaligned() }
 }
+
+/// Sets the mask the interrupted code gets back when the handler returns (sigreturn restores
+/// uc_sigmask): the only way a trapped `rt_sigprocmask` can change the guest's mask.
+///
+/// # Safety
+/// As for [`args`].
+pub unsafe fn set_saved_mask(ctx: *mut u8, mask: u64) {
+    // SAFETY: as for `saved_mask`.
+    unsafe { (ctx.wrapping_add(imp::SIGMASK) as *mut u64).write_unaligned(mask) }
+}
