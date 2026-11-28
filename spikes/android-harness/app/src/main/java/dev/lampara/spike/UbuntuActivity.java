@@ -634,6 +634,14 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         }
         copyAsset("diagnose.sh", new File(tools, "diagnose.sh"));
         copyAsset("bashrc", new File(tools, "bashrc"));
+        // POSIX shared memory and semaphores: Android has no /dev/shm; the runtime maps it here.
+        File shm = new File(root, "dev/shm");
+        if (!shm.isDirectory() && !shm.mkdirs()) throw new IOException("cannot create " + shm);
+        try {
+            android.system.Os.chmod(shm.getAbsolutePath(), 01777);
+        } catch (android.system.ErrnoException e) {
+            throw new IOException("cannot set the mode of " + shm, e);
+        }
     }
 
     private File loader() {

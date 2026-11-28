@@ -139,6 +139,11 @@ pub fn place(path: &[u8]) -> Place {
     if path.first() != Some(&b'/') {
         return Place::Relative;
     }
+    // /dev/shm is Ubuntu's own (rootfs/dev/shm): Android has no /dev/shm, and POSIX shared
+    // memory and semaphores (Python's multiprocessing locks, Chromium) live there.
+    if path.starts_with(b"/dev/shm") && matches!(path.get(8), None | Some(b'/')) {
+        return Place::Root;
+    }
     for tree in HOST_TREES {
         if path.starts_with(tree) && matches!(path.get(tree.len()), None | Some(b'/')) {
             return Place::Host;
