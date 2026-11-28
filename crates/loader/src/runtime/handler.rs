@@ -679,14 +679,17 @@ unsafe fn fchmodat(a: [usize; 6], with_flags: bool) -> isize {
     }
 }
 
-/// `st_mode` of a kernel `struct stat` (offset differs by architecture) is a symlink.
-fn stat_is_symlink(st: &[u8; 256]) -> bool {
+/// `st_mode` of a kernel `struct stat` (its offset differs by architecture).
+fn stat_mode(st: &[u8; 256]) -> u32 {
     #[cfg(target_arch = "x86_64")]
     const MODE: usize = 24;
     #[cfg(target_arch = "aarch64")]
     const MODE: usize = 16;
-    let mode = u32::from_le_bytes([st[MODE], st[MODE + 1], st[MODE + 2], st[MODE + 3]]);
-    mode & 0o170000 == 0o120000
+    u32::from_le_bytes([st[MODE], st[MODE + 1], st[MODE + 2], st[MODE + 3]])
+}
+
+fn stat_is_symlink(st: &[u8; 256]) -> bool {
+    stat_mode(st) & 0o170000 == 0o120000
 }
 
 unsafe fn utimensat(a: [usize; 6]) -> isize {
@@ -744,12 +747,128 @@ const RENAMEAT: usize = nr::RENAMEAT;
 
 unsafe fn linkat(a: [usize; 6]) -> isize {
     let follow = a[4] & AT_SYMLINK_FOLLOW as usize != 0;
-    // SAFETY: the guest passed these pointers as arguments of the trapped call; `one`/`two`
-    // resolve them and pass our own descriptor and name to the kernel.
+    // SAFETY: the guest passed these pointers as arguments of the trapped call; `two`
+    // resolves them and passes our own descriptor and name to the kernel.
     unsafe {
         two(a[0], a[1], follow, a[2], a[3], |d1, n1, d2, n2| {
-            sys6(nr::LINKAT, [d1, n1, d2, n2, 0, 0])
+            let r = sys6(nr::LINKAT, [d1, n1, d2, n2, 0, 0]);
+            if r == err(Errno::EPERM) || r == err(Errno::EACCES) {
+                // Android's SELinux policy forbids hard links in app data (ADR-0009): give the
+                // new name its own copy instead.
+                copy_as_link(d1, n1, d2, n2)
+            } else {
+                r
+            }
         })
+    }
+}
+
+/// Makes `d2/n2` a copy of `d1/n1` (contents and mode), or a copy of the symlink when the
+/// source is one: what a hard link would show, except that later writes are not shared.
+fn copy_as_link(d1: usize, n1: usize, d2: usize, n2: usize) -> isize {
+    let mut st = [0u8; 256];
+    let r = sys6(
+        nr::NEWFSTATAT,
+        [
+            d1,
+            n1,
+            st.as_mut_ptr() as usize,
+            AT_SYMLINK_NOFOLLOW as usize,
+            0,
+            0,
+        ],
+    );
+    if r < 0 {
+        return r;
+    }
+    let mode = stat_mode(&st);
+    match mode & 0o170000 {
+        0o120000 => {
+            let mut target = [0u8; PATH_MAX];
+            let n = sys6(
+                nr::READLINKAT,
+                [d1, n1, target.as_mut_ptr() as usize, PATH_MAX - 1, 0, 0],
+            );
+            if n < 0 {
+                return n;
+            }
+            target[n as usize] = 0;
+            sys6(nr::SYMLINKAT, [target.as_ptr() as usize, d2, n2, 0, 0, 0])
+        }
+        0o100000 => {
+            let src = sys6(
+                nr::OPENAT,
+                [
+                    d1,
+                    n1,
+                    (O_RDONLY | O_CLOEXEC | O_NOFOLLOW) as usize,
+                    0,
+                    0,
+                    0,
+                ],
+            );
+            if src < 0 {
+                return src;
+            }
+            let flags = O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW;
+            let dst = sys6(
+                nr::OPENAT,
+                [d2, n2, flags as usize, (mode & 0o7777) as usize, 0, 0],
+            );
+            if dst < 0 {
+                let _ = sys::close(src as i32);
+                return dst;
+            }
+            let mut r = copy_fd(src as usize, dst as usize);
+            if r == 0 {
+                r = sys6(
+                    nr::FCHMOD,
+                    [dst as usize, (mode & 0o7777) as usize, 0, 0, 0, 0],
+                ); // past umask
+            }
+            let _ = sys::close(src as i32);
+            let _ = sys::close(dst as i32);
+            if r < 0 {
+                let _ = sys6(nr::UNLINKAT, [d2, n2, 0, 0, 0, 0]);
+            }
+            r
+        }
+        // Directories and special files cannot be hard-linked anyway.
+        _ => err(Errno::EPERM),
+    }
+}
+
+/// Copies all of `src` to `dst`: `sendfile` in the kernel, else a small read/write loop.
+fn copy_fd(src: usize, dst: usize) -> isize {
+    loop {
+        let n = sys6(nr::SENDFILE, [dst, src, 0, 1 << 30, 0, 0]);
+        if n == 0 {
+            return 0;
+        }
+        if n < 0 {
+            break; // sendfile unsupported for these files: fall back
+        }
+    }
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = sys6(
+            nr::READ,
+            [src, buf.as_mut_ptr() as usize, buf.len(), 0, 0, 0],
+        );
+        if n <= 0 {
+            return n.min(0);
+        }
+        let mut off = 0;
+        while off < n as usize {
+            let w = sys6(
+                nr::WRITE,
+                [dst, buf.as_ptr() as usize + off, n as usize - off, 0, 0, 0],
+            );
+            if w < 0 {
+                return w;
+            }
+            off += w as usize;
+        }
     }
 }
 

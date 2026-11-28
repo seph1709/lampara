@@ -74,6 +74,8 @@ pub mod nr {
     pub const FACCESSAT2: usize = 439;
     pub const FCHMODAT2: usize = 452;
     pub const FCHOWN: usize = 93;
+    pub const SENDFILE: usize = 40;
+    pub const FCHMOD: usize = 91;
     pub const FTRUNCATE: usize = 77;
     pub const GETUID: usize = 102;
     pub const GETGID: usize = 104;
@@ -135,6 +137,8 @@ pub mod nr {
     pub const FACCESSAT2: usize = 439;
     pub const FCHMODAT2: usize = 452;
     pub const FCHOWN: usize = 55;
+    pub const SENDFILE: usize = 71;
+    pub const FCHMOD: usize = 52;
     pub const FTRUNCATE: usize = 46;
     pub const SETREGID: usize = 143;
     pub const SETGID: usize = 144;

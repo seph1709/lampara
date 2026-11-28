@@ -68,6 +68,7 @@ runtime_checks() {
   check "[$mode] runtime: host /tmp untouched by guest writes" 1 "" test -e /tmp/.t-l
   check "[$mode] runtime: realpath through readlink (EINVAL on non-links)" 0 "/var/lib/dpkg/status /usr/bin/mawk" "${G[@]}" /bin/bash -c 'echo $(readlink -f /var/lib/dpkg/status /usr/bin/awk)'
   check "[$mode] runtime: relative-path access check (faccessat2 pass-through)" 0 "rel-ok" "${G[@]}" /bin/bash -c 'cd /etc && [ -r os-release ] && [ -x ../usr/bin/env ] && echo rel-ok'
+  check "[$mode] runtime: hard link (a copy where Android refuses links)" 0 "linked-ok" "${G[@]}" /bin/bash -c 'rm -f /tmp/.t-hl; ln /etc/os-release /tmp/.t-hl && cmp -s /etc/os-release /tmp/.t-hl && echo linked-ok; rm -f /tmp/.t-hl'
   check "[$mode] runtime: guests start as root" 0 "uid=0(root) gid=0(root)" "${G[@]}" /usr/bin/id
   check "[$mode] runtime: setuid in a child, parent stays root" 0 "child=1000 parent=0" "${G[@]}" /bin/bash -c 'echo child=$(LC_ALL=C perl -e "\$< = \$> = 1000; print \$<") parent=$(id -u)'
   check "[$mode] runtime: su switches user (setgroups/setgid/setuid)" 0 "uid=65534(nobody)" "${G[@]}" /usr/bin/su -s /bin/sh nobody -c id
@@ -95,7 +96,11 @@ check "non-ELF file is rejected"                   126 "not an ELF"        "$L" 
 # loader into a fresh folder, then apt in it, under the Android-like filter.
 if [[ "${LAMPARA_NET_TESTS:-0}" == 1 ]]; then
   FRESH="$(mktemp -d)"
-  check "fresh install: busybox tar unpacks Ubuntu Base" 0 "" bash -c "cd '$FRESH' && '$L' '$FIX/amd64/pkg/usr/bin/busybox' tar -xzof '$FIX/ubuntu-base-24.04.5-base-amd64.tar.gz'"
+  # As the app does it: busybox inside the new rootfs, tar under the runtime, archive on stdin,
+  # under the Android-like filter (hard links refused, as SELinux does on the device).
+  mkdir -p "$FRESH/.lampara" && cp "$FIX/amd64/pkg/usr/bin/busybox" "$FRESH/.lampara/busybox"
+  check "fresh install: tar under the runtime unpacks Ubuntu Base (device)" 0 "" bash -c "'$AL' '$L' --root '$FRESH' /.lampara/busybox tar -xzo -f - -C / < '$FIX/ubuntu-base-24.04.5-base-amd64.tar.gz'"
+  check "fresh install: hard-linked perl5.38.2 became a working copy" 0 "same" bash -c "cmp -s '$FRESH/usr/bin/perl' '$FRESH/usr/bin/perl5.38.2' && echo same"
   rm -f "$FRESH/etc/resolv.conf"; printf 'nameserver 1.1.1.1\n' > "$FRESH/etc/resolv.conf"
   check "fresh install: apt-get update verifies signatures (device)" 0 "Reading package lists" "$AL" "$L" --root "$FRESH" /usr/bin/apt-get update
   check "fresh install: apt-get install hello (device)" 0 "Hello, world!" "$AL" "$L" --root "$FRESH" /bin/bash -c 'apt-get install -y hello >/dev/null 2>&1; hello'

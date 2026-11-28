@@ -45,7 +45,7 @@ import java.util.stream.Stream;
  *
  * <p>First run downloads Ubuntu Base 24.04 for the device's ABI from cdimage.ubuntu.com over
  * HTTPS, checks it against Canonical's SHA256SUMS, and unpacks it with Ubuntu's busybox tar
- * (bundled, run through the loader). Then it runs Ubuntu's bash under the guest runtime
+ * (bundled), run inside the new rootfs under the runtime. Then it runs Ubuntu's bash under the guest runtime
  * ({@code libgloader.so --root <rootfs>}) and connects it to a basic console.
  *
  * <p>The console uses pipes, not a terminal: line-based programs work (bash, apt, gcc, git);
@@ -215,10 +215,22 @@ public final class UbuntuActivity extends Activity {
             setStatus("Unpacking…");
             deleteTree(root.toPath());
             if (!root.mkdirs()) throw new IOException("cannot create " + root);
-            File busybox = new File(getFilesDir(), "busybox");
-            copyAsset("guest/" + Build.SUPPORTED_ABIS[0] + "/busybox", busybox);
+            // tar runs inside the new rootfs under the runtime, so what Android refuses to apps
+            // (hard links, ownership) gets the runtime's answers (ADR-0009). The archive comes
+            // in on stdin, since the guest only sees paths inside the rootfs.
+            File tools = new File(root, ".lampara");
+            if (!tools.mkdirs()) throw new IOException("cannot create " + tools);
+            copyAsset("guest/" + Build.SUPPORTED_ABIS[0] + "/busybox", new File(tools, "busybox"));
             long t0 = System.nanoTime();
-            int code = run(root, loader().getAbsolutePath(), busybox.getAbsolutePath(), "tar", "-xzof", archive.getAbsolutePath());
+            Process tar = new ProcessBuilder(loader().getAbsolutePath(), "--root", root.getAbsolutePath(),
+                    "/.lampara/busybox", "tar", "-xzo", "-f", "-", "-C", "/")
+                    .directory(root)
+                    .redirectErrorStream(true)
+                    .redirectInput(ProcessBuilder.Redirect.from(archive))
+                    .start();
+            String tarOut = new String(readAll(tar.getInputStream()), StandardCharsets.UTF_8);
+            if (!tarOut.isEmpty()) append(tarOut);
+            int code = tar.waitFor();
             if (code != 0) throw new IOException("tar exited with " + code);
             append("Unpacked in " + (System.nanoTime() - t0) / 1_000_000 + " ms.\n");
             archive.delete();
