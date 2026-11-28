@@ -60,9 +60,15 @@ struct KSigaction {
 /// trampoline, which our filter allows, so a nested entry is always a platform trap.
 pub fn install(sig: usize) -> Result<(), Errno> {
     const SA_NODEFER: usize = 0x4000_0000;
+    // SA_ONSTACK: the kernel's signal frame goes on the thread's alternate signal stack when
+    // it has one. Go gives every thread one, because goroutine stacks are a few KiB and a vfork
+    // child (os/exec) runs on its parent's: the frame pushed there corrupted the parent (the
+    // GC crashed). `on_sigsys` moves straight to its own stack, so only the frame and a few
+    // bytes ever use the alternate stack.
+    const SA_ONSTACK: usize = 0x0800_0000;
     let act = KSigaction {
         handler: on_sigsys as *const () as usize,
-        flags: SA_SIGINFO | SA_RESTORER | SA_NODEFER,
+        flags: SA_SIGINFO | SA_RESTORER | SA_NODEFER | SA_ONSTACK,
         restorer: arch::sigreturn(),
         mask: !SIGSYS_BIT,
     };
@@ -82,6 +88,38 @@ pub fn install(sig: usize) -> Result<(), Errno> {
 }
 
 extern "C" fn on_sigsys(_sig: i32, info: *mut u8, ctx: *mut u8) {
+    // Our traps run on the thread's own handler stack (stacks.rs): the thread may be on a
+    // goroutine's few KiB, or (a vfork child: Go's os/exec, posix_spawn) on its parent's
+    // stack. A nested entry (a platform refusal inside the handler) stays on the handler
+    // stack it is already on.
+    // SAFETY: the kernel passes a valid siginfo and ucontext for SIGSYS.
+    let (code, number, mark) = unsafe {
+        (
+            (info.add(SI_CODE) as *const i32).read_unaligned(),
+            (info.add(SI_SYSCALL) as *const i32).read_unaligned() as usize,
+            (info.add(SI_ERRNO) as *const i32).read_unaligned() as u32,
+        )
+    };
+    let _ = number;
+    if code == 1 && mark == TRAP_MARK {
+        if let Some(lease) = super::stacks::lease(super::stacks::gettid()) {
+            let sp = arch::sp();
+            if sp >= lease.lo && sp < lease.top {
+                // Already on it (nested): run here. Busy stays set by the outer entry.
+                handle(0, info as usize, ctx as usize);
+                return;
+            }
+            // SAFETY: the leased stack is this thread's alone while it is busy.
+            unsafe { arch::on_stack(handle, 0, info as usize, ctx as usize, lease.top) };
+            lease.release();
+            return;
+        }
+    }
+    handle(0, info as usize, ctx as usize);
+}
+
+extern "C" fn handle(_sig: usize, info: usize, ctx: usize) {
+    let (info, ctx) = (info as *mut u8, ctx as *mut u8);
     // SAFETY: the kernel passes a valid siginfo and ucontext for SIGSYS.
     unsafe {
         // Only seccomp traps carry a syscall. A SIGSYS sent with kill() has none: changing the
@@ -1734,6 +1772,8 @@ unsafe fn exec(path_ptr: usize, how: Named, argv_ptr: usize, envp: usize, ctx: *
     // SAFETY: the saved mask comes from the kernel's ucontext.
     let mask = unsafe { arch::saved_mask(ctx) } & !SIGSYS_BIT;
     let slot = record_pending(block, bytes);
+    // A successful exec never returns to release this thread's handler stack.
+    super::stacks::unbusy(super::stacks::gettid());
     // SAFETY: plain sigprocmask and execve with valid pointers that outlive the calls.
     let r = unsafe {
         syscall6(nr::RT_SIGPROCMASK, SIG_SETMASK, &mask as *const u64 as usize, 0, 8, 0, 0);

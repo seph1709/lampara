@@ -17,6 +17,7 @@ mod filter;
 mod handler;
 pub mod identity;
 mod path;
+mod stacks;
 pub mod procfs;
 
 use core::cell::UnsafeCell;
