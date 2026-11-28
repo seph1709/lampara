@@ -447,13 +447,30 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
                 "PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
                 "HOME=/root", "USER=root", "LOGNAME=root", "SHELL=/bin/bash",
                 "TERM=xterm-256color", "COLORTERM=truecolor", "LANG=C.UTF-8",
-                "TMPDIR=/tmp", "TZ=" + java.util.TimeZone.getDefault().getID(),
+                "TMPDIR=/tmp", "TZ=" + timeZone(root),
             };
             session.start(loader, argv, env, new File(root, "root").getAbsolutePath());
             showStatus();
         } catch (Throwable e) { // UnsatisfiedLinkError too: the terminal library is missing
             system("Cannot start the terminal: " + e);
         }
+    }
+
+    /**
+     * The phone's time zone for Ubuntu: its name when tzdata is installed (DST rules and all),
+     * else the current offset in POSIX form ({@code <+08>-8}), which needs no files. Without
+     * this, Ubuntu Base (no tzdata) showed every time in UTC.
+     */
+    static String timeZone(File root) {
+        java.util.TimeZone tz = java.util.TimeZone.getDefault();
+        if (new File(root, "usr/share/zoneinfo/" + tz.getID()).isFile()) return tz.getID();
+        int minutes = tz.getOffset(System.currentTimeMillis()) / 60000;
+        String sign = minutes >= 0 ? "+" : "-";
+        int abs = Math.abs(minutes), h = abs / 60, m = abs % 60;
+        String name = String.format(java.util.Locale.ROOT, "%s%02d%s", sign, h, m == 0 ? "" : String.format(java.util.Locale.ROOT, "%02d", m));
+        // POSIX TZ offsets are west-positive: UTC+8 is written -8.
+        String posix = (minutes >= 0 ? "-" : "") + h + (m == 0 ? "" : ":" + String.format(java.util.Locale.ROOT, "%02d", m));
+        return "<" + name + ">" + posix;
     }
 
     private void shellExited(int code) {
