@@ -211,6 +211,26 @@ pub fn park_root_fd(fd: i32) -> Result<i32, Errno> {
     Ok(high as i32)
 }
 
+/// The program's path with every symlink resolved, as the kernel reports `/proc/self/exe`.
+/// Programs find their files relative to it (`$ORIGIN` in library paths: Java's
+/// `libjli.so`, Electron apps, VS Code's server): given the path as typed
+/// (`/usr/bin/javac`, a symlink), they looked in the wrong place.
+fn resolved_exe(root_fd: i32, exe: &CStr, root: &PathBuf) -> Result<PathBuf, Errno> {
+    if let Ok(fd) = open_in_root(root_fd, exe, O_PATH | O_CLOEXEC, 0) {
+        let mut host = PathBuf::new();
+        let found = path::fd_path(fd, &mut host);
+        let _ = sys::close(fd);
+        if found.is_ok() {
+            if let Some(guest) = path::to_guest(root.bytes(), host.bytes()) {
+                let mut out = PathBuf::new();
+                out.push(guest)?;
+                return Ok(out);
+            }
+        }
+    }
+    PathBuf::from_cstr(exe)
+}
+
 /// How this process joins the runtime.
 #[derive(Clone, Copy, Debug)]
 pub enum Session {
@@ -236,11 +256,12 @@ pub fn start(
 
     let mut root = PathBuf::new();
     path::fd_path(root_fd, &mut root)?;
+    let exe = resolved_exe(root_fd, exe, &root)?;
     let config = Config {
         root_fd,
         root,
         loader: PathBuf::from_cstr(loader_path)?,
-        exe: PathBuf::from_cstr(exe)?,
+        exe,
         trampoline,
     };
     // SAFETY: single-threaded, before the handler exists (see `Global`).

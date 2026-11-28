@@ -24,6 +24,8 @@ cc -O2 -static -o "$RFS/tmp/.t-spawn" "$ROOT/spikes/regress/spawn_stack.c" || ex
 cc -O2 -static -o "$RFS/tmp/.t-uring" "$ROOT/spikes/regress/io_uring_refused.c" || exit 1
 cc -O2 -static -o "$RFS/tmp/.t-mask" "$ROOT/spikes/regress/sigmask.c" || exit 1
 cc -O2 -static -o "$RFS/tmp/.t-small" "$ROOT/spikes/regress/small_stack.c" || exit 1
+cc -O2 -static -o "$RFS/tmp/.t-selfexe" "$ROOT/spikes/regress/self_exe.c" || exit 1
+ln -sfn /tmp/.t-selfexe "$RFS/tmp/.t-selfexe-link"
 # A directory that exists only in the rootfs, so an untranslated call cannot succeed by
 # finding the same path on the (Ubuntu) host.
 rm -rf "$RFS/.lampara-only" && mkdir -p "$RFS/.lampara-only" && echo x > "$RFS/.lampara-only/f"
@@ -95,6 +97,7 @@ runtime_checks() {
   check "[$mode] io_uring refused (its file operations would bypass path translation)" 0 "io_uring-refused" "${G[@]}" /tmp/.t-uring
   check "[$mode] blocked signals stay blocked (rt_sigprocmask on the saved mask)" 0 "mask-ok" "${G[@]}" /tmp/.t-mask
   check "[$mode] path syscalls from an 8 KiB stack (goroutines, coroutines, vfork children)" 0 "small-stack-ok" "${G[@]}" /tmp/.t-small
+  check "[$mode] /proc/self/exe resolves symlinks (\$ORIGIN: Java, Electron)" 0 "/tmp/.t-selfexe" "${G[@]}" /bin/sh -c 'test "$(/tmp/.t-selfexe-link)" = /tmp/.t-selfexe && echo /tmp/.t-selfexe'
   check "[$mode] /proc links name guest paths (cwd, fd, exe of a child)" 0 "/etc|/etc/hostname|/usr/bin/sleep" "${G[@]}" /bin/bash -c 'sleep 3 & p=$!; sleep 0.2; cd /etc; exec 7</etc/hostname; echo "$(readlink /proc/self/cwd)|$(readlink /proc/self/fd/7)|$(readlink /proc/$p/exe)"; kill $p'
   check "[$mode] runtime: guest signal handlers work"        0   "got-USR1"          "${G[@]}" /bin/bash -c 'trap "echo got-USR1" USR1; kill -USR1 $$'
   check "[$mode] runtime: guest cannot block SIGSYS"         0   "still-alive"       "${G[@]}" /usr/bin/perl -MPOSIX -e 'sigprocmask(SIG_BLOCK, POSIX::SigSet->new(31)); stat("/etc") or die; print "still-alive\\n"'

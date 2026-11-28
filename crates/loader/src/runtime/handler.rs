@@ -794,10 +794,22 @@ fn proc_link(host_path: usize, guest_path: &[u8], buf: usize, size: usize) -> is
             .filter(|d| !d.is_empty() && d.len() <= 9 && d.iter().all(u8::is_ascii_digit))
             .map(|d| d.iter().fold(0u32, |v, &c| v * 10 + (c - b'0') as u32));
         if let Some(pid) = pid {
-            let mut prog = [0u8; 4096];
-            let len = procfs::program_of(pid, &mut prog);
-            if len > 0 {
-                return copy_out(&prog[..len], buf, size, false);
+            let mut prog = PathBuf::new();
+            let mut raw = [0u8; 4096];
+            let len = procfs::program_of(pid, &mut raw);
+            if len > 0 && prog.push(&raw[..len]).is_ok() {
+                // Resolved like the kernel's own answer (symlinks followed), as for self.
+                if let Ok(fd) = open_in_root(config().root_fd, prog.as_cstr(), O_PATH | O_CLOEXEC, 0) {
+                    let mut host = PathBuf::new();
+                    let found = super::path::fd_path(fd, &mut host);
+                    let _ = sys::close(fd);
+                    if found.is_ok() {
+                        if let Some(g) = to_guest(root, host.bytes()) {
+                            return copy_out(g, buf, size, false);
+                        }
+                    }
+                }
+                return copy_out(prog.bytes(), buf, size, false);
             }
         }
     } else if link == root {
