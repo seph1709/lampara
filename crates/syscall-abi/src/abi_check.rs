@@ -18,6 +18,7 @@ macro_rules! same {
 same! { DUP2 = SYS_dup2 }
 
 const _: () = assert!(crate::unified::CLOSE_RANGE == libc::SYS_close_range as usize);
+const _: () = assert!(crate::unified::IO_URING_SETUP == libc::SYS_io_uring_setup as usize);
 const _: () = assert!(crate::unified::EPOLL_PWAIT2 == libc::SYS_epoll_pwait2 as usize);
 
 #[cfg(target_arch = "x86_64")]
