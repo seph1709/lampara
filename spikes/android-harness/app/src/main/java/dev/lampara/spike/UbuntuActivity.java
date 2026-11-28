@@ -9,9 +9,9 @@ import android.os.Build;
 import android.os.Bundle;
 import android.text.InputType;
 import android.view.KeyEvent;
+import android.view.View;
 import android.view.ViewGroup;
 import android.view.inputmethod.EditorInfo;
-import android.widget.Button;
 import android.widget.EditText;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
@@ -61,7 +61,6 @@ public final class UbuntuActivity extends Activity {
     private TextView output;
     private ScrollView scroll;
     private EditText input;
-    private final StringBuilder text = new StringBuilder();
     private volatile Process shell;
     private volatile OutputStream shellIn;
 
@@ -90,59 +89,69 @@ public final class UbuntuActivity extends Activity {
     }
 
     // ------------------------------------------------------------------ UI
+    //
+    // Familiar terminal layout (full-screen output, prompt and input at the bottom, an extra-keys
+    // row above the keyboard), in Lampara's own look: lamplight amber on a warm black.
+
+    private static final int BG = Color.rgb(14, 13, 11);
+    private static final int SURFACE = Color.rgb(28, 26, 22);
+    private static final int FG = Color.rgb(237, 230, 214);
+    private static final int DIM = Color.rgb(140, 133, 118);
+    private static final int AMBER = Color.rgb(242, 179, 61);
+
+    /** Output waiting for the next frame; appended once per frame, not once per read. */
+    private final StringBuilder pending = new StringBuilder();
+    private boolean flushScheduled;
+    private final List<String> history = new ArrayList<>();
+    private int historyPos;
 
     private void buildUi() {
-        int bg = Color.rgb(15, 15, 14), fg = Color.rgb(236, 236, 231), dim = Color.rgb(148, 148, 141);
+        getWindow().setStatusBarColor(BG);
+        getWindow().setNavigationBarColor(BG);
+
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(bg);
-        root.setPadding(16, 48, 16, 16);
+        root.setBackgroundColor(BG);
+        root.setFitsSystemWindows(true);
 
+        // Title strip: wordmark, what is running, status.
+        LinearLayout title = new LinearLayout(this);
+        title.setPadding(dp(14), dp(10), dp(14), dp(6));
+        TextView mark = new TextView(this);
+        mark.setText("lampara");
+        mark.setTextColor(AMBER);
+        mark.setTypeface(Typeface.create(Typeface.MONOSPACE, Typeface.BOLD));
+        mark.setTextSize(14);
+        title.addView(mark);
         status = new TextView(this);
-        status.setTextColor(dim);
+        status.setTextColor(DIM);
         status.setTypeface(Typeface.MONOSPACE);
         status.setTextSize(12);
-        root.addView(status);
+        status.setPadding(dp(10), 0, 0, 0);
+        status.setSingleLine(true);
+        status.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        title.addView(status, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        root.addView(title);
 
+        // Output: appended in place, so reading scrolled-up text is never interrupted.
         output = new TextView(this);
-        output.setTextColor(fg);
+        output.setTextColor(FG);
         output.setTypeface(Typeface.MONOSPACE);
         output.setTextSize(13);
+        output.setLineSpacing(0, 1.1f);
+        output.setPadding(dp(14), dp(4), dp(14), dp(8));
+        output.setText("", TextView.BufferType.EDITABLE);
         output.setTextIsSelectable(true);
+        output.setHighlightColor(Color.argb(90, 242, 179, 61));
         scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.setVerticalScrollBarEnabled(true);
         scroll.addView(output);
         root.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
 
-        LinearLayout row = new LinearLayout(this);
-        input = new EditText(this);
-        input.setTextColor(fg);
-        input.setHintTextColor(dim);
-        input.setHint("command");
-        input.setTypeface(Typeface.MONOSPACE);
-        input.setSingleLine(true);
-        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
-        input.setImeOptions(EditorInfo.IME_ACTION_SEND);
-        input.setOnEditorActionListener((v, actionId, event) -> {
-            boolean enter = event != null && event.getKeyCode() == KeyEvent.KEYCODE_ENTER && event.getAction() == KeyEvent.ACTION_DOWN;
-            if (actionId == EditorInfo.IME_ACTION_SEND || enter) {
-                send(input.getText().toString());
-                input.setText("");
-                return true;
-            }
-            return false;
-        });
-        row.addView(input, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        Button go = new Button(this);
-        go.setText("Run");
-        go.setOnClickListener(v -> {
-            send(input.getText().toString());
-            input.setText("");
-        });
-        row.addView(go);
-        root.addView(row);
-
-        // Shortcuts for typing on a phone keyboard.
+        // Shortcuts.
         LinearLayout chips = new LinearLayout(this);
+        chips.setPadding(dp(10), dp(4), dp(10), dp(4));
         String[][] shortcuts = {
             {"diagnose", "sh /.lampara/diagnose.sh"},
             {"os", "head -2 /etc/os-release; uname -srm; id"},
@@ -150,35 +159,178 @@ public final class UbuntuActivity extends Activity {
             {"install hello", "apt-get install -y hello && hello"},
             {"gcc test", "apt-get install -y gcc libc6-dev && printf '#include <stdio.h>\\nint main(){puts(\"C compiled on Android\");}' > /tmp/t.c && gcc /tmp/t.c -o /tmp/t && /tmp/t"},
             {"bench", "time (for i in $(seq 100); do /bin/true; done)"},
+            {"clear", null},
             {"restart", null},
         };
-        for (String[] s : shortcuts) {
-            Button b = new Button(this);
-            b.setText(s[0]);
-            b.setAllCaps(false);
-            b.setOnClickListener(v -> {
-                if (s[1] == null) restartShell();
-                else send(s[1]);
+        for (String[] sc : shortcuts) {
+            TextView chip = pill(sc[0], AMBER);
+            chip.setOnClickListener(v -> {
+                if (sc[0].equals("clear")) output.getEditableText().clear();
+                else if (sc[1] == null) restartShell();
+                else send(sc[1]);
             });
-            chips.addView(b);
+            chips.addView(chip);
         }
         HorizontalScrollView chipScroll = new HorizontalScrollView(this);
+        chipScroll.setHorizontalScrollBarEnabled(false);
         chipScroll.addView(chips);
         root.addView(chipScroll);
 
+        // Prompt and input.
+        LinearLayout row = new LinearLayout(this);
+        row.setBackgroundColor(SURFACE);
+        row.setPadding(dp(14), dp(6), dp(8), dp(6));
+        row.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        TextView prompt = new TextView(this);
+        prompt.setText("›");
+        prompt.setTextColor(AMBER);
+        prompt.setTypeface(Typeface.create(Typeface.MONOSPACE, Typeface.BOLD));
+        prompt.setTextSize(18);
+        row.addView(prompt);
+        input = new EditText(this);
+        input.setBackground(null);
+        input.setTextColor(FG);
+        input.setHintTextColor(DIM);
+        input.setHint("type a command");
+        input.setTypeface(Typeface.MONOSPACE);
+        input.setTextSize(14);
+        input.setPadding(dp(10), dp(8), dp(4), dp(8));
+        input.setSingleLine(true);
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
+        input.setImeOptions(EditorInfo.IME_ACTION_SEND | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+        input.setOnEditorActionListener((v, actionId, event) -> {
+            boolean enter = event != null && event.getKeyCode() == KeyEvent.KEYCODE_ENTER && event.getAction() == KeyEvent.ACTION_DOWN;
+            if (actionId == EditorInfo.IME_ACTION_SEND || enter) {
+                submit();
+                return true;
+            }
+            return false;
+        });
+        row.addView(input, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        TextView enter = pill("⏎", AMBER);
+        enter.setOnClickListener(v -> submit());
+        row.addView(enter);
+        root.addView(row);
+
+        // Extra keys: the ones a phone keyboard hides.
+        LinearLayout keys = new LinearLayout(this);
+        keys.setBackgroundColor(SURFACE);
+        keys.setPadding(dp(6), 0, dp(6), dp(6));
+        String[] extra = {"^C", "↑", "↓", "←", "→", "-", "/", "|", "~", ">", "&", ";", "$", "*"};
+        for (String k : extra) {
+            TextView key = new TextView(this);
+            key.setText(k);
+            key.setTextColor(k.equals("^C") ? AMBER : FG);
+            key.setTypeface(Typeface.MONOSPACE);
+            key.setTextSize(15);
+            key.setGravity(android.view.Gravity.CENTER);
+            key.setMinWidth(dp(42));
+            key.setPadding(dp(6), dp(10), dp(6), dp(10));
+            key.setOnClickListener(v -> extraKey(k));
+            keys.addView(key);
+        }
+        HorizontalScrollView keyScroll = new HorizontalScrollView(this);
+        keyScroll.setHorizontalScrollBarEnabled(false);
+        keyScroll.setBackgroundColor(SURFACE);
+        keyScroll.addView(keys);
+        root.addView(keyScroll);
+
         setContentView(root);
+        input.requestFocus();
+    }
+
+    private TextView pill(String text, int color) {
+        TextView t = new TextView(this);
+        t.setText(text);
+        t.setTextColor(color);
+        t.setTypeface(Typeface.MONOSPACE);
+        t.setTextSize(13);
+        t.setPadding(dp(12), dp(7), dp(12), dp(7));
+        android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
+        bg.setCornerRadius(dp(16));
+        bg.setStroke(dp(1), Color.argb(110, 242, 179, 61));
+        t.setBackground(bg);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(dp(4), dp(2), dp(4), dp(2));
+        t.setLayoutParams(lp);
+        return t;
+    }
+
+    private int dp(int v) {
+        return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+
+    private void submit() {
+        String line = input.getText().toString();
+        input.setText("");
+        if (!line.trim().isEmpty() && (history.isEmpty() || !history.get(history.size() - 1).equals(line))) history.add(line);
+        historyPos = history.size();
+        send(line);
+    }
+
+    private void extraKey(String k) {
+        switch (k) {
+            case "^C": interrupt(); break;
+            case "↑":
+                if (historyPos > 0) setInput(history.get(--historyPos));
+                break;
+            case "↓":
+                if (historyPos < history.size() - 1) setInput(history.get(++historyPos));
+                else { historyPos = history.size(); setInput(""); }
+                break;
+            case "←": input.setSelection(Math.max(0, input.getSelectionStart() - 1)); break;
+            case "→": input.setSelection(Math.min(input.length(), input.getSelectionStart() + 1)); break;
+            default:
+                int at = Math.max(0, input.getSelectionStart());
+                input.getText().insert(at, k);
+        }
+    }
+
+    private void setInput(String s) {
+        input.setText(s);
+        input.setSelection(s.length());
     }
 
     private void setStatus(String s) {
         runOnUiThread(() -> status.setText(s));
     }
 
+    /** Queues output; one UI update per frame, appended in place. */
     private void append(String s) {
+        synchronized (pending) {
+            pending.append(s);
+            if (flushScheduled) return;
+            flushScheduled = true;
+        }
+        runOnUiThread(() -> output.postOnAnimation(this::flush));
+    }
+
+    private void flush() {
+        String chunk;
+        synchronized (pending) {
+            chunk = pending.toString();
+            pending.setLength(0);
+            flushScheduled = false;
+        }
+        if (chunk.isEmpty()) return;
+        // Follow the output only if the reader is already at the bottom.
+        View content = scroll.getChildAt(0);
+        boolean atBottom = content == null || content.getBottom() - (scroll.getHeight() + scroll.getScrollY()) < dp(48);
+        android.text.Editable buf = output.getEditableText();
+        buf.append(chunk);
+        if (buf.length() > MAX_CHARS) buf.delete(0, buf.length() - MAX_CHARS);
+        if (atBottom) scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
+    }
+
+    /** The command, echoed in amber so it stands apart from output. */
+    private void echoCommand(String line) {
         runOnUiThread(() -> {
-            text.append(s);
-            if (text.length() > MAX_CHARS) text.delete(0, text.length() - MAX_CHARS);
-            output.setText(text);
-            scroll.post(() -> scroll.fullScroll(ScrollView.FOCUS_DOWN));
+            flush();
+            android.text.SpannableString sp = new android.text.SpannableString("› " + line + "\n");
+            sp.setSpan(new android.text.style.ForegroundColorSpan(AMBER), 0, sp.length(), 0);
+            output.getEditableText().append(sp);
+            scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
+            input.requestFocus();
         });
     }
 
@@ -300,7 +452,7 @@ public final class UbuntuActivity extends Activity {
     // ------------------------------------------------------------------ shell
 
     private void startShell() {
-        setStatus("Ubuntu 24.04 · bash under Lampara (pipes; full-screen apps need M3)");
+        setStatus("ubuntu 24.04 · bash");
         try {
             File root = rootfs();
             installTools(root);
@@ -363,7 +515,7 @@ public final class UbuntuActivity extends Activity {
     private void send(String line) {
         OutputStream in = shellIn;
         if (in == null || line == null) return;
-        append(line + "\n"); // no terminal echo over pipes
+        echoCommand(line); // no terminal echo over pipes
         new Thread(() -> {
             try {
                 in.write((line + "\n").getBytes(StandardCharsets.UTF_8));
@@ -372,6 +524,53 @@ public final class UbuntuActivity extends Activity {
                 append("[cannot write to bash: " + e.getMessage() + "]\n");
             }
         }, "shell-in").start();
+    }
+
+    /** Ctrl-C: SIGINT to every process under the shell (the running command), not the shell. */
+    private void interrupt() {
+        int shellPid = pidOf(shell);
+        if (shellPid <= 0) return;
+        int sent = 0;
+        for (int pid : descendants(shellPid)) {
+            android.os.Process.sendSignal(pid, 2);
+            sent++;
+        }
+        append(sent > 0 ? "^C\n" : "");
+    }
+
+    /** Android's Process implementation prints "pid=N" in toString. */
+    private static int pidOf(Process p) {
+        if (p == null) return -1;
+        Matcher m = Pattern.compile("pid=(\\d+)").matcher(p.toString());
+        return m.find() ? Integer.parseInt(m.group(1)) : -1;
+    }
+
+    /** Every process whose parent chain leads to `ancestor` (from /proc/N/stat). */
+    private static List<Integer> descendants(int ancestor) {
+        java.util.Map<Integer, Integer> parent = new java.util.HashMap<>();
+        File[] procs = new File("/proc").listFiles();
+        if (procs != null) for (File f : procs) {
+            String n = f.getName();
+            if (!n.matches("\\d+")) continue;
+            try {
+                String stat = new String(readAll(new java.io.FileInputStream(new File(f, "stat"))), StandardCharsets.UTF_8);
+                String[] after = stat.substring(stat.lastIndexOf(')') + 2).split(" ");
+                parent.put(Integer.parseInt(n), Integer.parseInt(after[1]));
+            } catch (Exception ignored) {
+                // process gone or not readable
+            }
+        }
+        List<Integer> out = new ArrayList<>();
+        for (Map.Entry<Integer, Integer> e : parent.entrySet()) {
+            int p = e.getValue();
+            for (int hops = 0; p > 1 && hops < 64; hops++) {
+                if (p == ancestor) { out.add(e.getKey()); break; }
+                Integer next = parent.get(p);
+                if (next == null) break;
+                p = next;
+            }
+        }
+        return out;
     }
 
     private void restartShell() {
