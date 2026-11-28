@@ -43,6 +43,7 @@ try "processes (ps)" sh -c "ps -e | grep -q bash"
 try "process names (pidof, /proc/N/cmdline)" sh -c 'sleep 3 & p=$!; sleep 0.2; test "$(pidof sleep)" = "$p"; r=$?; kill $p; exit $r'
 try "close every descriptor, then run a program (Python subprocess)" perl -e 'use POSIX; POSIX::close($_) for 3..1023; exec "/bin/true" or die "exec: $!"'
 try "low file limit, then run a program" sh -c 'ulimit -n 256; /bin/true'
+try "program data survives memory release (Bun programs, Claude Code)" /.lampara/dontneed_image
 try "/proc links show Ubuntu paths" sh -c 'cd /etc && test "$(readlink /proc/self/cwd)" = /etc'
 try "own files look owned by you (git, ssh, Claude Code check this)" sh -c 'echo x > /tmp/.diag-own; test "$(stat -c %u /tmp/.diag-own)" = "$(id -u)" && perl -e "open(my \$f, q(<), q(/tmp/.diag-own)); exit(((stat(\$f))[4]) == $(id -u) ? 0 : 1)"; r=$?; rm -f /tmp/.diag-own; exit $r'
 try "open a path-only descriptor with extra flags (Bun programs)" perl -e 'my $p = "/etc/hostname"; my $n = (`uname -m` =~ /aarch64/) ? 56 : 257; my $fd = syscall($n, -100, $p, ($n == 56 ? 010400000 : 010100000)); exit($fd >= 0 ? 0 : 1)'
