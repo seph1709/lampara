@@ -274,15 +274,55 @@ fn identity_call(number: usize) -> Option<Call> {
     })
 }
 
-/// Reads the guest path at `ptr` and says where it points; `None` means "pass through".
-unsafe fn rooted(ptr: usize) -> Result<Option<PathBuf>, Errno> {
+/// Reads the guest path at `ptr` (relative to `dirfd`) and returns it as an absolute guest
+/// path to resolve inside the rootfs, or `None` to pass the call through unchanged (the host's
+/// `/proc`, `/dev`, `/sys`; an empty path acting on `dirfd` itself; a relative path from a
+/// directory outside the rootfs).
+///
+/// Relative paths are resolved inside the rootfs too: passed to the kernel as they are, an
+/// absolute symlink in them would be followed against the host's root, and `..` could climb
+/// out of the rootfs (found on a phone: `openat("X.pem")` in /etc/ssl/certs failed for every
+/// certificate, the links pointing at /usr/share/ca-certificates).
+unsafe fn rooted_at(dirfd: usize, ptr: usize) -> Result<Option<PathBuf>, Errno> {
     // SAFETY: forwarded; see PathBuf::from_guest.
     let p = unsafe { PathBuf::from_guest(ptr) }?;
-    Ok(if place(p.bytes()) == Place::Root {
-        Some(p)
+    match place(p.bytes()) {
+        Place::Root => Ok(Some(p)),
+        Place::Host => Ok(None),
+        Place::Relative if p.bytes().is_empty() => Ok(None),
+        Place::Relative => absolutize(dirfd as isize as i32, p.bytes()),
+    }
+}
+
+/// `dirfd`'s guest path joined with `rel`; `None` when `dirfd` is outside the rootfs.
+fn absolutize(dirfd: i32, rel: &[u8]) -> Result<Option<PathBuf>, Errno> {
+    let mut host = PathBuf::new();
+    if dirfd == AT_FDCWD {
+        host_cwd(&mut host)?;
     } else {
-        None
-    })
+        super::path::fd_path(dirfd, &mut host)?;
+    }
+    let Some(base) = to_guest(config().root.bytes(), host.bytes()) else {
+        return Ok(None);
+    };
+    let mut out = PathBuf::new();
+    out.push(base)?;
+    if base != b"/" {
+        out.push(b"/")?;
+    }
+    out.push(rel)?;
+    Ok(Some(out))
+}
+
+/// The process's working directory as a host path.
+fn host_cwd(out: &mut PathBuf) -> Result<(), Errno> {
+    let mut host = [0u8; PATH_MAX];
+    // SAFETY: getcwd writes at most PATH_MAX bytes into `host`.
+    let n = sys::check(unsafe {
+        syscall6(nr::GETCWD, host.as_mut_ptr() as usize, PATH_MAX, 0, 0, 0, 0)
+    })?;
+    *out = PathBuf::new();
+    out.push(&host[..n.saturating_sub(1)])
 }
 
 unsafe fn open_at(dirfd: usize, ptr: usize, flags: usize, mode: usize) -> isize {
@@ -291,36 +331,43 @@ unsafe fn open_at(dirfd: usize, ptr: usize, flags: usize, mode: usize) -> isize 
         Ok(p) => p,
         Err(e) => return err(e),
     };
-    match place(p.bytes()) {
-        Place::Root => match open_in_root(config().root_fd, p.as_cstr(), flags as u32, mode as u32)
-        {
-            Ok(fd) => fd as isize,
-            Err(e) => err(e),
-        },
-        place => {
-            // Relative or host: openat itself, preserving the guest's dirfd.
-            let shim = if place == Place::Host {
-                procfs::shim_for(p.bytes())
-            } else {
-                None
-            };
-            if let Some(shim) = shim {
-                if procfs::forced() {
-                    return procfs::open(config().root_fd, shim, flags as u32)
-                        .map_or_else(err, |fd| fd as isize);
-                }
-            }
-            // SAFETY: the guest's own openat, with its own arguments.
-            let r = unsafe { syscall6(nr::OPENAT, dirfd, ptr, flags, mode, 0, 0) };
-            match shim {
-                // Android refused a /proc file Linux tools read: stand in for it (procfs.rs).
-                Some(shim) if r == err(Errno::EACCES) || r == err(Errno::EPERM) => {
-                    procfs::open(config().root_fd, shim, flags as u32)
-                        .map_or_else(err, |fd| fd as isize)
-                }
-                _ => r,
+    let target = match place(p.bytes()) {
+        Place::Root => Some(p),
+        Place::Relative if !p.bytes().is_empty() => {
+            match absolutize(dirfd as isize as i32, p.bytes()) {
+                Ok(t) => t,
+                Err(e) => return err(e),
             }
         }
+        _ => None,
+    };
+    if let Some(t) = target {
+        return match open_in_root(config().root_fd, t.as_cstr(), flags as u32, mode as u32) {
+            Ok(fd) => fd as isize,
+            Err(e) => err(e),
+        };
+    }
+    // Host trees (or a directory outside the rootfs): openat itself, with the guest's dirfd.
+    // SAFETY: the guest passed this pointer as a path argument of the trapped call.
+    let shim = procfs::shim_for(
+        unsafe { PathBuf::from_guest(ptr) }
+            .as_ref()
+            .map_or(&[][..], |q| q.bytes()),
+    );
+    if let Some(shim) = shim {
+        if procfs::forced() {
+            return procfs::open(config().root_fd, shim, flags as u32)
+                .map_or_else(err, |fd| fd as isize);
+        }
+    }
+    // SAFETY: the guest's own openat, with its own arguments.
+    let r = unsafe { syscall6(nr::OPENAT, dirfd, ptr, flags, mode, 0, 0) };
+    match shim {
+        // Android refused a /proc file Linux tools read: stand in for it (procfs.rs).
+        Some(shim) if r == err(Errno::EACCES) || r == err(Errno::EPERM) => {
+            procfs::open(config().root_fd, shim, flags as u32).map_or_else(err, |fd| fd as isize)
+        }
+        _ => r,
     }
 }
 
@@ -333,7 +380,7 @@ struct GuestHow {
 
 unsafe fn openat2_guest(a: [usize; 6]) -> isize {
     // SAFETY: the guest passed this pointer as a path argument of the trapped call.
-    match unsafe { rooted(a[1]) } {
+    match unsafe { rooted_at(a[0], a[1]) } {
         // Where openat2 is missing (or trapped by Android), the guest gets what the kernel
         // would give it, and glibc falls back to openat.
         _ if !have_openat2() => err(Errno::ENOSYS),
@@ -369,6 +416,7 @@ fn opath(p: &PathBuf, nofollow: bool) -> Result<i32, Errno> {
 
 /// Runs `op` on an `O_PATH` descriptor for the guest path, or passes the call through.
 unsafe fn with_opath(
+    dirfd: usize,
     ptr: usize,
     nofollow: bool,
     number: usize,
@@ -376,7 +424,7 @@ unsafe fn with_opath(
     op: impl FnOnce(i32) -> isize,
 ) -> isize {
     // SAFETY: the guest passed this pointer as a path argument of the trapped call.
-    match unsafe { rooted(ptr) } {
+    match unsafe { rooted_at(dirfd, ptr) } {
         Ok(Some(p)) => match opath(&p, nofollow) {
             Ok(fd) => {
                 let r = op(fd);
@@ -398,7 +446,7 @@ unsafe fn stat_at(ptr: usize, buf: usize, flags: usize, a: [usize; 6]) -> isize 
     let rest = flags & !((AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) as usize);
     // SAFETY: the guest passed these pointers as arguments of the trapped call.
     unsafe {
-        with_opath(ptr, nofollow, nr::NEWFSTATAT, a, |fd| {
+        with_opath(a[0], ptr, nofollow, nr::NEWFSTATAT, a, |fd| {
             syscall6(
                 nr::NEWFSTATAT,
                 fd as usize,
@@ -422,7 +470,7 @@ unsafe fn statx_at(a: [usize; 6]) -> isize {
     // SAFETY: the guest passed these pointers as arguments of the trapped call; the syscall reads or
     // writes them exactly as the guest's own call would.
     unsafe {
-        with_opath(a[1], nofollow, nr::STATX, a, |fd| {
+        with_opath(a[0], a[1], nofollow, nr::STATX, a, |fd| {
             syscall6(
                 nr::STATX,
                 fd as usize,
@@ -441,7 +489,7 @@ unsafe fn access_at(ptr: usize, mode: usize, flags: usize, number: usize, a: [us
     let rest = flags & !((AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) as usize);
     // SAFETY: the guest passed these pointers as arguments of the trapped call.
     unsafe {
-        with_opath(ptr, nofollow, number, a, |fd| {
+        with_opath(a[0], ptr, nofollow, number, a, |fd| {
             if have_faccessat2() {
                 syscall6(
                     nr::FACCESSAT2,
@@ -473,22 +521,19 @@ unsafe fn access_at(ptr: usize, mode: usize, flags: usize, number: usize, a: [us
     }
 }
 
-unsafe fn readlink_at(ptr: usize, buf: usize, size: usize, number: usize, a: [usize; 6]) -> isize {
+unsafe fn readlink_at(ptr: usize, buf: usize, size: usize, _number: usize, a: [usize; 6]) -> isize {
     // /proc/self/exe names the guest program, not the loader.
     // SAFETY: the guest passed this pointer as a path argument of the trapped call.
     if let Ok(p) = unsafe { PathBuf::from_guest(ptr) } {
         if p.bytes() == b"/proc/self/exe" {
             return copy_out(config().exe.bytes(), buf, size, false);
         }
-        if place(p.bytes()) != Place::Root {
-            return pass(number, a);
-        }
     }
     // Resolve the parent and read the link by name: a non-link then answers EINVAL, as
     // glibc's realpath expects (an empty name on an O_PATH descriptor answers ENOENT).
     // SAFETY: the guest passed these pointers as arguments of the trapped call.
     unsafe {
-        one(AT_FDCWD as isize as usize, ptr, false, |d, n| {
+        one(a[0], ptr, false, |d, n| {
             sys6(nr::READLINKAT, [d, n, buf, size, 0, 0])
         })
     }
@@ -522,7 +567,7 @@ fn copy_out(bytes: &[u8], buf: usize, size: usize, nul: bool) -> isize {
 
 unsafe fn chdir(a: [usize; 6]) -> isize {
     // SAFETY: the guest passed this pointer as a path argument of the trapped call.
-    match unsafe { rooted(a[0]) } {
+    match unsafe { rooted_at(AT_FDCWD as isize as usize, a[0]) } {
         Ok(Some(p)) => match open_in_root(
             config().root_fd,
             p.as_cstr(),
@@ -611,7 +656,7 @@ struct Side {
 impl Side {
     unsafe fn new(dirfd: usize, ptr: usize, follow: bool) -> Result<Side, Errno> {
         // SAFETY: the guest passed this pointer as a path argument of the trapped call.
-        match unsafe { rooted(ptr) }? {
+        match unsafe { rooted_at(dirfd, ptr) }? {
             Some(p) => {
                 let at = resolve(config().root_fd, p.bytes(), follow)?;
                 Ok(Side {
@@ -787,9 +832,14 @@ unsafe fn utimensat(a: [usize; 6]) -> isize {
 unsafe fn statfs(a: [usize; 6]) -> isize {
     // SAFETY: the guest passed these pointers as arguments of the trapped call.
     unsafe {
-        with_opath(a[0], false, nr::STATFS, a, |fd| {
-            sys6(nr::FSTATFS, [fd as usize, a[1], 0, 0, 0, 0])
-        })
+        with_opath(
+            AT_FDCWD as isize as usize,
+            a[0],
+            false,
+            nr::STATFS,
+            a,
+            |fd| sys6(nr::FSTATFS, [fd as usize, a[1], 0, 0, 0, 0]),
+        )
     }
 }
 
@@ -799,13 +849,20 @@ unsafe fn statfs(a: [usize; 6]) -> isize {
 unsafe fn via_fd_link(number: usize, a: [usize; 6], nofollow: bool, target: usize) -> isize {
     // SAFETY: the guest passed these pointers as arguments of the trapped call.
     unsafe {
-        with_opath(a[0], nofollow, number, a, |fd| {
-            let mut link = PathBuf::new();
-            match fd_link(fd, &mut link) {
-                Ok(()) => sys6(target, [link.as_ptr(), a[1], a[2], a[3], a[4], a[5]]),
-                Err(e) => err(e),
-            }
-        })
+        with_opath(
+            AT_FDCWD as isize as usize,
+            a[0],
+            nofollow,
+            number,
+            a,
+            |fd| {
+                let mut link = PathBuf::new();
+                match fd_link(fd, &mut link) {
+                    Ok(()) => sys6(target, [link.as_ptr(), a[1], a[2], a[3], a[4], a[5]]),
+                    Err(e) => err(e),
+                }
+            },
+        )
     }
 }
 
@@ -816,16 +873,23 @@ unsafe fn inotify_add_watch(a: [usize; 6]) -> isize {
     let nofollow = a[2] & IN_DONT_FOLLOW != 0;
     // SAFETY: the guest passed these pointers as arguments of the trapped call.
     unsafe {
-        with_opath(a[1], nofollow, nr::INOTIFY_ADD_WATCH, a, |fd| {
-            let mut link = PathBuf::new();
-            match fd_link(fd, &mut link) {
-                Ok(()) => sys6(
-                    nr::INOTIFY_ADD_WATCH,
-                    [a[0], link.as_ptr(), a[2] & !IN_DONT_FOLLOW, 0, 0, 0],
-                ),
-                Err(e) => err(e),
-            }
-        })
+        with_opath(
+            AT_FDCWD as isize as usize,
+            a[1],
+            nofollow,
+            nr::INOTIFY_ADD_WATCH,
+            a,
+            |fd| {
+                let mut link = PathBuf::new();
+                match fd_link(fd, &mut link) {
+                    Ok(()) => sys6(
+                        nr::INOTIFY_ADD_WATCH,
+                        [a[0], link.as_ptr(), a[2] & !IN_DONT_FOLLOW, 0, 0, 0],
+                    ),
+                    Err(e) => err(e),
+                }
+            },
+        )
     }
 }
 
@@ -899,7 +963,7 @@ unsafe fn utime_legacy(a: [usize; 6]) -> isize {
 
 unsafe fn truncate(a: [usize; 6]) -> isize {
     // SAFETY: the guest passed this pointer as a path argument of the trapped call.
-    match unsafe { rooted(a[0]) } {
+    match unsafe { rooted_at(AT_FDCWD as isize as usize, a[0]) } {
         Ok(Some(p)) => match open_in_root(config().root_fd, p.as_cstr(), O_WRONLY | O_CLOEXEC, 0) {
             Ok(fd) => {
                 let r = sys6(nr::FTRUNCATE, [fd as usize, a[1], 0, 0, 0, 0]);
