@@ -24,7 +24,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use syscall_abi::consts::*;
 use syscall_abi::{self as sys, nr, syscall6, Errno};
 
-pub use path::PathBuf;
+pub use path::{open_in_root, probe, PathBuf};
 
 /// Signal number of `SIGSYS` on both supported architectures.
 const SIGSYS: usize = 31;

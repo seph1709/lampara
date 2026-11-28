@@ -99,10 +99,14 @@ unsafe extern "C" fn loader_main(sp: *const usize) -> ! {
             Err(e) => fail("cannot open root directory", Some(dir), Some(e)),
         };
         // The runtime keeps this descriptor for the life of the process.
-        match runtime::park_root_fd(fd) {
+        let fd = match runtime::park_root_fd(fd) {
             Ok(fd) => fd,
             Err(e) => fail("cannot move the root descriptor", Some(dir), Some(e)),
-        }
+        };
+        // Which path-resolution features this kernel (and Android's filter) allow; decided
+        // here, outside the signal handler (ADR-0007).
+        runtime::probe(fd, initial.env_is(b"LAMPARA_NO_OPENAT2", b"1"));
+        fd
     });
     let opener = root_fd.map_or(Opener::Host, Opener::InRoot);
 

@@ -56,9 +56,11 @@ spikes/run-spike.sh spikes/fixtures/amd64/pkg/usr/bin/busybox loader echo hello
 | 3. Cost of the seccomp trap (ADR-0004) | allowed +0 ns, trapped +1.22 us | blocked | pending |
 | 4. Guest runtime: libraries, exec chains, `cd`, scripts, signals, threads, `dpkg` (ADR-0005) | pass | blocked | pending |
 | 6. Android's own filter traps answered with ENOSYS (ADR-0006) | pass (android-like filter) | blocked | **pass** |
+| 7. Confined paths without `openat2`/`faccessat2` (kernel < 5.6, ADR-0007) | pass (fallback + device modes) | blocked | pending (needs M1 rootfs on device) |
 | 5. Workloads vs native: CPU-bound / fork+exec (target <= 1.5x) | 0.99x / **1.74x** | blocked | pending |
 
-Desktop checks run with `spikes/desktop-tests.sh` (27 checks). Device checks: install
+Desktop checks run with `spikes/desktop-tests.sh` (63 checks: runtime checks in fast, fallback and
+device modes). Device checks: install
 `out/lampara-spike.apk` (built by `spikes/build-apk.sh`) and open it; no PC needed. Next optimization: program
 start-up, dominated by copying program images (~0.4 ms per MB per start, ADR-0005).
 

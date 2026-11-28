@@ -2,7 +2,10 @@
 // allowlist raise SIGSYS (SECCOMP_RET_TRAP, data 0) instead of failing with ENOSYS. Seen on
 // a Huawei GOA-LX9 (Android 12, kernel 5.4): Ubuntu's static busybox died with SIGSYS.
 //
-// Usage: android_like <program> [args...]   (traps rseq and clone3, then execs the program)
+// It also traps openat2 and faccessat2: that device's kernel (5.4) predates them, and
+// Android's allowlist does not include them.
+//
+// Usage: android_like <program> [args...]   (installs the filter, then execs the program)
 #define _GNU_SOURCE
 #include <linux/audit.h>
 #include <linux/filter.h>
@@ -26,8 +29,10 @@ int main(int argc, char **argv) {
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ARCH, 1, 0),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_rseq, 2, 0),
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_clone3, 1, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_rseq, 4, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_clone3, 3, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_openat2, 2, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_faccessat2, 1, 0),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP), // data 0, like bionic's filter
     };
