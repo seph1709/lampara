@@ -48,6 +48,7 @@ check "argv reaches the guest unchanged"           0   "['-c', 'a b', 'c']" "$L"
 check "environment reaches the guest"              0   "LAMPARA_T=1"       env LAMPARA_T=1 "$L" /usr/bin/env
 check "rootfs: Ubuntu bash and ld.so from root"    4   "bash 5"            "$L" --root "$RFS" /bin/bash -c 'echo "bash $BASH_VERSION"; exit 4'
 check "rootfs: a handler whose mask blocks every signal survives a trap (ps | head)" 0 "ps=0" "$L" --root "$RFS" /bin/bash -c 'ps -e | head -1 >/dev/null; echo "ps=${PIPESTATUS[0]}"'
+check "console bash: no echo, source ~/.bashrc reloads it, markers carry status" 0 "console bash ok" sh "$ROOT/spikes/regress/console-bash.sh" "$ROOT" "$L" "$RFS"
 check "rootfs: '..' cannot leave the root"         0   ""                  "$L" --root "$RFS" /../../../../usr/bin/true
 ln -sfn /usr/bin/true "$RFS/.t-abs"; ln -sfn "$HOME/.bashrc" "$RFS/.t-escape"
 check "rootfs: absolute symlink resolves inside"   0   ""                  "$L" --root "$RFS" /.t-abs

@@ -751,13 +751,16 @@ public final class UbuntuActivity extends Activity {
             cmd.add("--root");
             cmd.add(root.getAbsolutePath());
             cmd.add("/bin/bash");
+            cmd.add("--noediting"); // the line editor echoes each command back over a pipe
             cmd.add("--rcfile");
             cmd.add("/.lampara/bashrc");
             cmd.add("-i");
             ProcessBuilder pb = new ProcessBuilder(cmd).redirectErrorStream(true).directory(new File(root, "root"));
             Map<String, String> env = pb.environment();
             env.clear(); // nothing of Android's environment leaks into Ubuntu
-            env.put("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+            // ~/.local/bin first, as Ubuntu's ~/.profile does: user installers (Claude Code, pipx) put
+            // programs there, and they should work without editing PATH.
+            env.put("PATH", "/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
             env.put("HOME", "/root");
             env.put("USER", "root");
             env.put("SHELL", "/bin/bash");

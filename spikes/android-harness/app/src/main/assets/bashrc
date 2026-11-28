@@ -1,10 +1,18 @@
-# Lampara's rcfile for the console's bash (pipes, not a terminal).
+# Lampara's rcfile for the console's bash (pipes, not a terminal; started with --noediting,
+# since the line editor echoes every command back when reading from a pipe).
 # Ubuntu's own startup first, then the console protocol:
-#  - no prompts: the app draws its own;
 #  - after each command, a marker the app reads for the exit status and the directory:
-#    RS <status> US <cwd> RS (0x1e, 0x1f; never in ordinary output).
+#    RS <status> US <cwd> RS (0x1e, 0x1f; never in ordinary output);
+#  - an invisible prompt: the app draws its own. PS1 stays non-empty, because Ubuntu's
+#    bashrc files stop at `[ -z "$PS1" ] && return`; with it empty, `source ~/.bashrc`
+#    silently did nothing. Re-applied before every prompt, so re-sourcing a bashrc that sets
+#    a visible prompt never puts it in the output.
 [ -f /etc/bash.bashrc ] && . /etc/bash.bashrc
-[ -f /root/.bashrc ] && . /root/.bashrc
-PS1=''
-PS2=''
-PROMPT_COMMAND='printf "\036%d\037%s\036" "$?" "$PWD"'
+[ -f "$HOME/.bashrc" ] && . "$HOME/.bashrc"
+__lampara_prompt() {
+  local s=$?
+  PS1='\[\]'
+  PS2=''
+  printf '\036%d\037%s\036' "$s" "$PWD"
+}
+PROMPT_COMMAND=__lampara_prompt
