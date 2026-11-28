@@ -154,6 +154,8 @@ unsafe extern "C" fn loader_main(sp: *const usize) -> ! {
         }
     }
 
+    name_process(program);
+
     // SAFETY: every image is fully mapped with final protections; `initial` is still the
     // live kernel stack; nothing here returns.
     unsafe { stack::start_guest(&initial, first, &main.image, interp.as_ref(), program) }
@@ -200,4 +202,17 @@ fn load_or_fail(opener: Opener, path: &CStr, page: usize) -> Loaded {
         Err(LoadError::NotElf) => fail("not an ELF file", Some(path), Some(Errno::ENOEXEC)),
         Err(LoadError::Unsupported(why)) => fail(why, Some(path), Some(Errno::ENOEXEC)),
     }
+}
+
+/// The process's name (`/proc/self/comm`: `ps`, `top`, `pgrep`, `pidof`, `killall`) is the
+/// program's, as after a real exec; otherwise every guest process is named after the loader.
+fn name_process(program: &core::ffi::CStr) {
+    const PR_SET_NAME: usize = 15;
+    let path = program.to_bytes();
+    let base = path.rsplit(|&b| b == b'/').next().unwrap_or(path);
+    let mut name = [0u8; 16]; // the kernel keeps 15 bytes and a NUL
+    let n = base.len().min(15);
+    name[..n].copy_from_slice(&base[..n]);
+    // SAFETY: prctl reads a NUL-terminated name from our buffer.
+    unsafe { syscall_abi::syscall6(syscall_abi::nr::PRCTL, PR_SET_NAME, name.as_ptr() as usize, 0, 0, 0, 0) };
 }

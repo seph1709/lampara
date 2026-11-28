@@ -40,6 +40,10 @@ try "uptime (/proc/uptime, shimmed if Android refuses it)" uptime -p
 try "load average (/proc/loadavg)" sh -c "test \"\$(wc -w < /proc/loadavg)\" = 5"
 try "memory (free)" free -h
 try "processes (ps)" sh -c "ps -e | grep -q bash"
+try "process names (pidof, /proc/N/cmdline)" sh -c 'sleep 3 & p=$!; sleep 0.2; test "$(pidof sleep)" = "$p"; r=$?; kill $p; exit $r'
+try "close every descriptor, then run a program (Python subprocess)" perl -e 'use POSIX; POSIX::close($_) for 3..1023; exec "/bin/true" or die "exec: $!"'
+try "low file limit, then run a program" sh -c 'ulimit -n 256; /bin/true'
+try "/proc links show Ubuntu paths" sh -c 'cd /etc && test "$(readlink /proc/self/cwd)" = /etc'
 try "DNS lookup" getent hosts ports.ubuntu.com
 try "apt package database consistent" apt-get check
 try "dpkg database readable" sh -c "dpkg -l coreutils | grep -q '^ii'"

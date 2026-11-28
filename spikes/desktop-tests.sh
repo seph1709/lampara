@@ -48,6 +48,14 @@ check "argv reaches the guest unchanged"           0   "['-c', 'a b', 'c']" "$L"
 check "environment reaches the guest"              0   "LAMPARA_T=1"       env LAMPARA_T=1 "$L" /usr/bin/env
 check "rootfs: Ubuntu bash and ld.so from root"    4   "bash 5"            "$L" --root "$RFS" /bin/bash -c 'echo "bash $BASH_VERSION"; exit 4'
 check "rootfs: a handler whose mask blocks every signal survives a trap (ps | head)" 0 "ps=0" "$L" --root "$RFS" /bin/bash -c 'ps -e | head -1 >/dev/null; echo "ps=${PIPESTATUS[0]}"'
+check "root fd: closing it is refused, paths still resolve"  0 "trixie" "$L" --root "$RFS" /bin/bash -c 'exec 900>&-; cat /etc/debian_version'
+check "root fd: close every fd one by one, then exec (closefrom)" 0 "trixie" "$L" --root "$RFS" /usr/bin/perl -e 'use POSIX; POSIX::close($_) for 3..1023; exec "/bin/cat", "/etc/debian_version" or die "exec: $!"'
+check "root fd: close_range(3, ~0), then exec (Python subprocess)" 0 "trixie" "$L" --root "$RFS" /usr/bin/perl -e 'syscall(436, 3, 0xffffffff, 0) == 0 or die "close_range: $!"; exec "/bin/cat", "/etc/debian_version" or die "exec: $!"'
+check "root fd: dup2 onto it is refused"               0 "Bad file descriptor" "$L" --root "$RFS" /bin/bash -c 'exec 900</dev/null; cat /etc/debian_version'
+check "low fd limit (soft and hard 256), then exec"    0 "exec-ok"  "$L" --root "$RFS" /bin/bash -c 'ulimit -n 256; /bin/echo exec-ok'
+check "low soft fd limit keeps the guarded root fd"    0 "guarded 256" "$L" --root "$RFS" /bin/bash -c 'ulimit -S -n 256; /bin/sh -c "test -e /proc/self/fd/900 && echo guarded \$(ulimit -n)"'
+check "process name and cmdline are the program's (ps, pidof)" 0 "sleep|/usr/bin/sleep 3|pidof-ok" "$L" --root "$RFS" /bin/bash -c 'sleep 3 & p=$!; sleep 0.3; n=$(cat /proc/$p/comm); c=$(cd /proc && tr "\0" " " < $p/cmdline); test "$(pidof sleep)" = "$p" && o=pidof-ok; kill $p; echo "$n|${c% }|$o"'
+check "/proc links name guest paths (cwd, fd, exe of a child)" 0 "/etc|/etc/hostname|/usr/bin/sleep" "$L" --root "$RFS" /bin/bash -c 'sleep 3 & p=$!; sleep 0.2; cd /etc; exec 7</etc/hostname; echo "$(readlink /proc/self/cwd)|$(readlink /proc/self/fd/7)|$(readlink /proc/$p/exe)"; kill $p'
 check "console bash: no echo, source ~/.bashrc reloads it, markers carry status" 0 "console bash ok" sh "$ROOT/spikes/regress/console-bash.sh" "$ROOT" "$L" "$RFS"
 check "rootfs: '..' cannot leave the root"         0   ""                  "$L" --root "$RFS" /../../../../usr/bin/true
 ln -sfn /usr/bin/true "$RFS/.t-abs"; ln -sfn "$HOME/.bashrc" "$RFS/.t-escape"

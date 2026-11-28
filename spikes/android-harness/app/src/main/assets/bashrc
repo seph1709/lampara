@@ -7,8 +7,11 @@
 #    bashrc files stop at `[ -z "$PS1" ] && return`; with it empty, `source ~/.bashrc`
 #    silently did nothing. Re-applied before every prompt, so re-sourcing a bashrc that sets
 #    a visible prompt never puts it in the output.
-[ -f /etc/bash.bashrc ] && . /etc/bash.bashrc
-[ -f "$HOME/.bashrc" ] && . "$HOME/.bashrc"
+# A login shell's startup, as in a terminal on any Ubuntu machine: /etc/profile (which runs
+# /etc/bash.bashrc and /etc/profile.d/*.sh: tools such as rustup and nvm install there) and
+# ~/.profile (which runs ~/.bashrc). Fallbacks for a rootfs without them.
+if [ -f /etc/profile ]; then . /etc/profile; elif [ -f /etc/bash.bashrc ]; then . /etc/bash.bashrc; fi
+if [ -f "$HOME/.profile" ]; then . "$HOME/.profile"; elif [ -f "$HOME/.bashrc" ]; then . "$HOME/.bashrc"; fi
 __lampara_prompt() {
   local s=$?
   PS1='\[\]'

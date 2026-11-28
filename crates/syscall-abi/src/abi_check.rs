@@ -15,6 +15,12 @@ macro_rules! same {
 }
 
 #[cfg(target_arch = "x86_64")]
+same! { DUP2 = SYS_dup2 }
+
+const _: () = assert!(crate::unified::CLOSE_RANGE == libc::SYS_close_range as usize);
+const _: () = assert!(crate::unified::EPOLL_PWAIT2 == libc::SYS_epoll_pwait2 as usize);
+
+#[cfg(target_arch = "x86_64")]
 same! {
     LSEEK = SYS_lseek,
     GETPID = SYS_getpid,
@@ -54,6 +60,12 @@ same! {
     WRITE = SYS_write,
     OPEN = SYS_open,
     CLOSE = SYS_close,
+    DUP3 = SYS_dup3,
+    PRLIMIT64 = SYS_prlimit64,
+    PPOLL = SYS_ppoll,
+    PSELECT6 = SYS_pselect6,
+    EPOLL_PWAIT = SYS_epoll_pwait,
+    RT_SIGSUSPEND = SYS_rt_sigsuspend,
     STAT = SYS_stat,
     LSTAT = SYS_lstat,
     MMAP = SYS_mmap,
@@ -171,6 +183,12 @@ same! {
     FCHOWNAT = SYS_fchownat,
     OPENAT = SYS_openat,
     CLOSE = SYS_close,
+    DUP3 = SYS_dup3,
+    PRLIMIT64 = SYS_prlimit64,
+    PPOLL = SYS_ppoll,
+    PSELECT6 = SYS_pselect6,
+    EPOLL_PWAIT = SYS_epoll_pwait,
+    RT_SIGSUSPEND = SYS_rt_sigsuspend,
     READ = SYS_read,
     WRITE = SYS_write,
     PREAD64 = SYS_pread64,

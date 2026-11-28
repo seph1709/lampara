@@ -30,12 +30,13 @@ pub use path::{open_in_root, probe, PathBuf};
 
 /// Signal number of `SIGSYS` on both supported architectures.
 const SIGSYS: usize = 31;
-/// Root directory descriptors are moved to this number or above, out of the guest's way.
-const ROOT_FD_MIN: usize = 900;
+/// The rootfs directory's descriptor number in every guest process, out of the guest's way.
+/// Fixed, so the filter can guard it (ADR-0011).
+const ROOT_FD: usize = 900;
 
 /// Session-wide settings, written once before the handler is installed, then only read.
 pub struct Config {
-    /// Descriptor of the rootfs directory (`O_PATH`), at or above `ROOT_FD_MIN`.
+    /// Descriptor of the rootfs directory (`O_PATH`): `ROOT_FD`, unless a low hard limit forbids it.
     pub root_fd: i32,
     /// Canonical host path of the rootfs, no trailing slash.
     pub root: PathBuf,
@@ -161,22 +162,52 @@ pub fn install_platform_handler() -> Result<(), Errno> {
     handler::install(SIGSYS)
 }
 
-/// Moves the root descriptor out of the guest's usual range and returns the new number.
+/// Moves the root descriptor to `ROOT_FD`, the same number in every process of the session
+/// (or as high as a low hard limit allows)
+/// (the filter guards that number; see ADR-0011), and returns it.
+///
+/// A soft `RLIMIT_NOFILE` at or below `ROOT_FD` (`ulimit -n 256`) is raised for the one `dup3`
+/// and put back: a descriptor above the limit stays valid. Before, such a limit made every
+/// later program start fail with EINVAL.
 pub fn park_root_fd(fd: i32) -> Result<i32, Errno> {
+    if fd as usize == ROOT_FD {
+        return Ok(fd);
+    }
+    const RLIMIT_NOFILE: usize = 7;
+    let mut lim = [0u64; 2]; // soft, hard
+    // SAFETY: prlimit64 on ourselves, reading into `lim`.
+    let got = unsafe {
+        syscall6(nr::PRLIMIT64, 0, RLIMIT_NOFILE, 0, lim.as_mut_ptr() as usize, 0, 0)
+    } >= 0;
+    let raise = got && lim[0] <= ROOT_FD as u64 && lim[1] > ROOT_FD as u64;
+    if raise {
+        let wider = [ROOT_FD as u64 + 1, lim[1]];
+        // SAFETY: prlimit64 on ourselves with a valid new limit.
+        unsafe { syscall6(nr::PRLIMIT64, 0, RLIMIT_NOFILE, wider.as_ptr() as usize, 0, 0, 0) };
+    }
+    // SAFETY: dup3 of a descriptor we own onto the runtime's reserved number.
+    let r = sys::check(unsafe { syscall6(nr::DUP3, fd as usize, ROOT_FD, O_CLOEXEC as usize, 0, 0, 0) });
+    if raise {
+        // SAFETY: restores the limit read above.
+        unsafe { syscall6(nr::PRLIMIT64, 0, RLIMIT_NOFILE, lim.as_ptr() as usize, 0, 0, 0) };
+    }
+    if r.is_ok() {
+        let _ = sys::close(fd);
+        return Ok(ROOT_FD as i32);
+    }
+    // A hard limit at or below ROOT_FD (`ulimit -n 256` lowers both): no descriptor can be
+    // that high in this process, so take the highest one it allows. The filter's guard is
+    // for ROOT_FD, so here the guest could close the root (rare: only under such a limit).
+    let top = if got { lim[0].min(ROOT_FD as u64) as usize } else { 64 };
     // SAFETY: fcntl(F_DUPFD_CLOEXEC) on a descriptor we own.
-    let high = sys::check(unsafe {
-        syscall6(
-            nr::FCNTL,
-            fd as usize,
-            F_DUPFD_CLOEXEC as usize,
-            ROOT_FD_MIN,
-            0,
-            0,
-            0,
-        )
-    })? as i32;
+    let high = unsafe {
+        syscall6(nr::FCNTL, fd as usize, F_DUPFD_CLOEXEC as usize, top.saturating_sub(1).max(3), 0, 0, 0)
+    };
+    if high < 0 {
+        return Ok(fd); // no higher slot free: stay where it is
+    }
     let _ = sys::close(fd);
-    Ok(high)
+    Ok(high as i32)
 }
 
 /// How this process joins the runtime.
@@ -218,7 +249,7 @@ pub fn start(
     if let Session::New { .. } = session {
         // SAFETY: the trampoline page holds the stub.
         unsafe { sys::use_trampoline(trampoline) };
-        filter::install(trampoline)?;
+        filter::install(trampoline, ROOT_FD)?;
     }
     Ok(())
 }

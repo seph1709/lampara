@@ -23,6 +23,13 @@ pub mod nr {
     pub const WRITE: usize = 1;
     pub const OPEN: usize = 2;
     pub const CLOSE: usize = 3;
+    pub const DUP2: usize = 33;
+    pub const DUP3: usize = 292;
+    pub const PRLIMIT64: usize = 302;
+    pub const PPOLL: usize = 271;
+    pub const PSELECT6: usize = 270;
+    pub const EPOLL_PWAIT: usize = 281;
+    pub const RT_SIGSUSPEND: usize = 130;
     pub const STAT: usize = 4;
     pub const LSTAT: usize = 6;
     pub const MMAP: usize = 9;
@@ -148,6 +155,12 @@ pub mod nr {
     pub const FCHOWNAT: usize = 54;
     pub const OPENAT: usize = 56;
     pub const CLOSE: usize = 57;
+    pub const DUP3: usize = 24;
+    pub const PRLIMIT64: usize = 261;
+    pub const PPOLL: usize = 73;
+    pub const PSELECT6: usize = 72;
+    pub const EPOLL_PWAIT: usize = 22;
+    pub const RT_SIGSUSPEND: usize = 133;
     pub const READ: usize = 63;
     pub const WRITE: usize = 64;
     pub const PREAD64: usize = 67;
@@ -224,6 +237,8 @@ pub mod nr {
 
 /// Syscalls numbered in the unified table (Linux 5.1+): the same number on every architecture.
 pub mod unified {
+    pub const CLOSE_RANGE: usize = 436;
+    pub const EPOLL_PWAIT2: usize = 441;
     pub const OPEN_TREE: usize = 428;
     pub const MOVE_MOUNT: usize = 429;
     pub const FSCONFIG: usize = 431;
