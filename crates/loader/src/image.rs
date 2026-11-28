@@ -28,12 +28,7 @@ impl Opener {
         match self {
             Opener::Host => sys::openat(AT_FDCWD, path, O_RDONLY | O_CLOEXEC, 0),
             Opener::InRoot(root) => {
-                let how = sys::OpenHow {
-                    flags: (O_RDONLY | O_CLOEXEC) as u64,
-                    mode: 0,
-                    resolve: RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS,
-                };
-                sys::openat2(root, path, &how)
+                crate::runtime::open_in_root(root, path, O_RDONLY | O_CLOEXEC, 0)
             }
         }
     }

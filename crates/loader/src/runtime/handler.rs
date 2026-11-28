@@ -19,7 +19,9 @@ use syscall_abi::{self as sys, nr, syscall6, Errno};
 use super::arch;
 use super::config;
 use super::filter::TRAP_MARK;
-use super::path::{open_in_root, place, to_guest, PathBuf, Place, PATH_MAX};
+use super::path::{
+    fd_link, have_faccessat2, have_openat2, open_in_root, place, to_guest, PathBuf, Place, PATH_MAX,
+};
 
 const SA_SIGINFO: usize = 4;
 const SA_RESTORER: usize = 0x0400_0000;
@@ -199,6 +201,9 @@ struct GuestHow {
 unsafe fn openat2_guest(a: [usize; 6]) -> isize {
     // SAFETY: the guest passed this pointer as a path argument of the trapped call.
     match unsafe { rooted(a[1]) } {
+        // Where openat2 is missing (or trapped by Android), the guest gets what the kernel
+        // would give it, and glibc falls back to openat.
+        _ if !have_openat2() => err(Errno::ENOSYS),
         Ok(Some(p)) => {
             if a[2] == 0 || a[3] < core::mem::size_of::<GuestHow>() {
                 return err(Errno::EINVAL);
@@ -305,19 +310,36 @@ unsafe fn statx_at(a: [usize; 6]) -> isize {
 unsafe fn access_at(ptr: usize, mode: usize, flags: usize, number: usize, a: [usize; 6]) -> isize {
     let nofollow = flags & AT_SYMLINK_NOFOLLOW as usize != 0;
     let rest = flags & !((AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) as usize);
-    // SAFETY: the guest passed these pointers as arguments of the trapped call; the syscall reads or
-    // writes them exactly as the guest's own call would.
+    // SAFETY: the guest passed these pointers as arguments of the trapped call.
     unsafe {
         with_opath(ptr, nofollow, number, a, |fd| {
-            syscall6(
-                nr::FACCESSAT2,
-                fd as usize,
-                EMPTY.as_ptr() as usize,
-                mode,
-                rest | AT_EMPTY_PATH as usize,
-                0,
-                0,
-            )
+            if have_faccessat2() {
+                syscall6(
+                    nr::FACCESSAT2,
+                    fd as usize,
+                    EMPTY.as_ptr() as usize,
+                    mode,
+                    rest | AT_EMPTY_PATH as usize,
+                    0,
+                    0,
+                )
+            } else {
+                // Before Linux 5.8: check through the descriptor's /proc link, which the
+                // kernel resolves to the very file the descriptor holds.
+                let mut link = PathBuf::new();
+                match fd_link(fd, &mut link) {
+                    Ok(()) => syscall6(
+                        nr::FACCESSAT,
+                        AT_FDCWD as isize as usize,
+                        link.as_ptr(),
+                        mode,
+                        0,
+                        0,
+                        0,
+                    ),
+                    Err(e) => err(e),
+                }
+            }
         })
     }
 }

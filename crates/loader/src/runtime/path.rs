@@ -2,6 +2,7 @@
 //! that decide where a guest path points.
 
 use core::ffi::CStr;
+use core::sync::atomic::{AtomicU8, Ordering};
 
 use syscall_abi::consts::*;
 use syscall_abi::{self as sys, nr, syscall6, Errno};
@@ -105,22 +106,289 @@ pub fn place(path: &[u8]) -> Place {
     Place::Root
 }
 
-/// Opens `path` inside the rootfs, with `..` and absolute symlinks confined to it.
-pub fn open_in_root(root_fd: i32, path: &CStr, flags: u32, mode: u32) -> Result<i32, Errno> {
-    let creates = flags & O_CREAT != 0 || flags & O_TMPFILE_BASE != 0;
+/// Whether `openat2` with `RESOLVE_IN_ROOT` works here: 0 unknown, 1 yes, 2 no.
+/// Set by [`probe`] at start-up, outside the signal handler: on kernels before 5.6, or where
+/// Android's app filter traps `openat2`, calling it from inside the handler would kill the
+/// process (the platform's `SIGSYS` arrives while `SIGSYS` is blocked).
+static OPENAT2: AtomicU8 = AtomicU8::new(0);
+/// Whether `faccessat2` (Linux 5.8) works here, same encoding.
+static FACCESSAT2: AtomicU8 = AtomicU8::new(0);
+
+/// Decides which kernel features the resolver may use. `force_fallback` (from
+/// `LAMPARA_NO_OPENAT2=1`) tests the fallback paths on kernels that have everything.
+pub fn probe(root_fd: i32, force_fallback: bool) {
     let how = sys::OpenHow {
-        flags: flags as u64,
-        // openat2 rejects a mode without O_CREAT/O_TMPFILE; glibc may pass leftovers.
-        mode: if creates { (mode & 0o7777) as u64 } else { 0 },
-        resolve: RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS,
+        flags: (O_PATH | O_CLOEXEC) as u64,
+        mode: 0,
+        resolve: RESOLVE_IN_ROOT,
     };
-    sys::openat2(root_fd, path, &how)
+    let openat2 = !force_fallback
+        && match sys::openat2(root_fd, c".", &how) {
+            Ok(fd) => {
+                let _ = sys::close(fd);
+                true
+            }
+            Err(_) => false,
+        };
+    OPENAT2.store(if openat2 { 1 } else { 2 }, Ordering::Relaxed);
+    // SAFETY: faccessat2 with an empty path on a descriptor we own; no memory written.
+    let faccessat2 = !force_fallback
+        && sys::check(unsafe {
+            syscall6(
+                nr::FACCESSAT2,
+                root_fd as usize,
+                c"".as_ptr() as usize,
+                0,
+                AT_EMPTY_PATH as usize,
+                0,
+                0,
+            )
+        })
+        .is_ok();
+    FACCESSAT2.store(if faccessat2 { 1 } else { 2 }, Ordering::Relaxed);
 }
 
-/// The host path a descriptor refers to (`/proc/self/fd/N`).
-pub fn fd_path(fd: i32, out: &mut PathBuf) -> Result<(), Errno> {
-    let mut link = PathBuf::new();
-    link.push(b"/proc/self/fd/")?;
+pub fn have_openat2() -> bool {
+    OPENAT2.load(Ordering::Relaxed) == 1
+}
+
+pub fn have_faccessat2() -> bool {
+    FACCESSAT2.load(Ordering::Relaxed) == 1
+}
+
+/// Opens `path` inside the rootfs, with `..` and absolute symlinks confined to it: one
+/// `openat2(RESOLVE_IN_ROOT)` where the kernel has it, else the component walk in [`resolve`].
+pub fn open_in_root(root_fd: i32, path: &CStr, flags: u32, mode: u32) -> Result<i32, Errno> {
+    let creates = flags & O_CREAT != 0 || flags & O_TMPFILE_BASE != 0;
+    let mode = if creates { mode & 0o7777 } else { 0 };
+    if OPENAT2.load(Ordering::Relaxed) == 1 {
+        let how = sys::OpenHow {
+            flags: flags as u64,
+            // openat2 rejects a mode without O_CREAT/O_TMPFILE; glibc may pass leftovers.
+            mode: mode as u64,
+            resolve: RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS,
+        };
+        return sys::openat2(root_fd, path, &how);
+    }
+    let follow = flags & O_NOFOLLOW == 0;
+    let at = resolve(root_fd, path.to_bytes(), follow)?;
+    // The walk already followed every symlink it should; O_NOFOLLOW stops the kernel from
+    // following one that appeared since (it would resolve against the host root).
+    let flags = flags | O_NOFOLLOW;
+    // SAFETY: openat on a directory descriptor we own, with a NUL-terminated name.
+    let r = sys::check(unsafe {
+        syscall6(
+            nr::OPENAT,
+            at.dir as usize,
+            at.name_ptr(),
+            flags as usize,
+            mode as usize,
+            0,
+            0,
+        )
+    })
+    .map(|fd| fd as i32);
+    at.release();
+    r
+}
+
+/// The last component of a resolved path and the directory that holds it.
+pub struct At {
+    /// Directory descriptor (`O_PATH`); owned unless it is the root descriptor itself.
+    pub dir: i32,
+    owned: bool,
+    name: [u8; NAME_MAX + 1],
+}
+
+impl At {
+    pub fn name_ptr(&self) -> usize {
+        self.name.as_ptr() as usize
+    }
+
+    pub fn release(self) {
+        if self.owned {
+            let _ = sys::close(self.dir);
+        }
+    }
+}
+
+const NAME_MAX: usize = 255;
+/// Symlinks followed in one resolution, as the kernel's limit.
+const MAX_LINKS: usize = 40;
+/// Directory depth kept open during a walk.
+const MAX_DEPTH: usize = 128;
+
+/// Walks an absolute guest path from the rootfs one component at a time, as
+/// `RESOLVE_IN_ROOT` does in the kernel: `..` never climbs above the root, a symlink's
+/// absolute target restarts at the root, relative targets continue where the link was, and at
+/// most 40 links are followed. The final component is resolved through symlinks when
+/// `follow_last`, and returned unresolved otherwise (or when it does not exist yet, so the
+/// caller can create it).
+///
+/// Not atomic against concurrent renames in the rootfs; Lampara's runtime is a compatibility
+/// layer inside the app sandbox, not a security boundary (ADR-0005).
+pub fn resolve(root_fd: i32, path: &[u8], follow_last: bool) -> Result<At, Errno> {
+    let mut stack = [root_fd; MAX_DEPTH];
+    let mut depth = 0usize;
+    let close_all = |stack: &[i32; MAX_DEPTH], depth: usize| {
+        for &fd in &stack[1..=depth] {
+            let _ = sys::close(fd);
+        }
+    };
+
+    // `todo` holds the components still to walk; symlink targets are spliced in front.
+    let mut todo = PathBuf::new();
+    todo.push(path)?;
+    let mut next;
+    let mut pos = 0usize;
+    let mut links = 0usize;
+    let mut target = [0u8; PATH_MAX];
+
+    loop {
+        let bytes = todo.bytes();
+        while pos < bytes.len() && bytes[pos] == b'/' {
+            pos += 1;
+        }
+        let start = pos;
+        while pos < bytes.len() && bytes[pos] != b'/' {
+            pos += 1;
+        }
+        let comp = &bytes[start..pos];
+        let rest_start = pos;
+        let is_last = bytes[pos..].iter().all(|&b| b == b'/');
+
+        if comp.is_empty() {
+            // Path was "/" (or ended in "/." / "/.."): the current directory itself.
+            return Ok(At::here(stack[depth], depth > 0, b"."));
+        }
+        if comp == b"." {
+            if is_last {
+                return Ok(At::here(stack[depth], depth > 0, b"."));
+            }
+            continue;
+        }
+        if comp == b".." {
+            if depth > 0 {
+                let _ = sys::close(stack[depth]);
+                depth -= 1;
+            }
+            if is_last {
+                return Ok(At::here(stack[depth], depth > 0, b"."));
+            }
+            continue;
+        }
+        if comp.len() > NAME_MAX {
+            close_all(&stack, depth);
+            return Err(Errno::ENAMETOOLONG);
+        }
+        let mut name = [0u8; NAME_MAX + 1];
+        name[..comp.len()].copy_from_slice(comp);
+
+        if is_last && !follow_last {
+            return Ok(At {
+                dir: stack[depth],
+                owned: depth > 0,
+                name,
+            });
+        }
+
+        // SAFETY: readlinkat on our directory descriptor; writes at most PATH_MAX - 1 bytes.
+        let link = sys::check(unsafe {
+            syscall6(
+                nr::READLINKAT,
+                stack[depth] as usize,
+                name.as_ptr() as usize,
+                target.as_mut_ptr() as usize,
+                PATH_MAX - 1,
+                0,
+                0,
+            )
+        });
+        match link {
+            Ok(n) => {
+                links += 1;
+                if links > MAX_LINKS {
+                    close_all(&stack, depth);
+                    return Err(Errno::ELOOP);
+                }
+                let target = &target[..n];
+                if target.first() == Some(&b'/') {
+                    close_all(&stack, depth);
+                    depth = 0;
+                }
+                // todo = target + rest
+                next = PathBuf::new();
+                if let Err(e) = next
+                    .push(target)
+                    .and_then(|_| next.push(&todo.bytes()[rest_start..]))
+                {
+                    close_all(&stack, depth);
+                    return Err(e);
+                }
+                core::mem::swap(&mut todo, &mut next);
+                pos = 0;
+            }
+            // Not a symlink (EINVAL), or does not exist (ENOENT): a final component is
+            // returned as it is; an inner one must be a directory to go on.
+            Err(e) if e == Errno::EINVAL || (e == Errno::ENOENT && is_last) => {
+                if is_last {
+                    return Ok(At {
+                        dir: stack[depth],
+                        owned: depth > 0,
+                        name,
+                    });
+                }
+                if depth + 1 >= MAX_DEPTH {
+                    close_all(&stack, depth);
+                    return Err(Errno::ENAMETOOLONG);
+                }
+                // SAFETY: openat on our directory descriptor with a NUL-terminated name.
+                let fd = sys::check(unsafe {
+                    syscall6(
+                        nr::OPENAT,
+                        stack[depth] as usize,
+                        name.as_ptr() as usize,
+                        (O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) as usize,
+                        0,
+                        0,
+                        0,
+                    )
+                });
+                match fd {
+                    Ok(fd) => {
+                        depth += 1;
+                        stack[depth] = fd as i32;
+                    }
+                    Err(e) => {
+                        close_all(&stack, depth);
+                        return Err(e);
+                    }
+                }
+            }
+            Err(e) => {
+                close_all(&stack, depth);
+                return Err(e);
+            }
+        }
+    }
+}
+
+impl At {
+    fn here(dir: i32, owned: bool, name: &[u8]) -> At {
+        let mut n = [0u8; NAME_MAX + 1];
+        n[..name.len()].copy_from_slice(name);
+        At {
+            dir,
+            owned,
+            name: n,
+        }
+    }
+}
+
+/// `/proc/self/fd/<fd>`: a path the kernel resolves to the descriptor's file.
+pub fn fd_link(fd: i32, out: &mut PathBuf) -> Result<(), Errno> {
+    *out = PathBuf::new();
+    out.push(b"/proc/self/fd/")?;
     let mut digits = [0u8; 10];
     let mut i = digits.len();
     let mut n = fd as u32;
@@ -132,7 +400,13 @@ pub fn fd_path(fd: i32, out: &mut PathBuf) -> Result<(), Errno> {
             break;
         }
     }
-    link.push(&digits[i..])?;
+    out.push(&digits[i..])
+}
+
+/// The host path a descriptor refers to.
+pub fn fd_path(fd: i32, out: &mut PathBuf) -> Result<(), Errno> {
+    let mut link = PathBuf::new();
+    fd_link(fd, &mut link)?;
     *out = PathBuf::new();
     // SAFETY: readlinkat writes at most PATH_MAX - 1 bytes into `out`'s buffer.
     let len = sys::check(unsafe {

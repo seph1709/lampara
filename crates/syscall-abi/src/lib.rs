@@ -36,6 +36,7 @@ impl Errno {
     pub const ENAMETOOLONG: Errno = Errno(36);
     pub const EROFS: Errno = Errno(30);
     pub const E2BIG: Errno = Errno(7);
+    pub const ELOOP: Errno = Errno(40);
 }
 
 #[inline(always)]
