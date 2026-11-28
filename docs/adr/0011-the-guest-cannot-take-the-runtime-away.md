@@ -78,3 +78,27 @@ always a platform trap. The handler also ignores SIGSYS signals that aren't secc
 
 The desktop "device" profile (`android_like.c`) now refuses `close_range` as that phone does.
 The new checks run in all three modes, so this failure reproduces on the desktop.
+
+## Addendum: what Claude Code's installer exposed (same day)
+
+Running Claude Code's installer under the runtime surfaced two more gaps:
+
+- **`openat2` is stricter than `openat`.** The fast path forwarded the guest's flags to
+  `openat2`, which rejects what `openat` ignores: unknown bits, and anything beside
+  `O_CLOEXEC`, `O_DIRECTORY` and `O_NOFOLLOW` with `O_PATH`. Bun opens files with
+  `O_PATH | O_LARGEFILE`, so each such open failed with EINVAL. The flags are now reduced as
+  `openat` would reduce them (`path::openat_flags`).
+- **Ownership.** Every file is really owned by the app's uid, while the guest believes it is
+  root, so its own files looked like a stranger's. Claude Code refused `/tmp/claude-0`, and
+  `git` ("dubious ownership") and `ssh` ("bad owner") make the same check. Stat results
+  (`newfstatat`, `statx`, and `fstat`, which is now trapped) show the app's ids as the
+  guest's filesystem ids (`identity::view_owner`). Measured cost of trapping `fstat`:
+  0.24 µs → 1.48 µs per call. Reading 3,000 files was within noise (39–42 ms vs 41–43 ms).
+
+Still open:
+
+- `claude install` exits early under the runtime, and the cause isn't found. The binary runs
+  (`--version`, `update`, `-p`), so placing it in `~/.local/bin` by hand works.
+- Each program is copied into anonymous memory at start, so a 400 MB Bun binary is fully
+  resident (about 390 MB RSS, against 142 MB natively). Mapping non-executable segments from
+  the file would make them demand-paged.

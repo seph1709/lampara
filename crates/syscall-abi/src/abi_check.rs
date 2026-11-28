@@ -61,6 +61,7 @@ same! {
     OPEN = SYS_open,
     CLOSE = SYS_close,
     DUP3 = SYS_dup3,
+    FSTAT = SYS_fstat,
     PRLIMIT64 = SYS_prlimit64,
     PPOLL = SYS_ppoll,
     PSELECT6 = SYS_pselect6,
@@ -231,7 +232,7 @@ same! {
 
 // libc's Android arm64 table omits these five; their numbers were checked by hand against
 // libc 0.2.191's Linux arm64 table (src/unix/linux_like/linux/gnu/b64/aarch64): truncate 45,
-// ftruncate 46, sendfile 71, newfstatat 79, statfs 43, fstatfs 44. fchmodat2 (Linux 6.6) is 452 on every
+// ftruncate 46, sendfile 71, newfstatat 79, fstat 80, statfs 43, fstatfs 44. fchmodat2 (Linux 6.6) is 452 on every
 // architecture (the unified syscall table), confirmed against libc's x86_64 table above.
 #[cfg(target_arch = "aarch64")]
 const _: () = assert!(
@@ -239,6 +240,7 @@ const _: () = assert!(
         && nr::FTRUNCATE == 46
         && nr::SENDFILE == 71
         && nr::NEWFSTATAT == 79
+        && nr::FSTAT == 80
         && nr::FCHMODAT2 == 452
 );
 
