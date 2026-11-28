@@ -7,7 +7,7 @@
 //! 4. otherwise: `SECCOMP_RET_TRAP` tagged with `TRAP_MARK`, which raises `SIGSYS` in the
 //!    calling thread.
 
-use syscall_abi::{nr, syscall6, Errno};
+use syscall_abi::{nr, syscall6, unified, Errno};
 
 use super::arch::AUDIT_ARCH;
 
@@ -100,6 +100,10 @@ pub const TRAPPED: &[usize] = &[
     nr::FCHMODAT,
     nr::FCHMODAT2,
     nr::UTIMENSAT,
+    nr::UTIME,
+    nr::UTIMES,
+    nr::FUTIMESAT,
+    nr::USELIB,
 ];
 
 #[cfg(target_arch = "aarch64")]
@@ -130,8 +134,43 @@ pub const TRAPPED: &[usize] = &[
     nr::UTIMENSAT,
 ];
 
-/// Trapped on both architectures: ownership and identity, answered by `identity.rs`.
+/// Trapped on both architectures (same names; numbers from `nr`): path calls that need no
+/// per-architecture handling, then ownership and identity (answered by `identity.rs`).
 pub const TRAPPED_COMMON: &[usize] = &[
+    nr::EXECVEAT,
+    nr::BIND,
+    nr::CONNECT,
+    nr::CHROOT,
+    nr::MOUNT,
+    nr::UMOUNT2,
+    nr::PIVOT_ROOT,
+    nr::SWAPON,
+    nr::SWAPOFF,
+    nr::ACCT,
+    nr::QUOTACTL,
+    nr::FANOTIFY_MARK,
+    nr::NAME_TO_HANDLE_AT,
+    unified::OPEN_TREE,
+    unified::MOVE_MOUNT,
+    unified::FSCONFIG,
+    unified::MOUNT_SETATTR,
+    unified::SETXATTRAT,
+    unified::GETXATTRAT,
+    unified::LISTXATTRAT,
+    unified::REMOVEXATTRAT,
+    unified::OPEN_TREE_ATTR,
+    unified::FILE_GETATTR,
+    unified::FILE_SETATTR,
+    nr::STATFS,
+    nr::SETXATTR,
+    nr::LSETXATTR,
+    nr::GETXATTR,
+    nr::LGETXATTR,
+    nr::LISTXATTR,
+    nr::LLISTXATTR,
+    nr::REMOVEXATTR,
+    nr::LREMOVEXATTR,
+    nr::INOTIFY_ADD_WATCH,
     nr::FCHOWN,
     nr::GETUID,
     nr::GETEUID,
@@ -151,7 +190,7 @@ pub const TRAPPED_COMMON: &[usize] = &[
     nr::SETGROUPS,
 ];
 
-const MAX_TRAPPED: usize = 96;
+const MAX_TRAPPED: usize = 160;
 const PROG_LEN: usize = 4 + MAX_TRAPPED + 1 + 7;
 
 /// Installs the filter for this process and every descendant.

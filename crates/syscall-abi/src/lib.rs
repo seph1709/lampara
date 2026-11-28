@@ -18,7 +18,7 @@ mod abi_check;
 mod arch;
 pub mod consts;
 
-pub use arch::nr;
+pub use arch::{nr, unified};
 
 /// A kernel error number (a positive `errno` value).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

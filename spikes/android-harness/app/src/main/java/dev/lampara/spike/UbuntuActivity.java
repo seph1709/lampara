@@ -144,6 +144,7 @@ public final class UbuntuActivity extends Activity {
         // Shortcuts for typing on a phone keyboard.
         LinearLayout chips = new LinearLayout(this);
         String[][] shortcuts = {
+            {"diagnose", "sh /.lampara/diagnose.sh"},
             {"os", "head -2 /etc/os-release; uname -srm; id"},
             {"apt update", "apt-get update"},
             {"install hello", "apt-get install -y hello && hello"},
@@ -302,6 +303,7 @@ public final class UbuntuActivity extends Activity {
         setStatus("Ubuntu 24.04 · bash under Lampara (pipes; full-screen apps need M3)");
         try {
             File root = rootfs();
+            installTools(root);
             List<String> cmd = new ArrayList<>();
             cmd.add(loader().getAbsolutePath());
             cmd.add("--root");
@@ -327,6 +329,19 @@ public final class UbuntuActivity extends Activity {
         } catch (Exception e) {
             append("Cannot start bash: " + e + "\n");
         }
+    }
+
+    /** Refreshes Lampara's own tools inside the rootfs (they ship with the APK). */
+    private void installTools(File root) throws IOException {
+        File tools = new File(root, ".lampara");
+        if (!tools.isDirectory() && !tools.mkdirs()) throw new IOException("cannot create " + tools);
+        String abi = Build.SUPPORTED_ABIS[0];
+        for (String prog : new String[] {"busybox", "path_coverage", "renameat_garbage"}) {
+            File f = new File(tools, prog);
+            copyAsset("guest/" + abi + "/" + prog, f);
+            f.setExecutable(true, false);
+        }
+        copyAsset("diagnose.sh", new File(tools, "diagnose.sh"));
     }
 
     private void pump(Process p) {

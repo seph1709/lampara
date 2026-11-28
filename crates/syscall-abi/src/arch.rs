@@ -74,6 +74,34 @@ pub mod nr {
     pub const FACCESSAT2: usize = 439;
     pub const FCHMODAT2: usize = 452;
     pub const FCHOWN: usize = 93;
+    pub const CONNECT: usize = 42;
+    pub const BIND: usize = 49;
+    pub const UTIME: usize = 132;
+    pub const USELIB: usize = 134;
+    pub const PIVOT_ROOT: usize = 155;
+    pub const CHROOT: usize = 161;
+    pub const ACCT: usize = 163;
+    pub const MOUNT: usize = 165;
+    pub const UMOUNT2: usize = 166;
+    pub const SWAPON: usize = 167;
+    pub const SWAPOFF: usize = 168;
+    pub const QUOTACTL: usize = 179;
+    pub const UTIMES: usize = 235;
+    pub const FUTIMESAT: usize = 261;
+    pub const FANOTIFY_MARK: usize = 301;
+    pub const NAME_TO_HANDLE_AT: usize = 303;
+    pub const EXECVEAT: usize = 322;
+    pub const STATFS: usize = 137;
+    pub const FSTATFS: usize = 138;
+    pub const SETXATTR: usize = 188;
+    pub const LSETXATTR: usize = 189;
+    pub const GETXATTR: usize = 191;
+    pub const LGETXATTR: usize = 192;
+    pub const LISTXATTR: usize = 194;
+    pub const LLISTXATTR: usize = 195;
+    pub const REMOVEXATTR: usize = 197;
+    pub const LREMOVEXATTR: usize = 198;
+    pub const INOTIFY_ADD_WATCH: usize = 254;
     pub const SENDFILE: usize = 40;
     pub const FCHMOD: usize = 91;
     pub const FTRUNCATE: usize = 77;
@@ -137,6 +165,30 @@ pub mod nr {
     pub const FACCESSAT2: usize = 439;
     pub const FCHMODAT2: usize = 452;
     pub const FCHOWN: usize = 55;
+    pub const UMOUNT2: usize = 39;
+    pub const MOUNT: usize = 40;
+    pub const PIVOT_ROOT: usize = 41;
+    pub const CHROOT: usize = 51;
+    pub const QUOTACTL: usize = 60;
+    pub const ACCT: usize = 89;
+    pub const BIND: usize = 200;
+    pub const CONNECT: usize = 203;
+    pub const SWAPON: usize = 224;
+    pub const SWAPOFF: usize = 225;
+    pub const FANOTIFY_MARK: usize = 263;
+    pub const NAME_TO_HANDLE_AT: usize = 264;
+    pub const EXECVEAT: usize = 281;
+    pub const STATFS: usize = 43;
+    pub const FSTATFS: usize = 44;
+    pub const SETXATTR: usize = 5;
+    pub const LSETXATTR: usize = 6;
+    pub const GETXATTR: usize = 8;
+    pub const LGETXATTR: usize = 9;
+    pub const LISTXATTR: usize = 11;
+    pub const LLISTXATTR: usize = 12;
+    pub const REMOVEXATTR: usize = 14;
+    pub const LREMOVEXATTR: usize = 15;
+    pub const INOTIFY_ADD_WATCH: usize = 27;
     pub const SENDFILE: usize = 71;
     pub const FCHMOD: usize = 52;
     pub const FTRUNCATE: usize = 46;
@@ -156,6 +208,21 @@ pub mod nr {
     pub const GETEUID: usize = 175;
     pub const GETGID: usize = 176;
     pub const GETEGID: usize = 177;
+}
+
+/// Syscalls numbered in the unified table (Linux 5.1+): the same number on every architecture.
+pub mod unified {
+    pub const OPEN_TREE: usize = 428;
+    pub const MOVE_MOUNT: usize = 429;
+    pub const FSCONFIG: usize = 431;
+    pub const MOUNT_SETATTR: usize = 442;
+    pub const SETXATTRAT: usize = 463;
+    pub const GETXATTRAT: usize = 464;
+    pub const LISTXATTRAT: usize = 465;
+    pub const REMOVEXATTRAT: usize = 466;
+    pub const OPEN_TREE_ATTR: usize = 467;
+    pub const FILE_GETATTR: usize = 468;
+    pub const FILE_SETATTR: usize = 469;
 }
 
 /// Address of the session's syscall trampoline (`syscall; ret`), or 0 before it exists.

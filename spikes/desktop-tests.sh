@@ -4,6 +4,9 @@
 #   spikes/fixtures/amd64/pkg/usr/bin/busybox   Ubuntu busybox-static (apt-get download)
 #   spikes/fixtures/rootfs-amd64/               Ubuntu Base 24.04 amd64
 set -uo pipefail
+# Stop on a mistake in this script itself (an unknown command), never skip checks silently.
+trap 'echo "desktop-tests.sh: error on line $LINENO" >&2; exit 2' ERR
+set -E
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 FIX="$ROOT/spikes/fixtures"
@@ -15,13 +18,20 @@ L="$ROOT/target/x86_64-unknown-linux-gnu/debug/gloader"
 AL="$ROOT/target/android_like"
 # Regression programs run inside the rootfs (static, so they need nothing from it).
 cc -O2 -static -o "$RFS/tmp/.t-renameat" "$ROOT/spikes/regress/renameat_garbage.c" || exit 1
+cc -O2 -static -o "$RFS/tmp/.t-paths" "$ROOT/spikes/regress/path_coverage.c" 2>/dev/null || exit 1
+# A directory that exists only in the rootfs, so an untranslated call cannot succeed by
+# finding the same path on the (Ubuntu) host.
+rm -rf "$RFS/.lampara-only" && mkdir -p "$RFS/.lampara-only" && echo x > "$RFS/.lampara-only/f"
+ln -s f "$RFS/.lampara-only/l" && cp "$RFS/usr/bin/true" "$RFS/.lampara-only/true"
+[[ ! -e /.lampara-only ]] || { echo "/.lampara-only must not exist on the host"; exit 1; }
 cc -O2 -o "$AL" "$ROOT/spikes/platform-filter/android_like.c" || exit 1
 
 pass=0 fail=0
 check() { # name, expected-exit, expected-output-substring, command...
   local name="$1" want_rc="$2" want_out="$3"; shift 3
   local out rc
-  out="$("$@" 2>&1)"; rc=$?
+  # `&& ... ||` keeps an expected non-zero exit from tripping the ERR trap.
+  out="$("$@" 2>&1)" && rc=0 || rc=$?
   if [[ "$rc" == "$want_rc" && "$out" == *"$want_out"* ]]; then
     pass=$((pass + 1)); printf 'PASS  %s\n' "$name"
   else
@@ -29,6 +39,7 @@ check() { # name, expected-exit, expected-output-substring, command...
   fi
 }
 
+check "audit: every kernel path syscall is translated or refused" 0 "path syscalls handled" python3 "$ROOT/spikes/audit-path-syscalls.py"
 check "usage without a program"                    2   "usage:"            "$L"
 check "static Ubuntu busybox runs"                 0   "hello"             "$L" "$FIX/amd64/pkg/usr/bin/busybox" echo hello
 check "exit status passes through"                 7   ""                  "$L" "$FIX/amd64/pkg/usr/bin/busybox" sh -c 'exit 7'
@@ -72,6 +83,7 @@ runtime_checks() {
   check "[$mode] runtime: relative-path access check (faccessat2 pass-through)" 0 "rel-ok" "${G[@]}" /bin/bash -c 'cd /etc && [ -r os-release ] && [ -x ../usr/bin/env ] && echo rel-ok'
   check "[$mode] runtime: hard link (a copy where Android refuses links)" 0 "linked-ok" "${G[@]}" /bin/bash -c 'rm -f /tmp/.t-hl; ln /etc/os-release /tmp/.t-hl && cmp -s /etc/os-release /tmp/.t-hl && echo linked-ok; rm -f /tmp/.t-hl'
   check "[$mode] runtime: renameat ignores leftovers in a fifth register" 0 "renameat-ok" "${G[@]}" /bin/bash -c 'echo x > /tmp/.t-ra && /tmp/.t-renameat /tmp/.t-ra /tmp/.t-rb && [ -e /tmp/.t-rb ] && rm -f /tmp/.t-rb'
+  check "[$mode] runtime: every path syscall reaches the rootfs" 0 "all-paths-translated" "${G[@]}" /tmp/.t-paths /.lampara-only
   check "[$mode] runtime: guests start as root" 0 "uid=0(root) gid=0(root)" "${G[@]}" /usr/bin/id
   check "[$mode] runtime: setuid in a child, parent stays root" 0 "child=1000 parent=0" "${G[@]}" /bin/bash -c 'echo child=$(LC_ALL=C perl -e "\$< = \$> = 1000; print \$<") parent=$(id -u)'
   check "[$mode] runtime: su switches user (setgroups/setgid/setuid)" 0 "uid=65534(nobody)" "${G[@]}" /usr/bin/su -s /bin/sh nobody -c id

@@ -19,6 +19,12 @@ for abi in "${!TARGET[@]}"; do
   cp "$ROOT/target/$t/release/gloader" "$MAIN/jniLibs/$abi/libgloader.so"
   [ -f "${GUEST[$abi]}" ] || { echo "missing guest fixture for $abi: ${GUEST[$abi]}" >&2; exit 1; }
   cp "${GUEST[$abi]}" "$MAIN/assets/guest/$abi/busybox"
+  # On-device conformance programs (diagnose button), static so they need nothing from the
+  # rootfs: built with the NDK's clang for this ABI.
+  cc="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/${t}29-clang"
+  for prog in path_coverage renameat_garbage; do
+    "$cc" -O2 -static -o "$MAIN/assets/guest/$abi/$prog" "$ROOT/spikes/regress/$prog.c"
+  done
 done
 
 echo "==> APK"

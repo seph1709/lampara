@@ -1,0 +1,43 @@
+#!/bin/sh
+# Lampara on-device conformance check. Runs every check and reports all results in one go,
+# so one run on a phone finds every problem instead of one per install.
+# Runs inside the installed Ubuntu, under the runtime. LAMPARA_DEBUG=1 makes every program
+# list the syscalls Android's app filter refuses on this device.
+
+export LAMPARA_DEBUG=1
+pass=0
+fail=0
+ok()  { pass=$((pass + 1)); echo "PASS  $1"; }
+bad() { fail=$((fail + 1)); echo "FAIL  $1"; }
+try() { name="$1"; shift; if "$@" >/tmp/.diag.out 2>&1; then ok "$name"; else bad "$name"; sed 's/^/      /' /tmp/.diag.out | head -8; fi; }
+
+echo "== Lampara diagnose"
+echo "kernel: $(uname -srm)"
+echo "ubuntu: $(. /etc/os-release && echo "$PRETTY_NAME")"
+
+# A directory that exists only in the rootfs (Android has no such path), with a file, a
+# symlink and a program, for the path syscall coverage program.
+D=/.lampara-diag
+rm -rf "$D" && mkdir -p "$D" && echo x > "$D/f" && ln -s f "$D/l" && cp /usr/bin/true "$D/true"
+
+try "every path syscall reaches the rootfs (75 kernel calls)" /.lampara/path_coverage "$D"
+try "renameat ignores a fifth register" sh -c "echo x > $D/a && /.lampara/renameat_garbage $D/a $D/b"
+try "rename / mv" sh -c "echo x > $D/m && mv $D/m $D/n && test -e $D/n"
+try "hard link (copy where Android refuses)" sh -c "ln $D/f $D/h && cmp -s $D/f $D/h"
+try "symlink and readlink -f" sh -c "test \"\$(readlink -f $D/l)\" = $D/f"
+try "statfs (df)" df -h /
+try "chmod and stat" sh -c "chmod 600 $D/f && test \"\$(stat -c %a $D/f)\" = 600"
+try "mkdir -p / rm -r" sh -c "mkdir -p $D/x/y/z && rm -r $D/x && test ! -e $D/x"
+try "root identity" sh -c "test \"\$(id -u)\" = 0"
+try "su to another user" sh -c "su -s /bin/sh nobody -c id | grep -q nobody"
+try "pipes, subshells, 50 fork+exec" sh -c 'n=0; for i in $(seq 50); do /bin/true && n=$((n+1)); done; test $n = 50'
+try "threads (sort --parallel=4)" sh -c 'seq 100000 | sort -rn --parallel=4 | head -1 | grep -q 100000'
+try "Unix socket in the rootfs" sh -c "perl -MIO::Socket::UNIX -e 'my \$s=IO::Socket::UNIX->new(Local=>\"$D/sock\",Listen=>1) or die \$!; my \$c=IO::Socket::UNIX->new(Peer=>\"$D/sock\") or die \$!; print \"ok\"'"
+try "DNS lookup" getent hosts ports.ubuntu.com
+try "apt package database consistent" apt-get check
+try "dpkg database readable" sh -c "dpkg -l coreutils | grep -q '^ii'"
+
+rm -rf "$D" /tmp/.diag.out
+echo
+echo "RESULT $pass passed, $fail failed"
+echo "(lines starting with 'lampara: platform blocked syscall' list what Android refuses here)"

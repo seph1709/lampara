@@ -16,6 +16,34 @@ macro_rules! same {
 
 #[cfg(target_arch = "x86_64")]
 same! {
+    STATFS = SYS_statfs,
+    FSTATFS = SYS_fstatfs,
+    CONNECT = SYS_connect,
+    BIND = SYS_bind,
+    UTIME = SYS_utime,
+    USELIB = SYS_uselib,
+    PIVOT_ROOT = SYS_pivot_root,
+    CHROOT = SYS_chroot,
+    ACCT = SYS_acct,
+    MOUNT = SYS_mount,
+    UMOUNT2 = SYS_umount2,
+    SWAPON = SYS_swapon,
+    SWAPOFF = SYS_swapoff,
+    QUOTACTL = SYS_quotactl,
+    UTIMES = SYS_utimes,
+    FUTIMESAT = SYS_futimesat,
+    FANOTIFY_MARK = SYS_fanotify_mark,
+    NAME_TO_HANDLE_AT = SYS_name_to_handle_at,
+    EXECVEAT = SYS_execveat,
+    SETXATTR = SYS_setxattr,
+    LSETXATTR = SYS_lsetxattr,
+    GETXATTR = SYS_getxattr,
+    LGETXATTR = SYS_lgetxattr,
+    LISTXATTR = SYS_listxattr,
+    LLISTXATTR = SYS_llistxattr,
+    REMOVEXATTR = SYS_removexattr,
+    LREMOVEXATTR = SYS_lremovexattr,
+    INOTIFY_ADD_WATCH = SYS_inotify_add_watch,
     READ = SYS_read,
     WRITE = SYS_write,
     OPEN = SYS_open,
@@ -94,6 +122,28 @@ same! {
 
 #[cfg(target_arch = "aarch64")]
 same! {
+    UMOUNT2 = SYS_umount2,
+    MOUNT = SYS_mount,
+    PIVOT_ROOT = SYS_pivot_root,
+    CHROOT = SYS_chroot,
+    QUOTACTL = SYS_quotactl,
+    ACCT = SYS_acct,
+    BIND = SYS_bind,
+    CONNECT = SYS_connect,
+    SWAPON = SYS_swapon,
+    SWAPOFF = SYS_swapoff,
+    FANOTIFY_MARK = SYS_fanotify_mark,
+    NAME_TO_HANDLE_AT = SYS_name_to_handle_at,
+    EXECVEAT = SYS_execveat,
+    SETXATTR = SYS_setxattr,
+    LSETXATTR = SYS_lsetxattr,
+    GETXATTR = SYS_getxattr,
+    LGETXATTR = SYS_lgetxattr,
+    LISTXATTR = SYS_listxattr,
+    LLISTXATTR = SYS_llistxattr,
+    REMOVEXATTR = SYS_removexattr,
+    LREMOVEXATTR = SYS_lremovexattr,
+    INOTIFY_ADD_WATCH = SYS_inotify_add_watch,
     RENAMEAT = SYS_renameat,
     GETCWD = SYS_getcwd,
     FCNTL = SYS_fcntl,
@@ -151,7 +201,7 @@ same! {
 
 // libc's Android arm64 table omits these five; their numbers were checked by hand against
 // libc 0.2.191's Linux arm64 table (src/unix/linux_like/linux/gnu/b64/aarch64): truncate 45,
-// ftruncate 46, sendfile 71, newfstatat 79. fchmodat2 (Linux 6.6) is 452 on every
+// ftruncate 46, sendfile 71, newfstatat 79, statfs 43, fstatfs 44. fchmodat2 (Linux 6.6) is 452 on every
 // architecture (the unified syscall table), confirmed against libc's x86_64 table above.
 #[cfg(target_arch = "aarch64")]
 const _: () = assert!(
@@ -160,6 +210,16 @@ const _: () = assert!(
         && nr::SENDFILE == 71
         && nr::NEWFSTATAT == 79
         && nr::FCHMODAT2 == 452
+);
+
+// The unified table (Linux 5.1+) numbers new syscalls identically on every architecture;
+// checked against libc where it has them.
+#[cfg(target_arch = "x86_64")]
+const _: () = assert!(
+    crate::unified::OPEN_TREE == libc::SYS_open_tree as usize
+        && crate::unified::MOVE_MOUNT == libc::SYS_move_mount as usize
+        && crate::unified::FSCONFIG == libc::SYS_fsconfig as usize
+        && crate::unified::MOUNT_SETATTR == libc::SYS_mount_setattr as usize
 );
 
 #[test]
