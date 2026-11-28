@@ -121,7 +121,7 @@ fn load_fd(fd: i32, page: usize) -> Result<Loaded, LoadError> {
 
     let (lo, hi) = span(phdrs, page)?;
     let base = reserve(h.kind, lo, hi)?;
-    copy_segments(fd, phdrs, base)?;
+    copy_segments(fd, phdrs, base, page)?;
     protect_segments(phdrs, base, lo, hi, page)?;
 
     let phdr = phdr_address(&h, phdrs).ok_or(LoadError::Unsupported(
@@ -214,17 +214,62 @@ fn reserve(kind: u16, lo: usize, hi: usize) -> Result<usize, LoadError> {
     }
 }
 
-fn copy_segments(fd: i32, phdrs: &[Phdr], base: usize) -> Result<(), LoadError> {
+/// Fills each segment's file bytes into the reserved span.
+///
+/// Code segments are copied: Android refuses to execute files from app data (ADR-0002).
+/// Every other segment's whole pages are mapped from the file (`MAP_PRIVATE`), as the kernel
+/// does; only its partial first and last pages are copied. Mapped pages behave as they would
+/// natively:
+/// - they load on demand, so a 400 MB Bun binary is not made resident at start;
+/// - after `madvise(MADV_DONTNEED)` they come back from the file. In a copy they came back
+///   as zeros: Claude Code drops 73 MB of its embedded app this way, then later read zeros
+///   for the code of `claude install`, which quietly never ran.
+///
+/// A segment whose file offset and address differ modulo the page size (a binary linked for
+/// 4 KiB pages on a 16 KiB device) cannot be mapped, and is copied.
+fn copy_segments(fd: i32, phdrs: &[Phdr], base: usize, page: usize) -> Result<(), LoadError> {
     for p in phdrs
         .iter()
         .filter(|p| p.kind == elf::PT_LOAD && p.filesz > 0)
     {
         let dst = base + p.vaddr as usize;
-        // SAFETY: [dst, dst + filesz) lies inside the read-write span reserved above, which
-        // nothing else references.
-        let buf = unsafe { core::slice::from_raw_parts_mut(dst as *mut u8, p.filesz as usize) };
-        sys::pread_exact(fd, buf, p.offset)
-            .map_err(|e| LoadError::Sys("cannot read a segment", e))?;
+        let len = p.filesz as usize;
+        let mappable = p.flags & elf::PF_X == 0 && (p.offset as usize) % page == dst % page;
+        let (head_end, tail_start) = if mappable {
+            let first = align_up(dst, page).unwrap_or(usize::MAX);
+            let last = align_down(dst + len, page);
+            if first < last {
+                let off = p.offset as usize + (first - dst);
+                // SAFETY: [first, last) lies inside the span reserved above and belongs to this
+                // segment alone (whole pages strictly inside it); MAP_FIXED replaces only that.
+                unsafe {
+                    sys::mmap(
+                        first,
+                        last - first,
+                        PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_FIXED,
+                        fd,
+                        off as u64,
+                    )
+                }
+                .map_err(|e| LoadError::Sys("cannot map a segment", e))?;
+                (first, last)
+            } else {
+                (dst + len, dst + len) // no whole page inside: copy it all below
+            }
+        } else {
+            (dst + len, dst + len)
+        };
+        // Copy what was not mapped: the head [dst, head_end) and the tail [tail_start, end).
+        for (from, to) in [(dst, head_end), (tail_start.max(head_end), dst + len)] {
+            if to > from {
+                // SAFETY: [from, to) lies inside the read-write span reserved above, which
+                // nothing else references.
+                let buf = unsafe { core::slice::from_raw_parts_mut(from as *mut u8, to - from) };
+                sys::pread_exact(fd, buf, p.offset + (from - dst) as u64)
+                    .map_err(|e| LoadError::Sys("cannot read a segment", e))?;
+            }
+        }
     }
     Ok(())
 }

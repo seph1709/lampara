@@ -22,7 +22,7 @@ for abi in "${!TARGET[@]}"; do
   # On-device conformance programs (diagnose button), static so they need nothing from the
   # rootfs: built with the NDK's clang for this ABI.
   cc="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/${t}29-clang"
-  for prog in path_coverage renameat_garbage; do
+  for prog in path_coverage renameat_garbage dontneed_image; do
     "$cc" -O2 -static -o "$MAIN/assets/guest/$abi/$prog" "$ROOT/spikes/regress/$prog.c"
   done
 done

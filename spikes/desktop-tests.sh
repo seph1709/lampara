@@ -19,6 +19,7 @@ AL="$ROOT/target/android_like"
 # Regression programs run inside the rootfs (static, so they need nothing from it).
 cc -O2 -static -o "$RFS/tmp/.t-renameat" "$ROOT/spikes/regress/renameat_garbage.c" || exit 1
 cc -O2 -static -o "$RFS/tmp/.t-paths" "$ROOT/spikes/regress/path_coverage.c" 2>/dev/null || exit 1
+cc -O2 -static -o "$RFS/tmp/.t-dontneed" "$ROOT/spikes/regress/dontneed_image.c" || exit 1
 # A directory that exists only in the rootfs, so an untranslated call cannot succeed by
 # finding the same path on the (Ubuntu) host.
 rm -rf "$RFS/.lampara-only" && mkdir -p "$RFS/.lampara-only" && echo x > "$RFS/.lampara-only/f"
@@ -79,6 +80,7 @@ runtime_checks() {
   check "[$mode] process name and cmdline are the program's (ps, pidof)" 0 "sleep|/usr/bin/sleep 3|pidof-ok" "${G[@]}" /bin/bash -c 'sleep 3 & p=$!; sleep 0.3; n=$(cat /proc/$p/comm); c=$(cd /proc && tr "\0" " " < $p/cmdline); test "$(pidof sleep)" = "$p" && o=pidof-ok; kill $p; echo "$n|${c% }|$o"'
   check "[$mode] open with O_PATH|O_LARGEFILE (openat2 must not refuse it; Bun)" 0 "fd-ok" "${G[@]}" /usr/bin/perl -e 'my $p = "/etc/hostname"; my $fd = syscall(257, -100, $p, 010100000); print $fd >= 0 ? "fd-ok\n" : "failed: $!\n"'
   check "[$mode] own files look owned by the guest's user (stat, fstat)" 0 "0|0|0" "${G[@]}" /bin/bash -c 'echo x > /tmp/.t-own; open_fd() { perl -e "open(my \$f, \"<\", \"/tmp/.t-own\"); print((stat(\$f))[4])"; }; echo "$(stat -c %u /tmp)|$(stat -c %u /tmp/.t-own)|$(open_fd)"; rm -f /tmp/.t-own'
+  check "[$mode] own data survives MADV_DONTNEED (segments mapped from the file)" 0 "image-ok" "${G[@]}" /tmp/.t-dontneed
   check "[$mode] /proc links name guest paths (cwd, fd, exe of a child)" 0 "/etc|/etc/hostname|/usr/bin/sleep" "${G[@]}" /bin/bash -c 'sleep 3 & p=$!; sleep 0.2; cd /etc; exec 7</etc/hostname; echo "$(readlink /proc/self/cwd)|$(readlink /proc/self/fd/7)|$(readlink /proc/$p/exe)"; kill $p'
   check "[$mode] runtime: guest signal handlers work"        0   "got-USR1"          "${G[@]}" /bin/bash -c 'trap "echo got-USR1" USR1; kill -USR1 $$'
   check "[$mode] runtime: guest cannot block SIGSYS"         0   "still-alive"       "${G[@]}" /usr/bin/perl -MPOSIX -e 'sigprocmask(SIG_BLOCK, POSIX::SigSet->new(31)); stat("/etc") or die; print "still-alive\\n"'

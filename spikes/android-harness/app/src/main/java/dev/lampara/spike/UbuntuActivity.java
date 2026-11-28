@@ -787,7 +787,7 @@ public final class UbuntuActivity extends Activity {
         File tools = new File(root, ".lampara");
         if (!tools.isDirectory() && !tools.mkdirs()) throw new IOException("cannot create " + tools);
         String abi = Build.SUPPORTED_ABIS[0];
-        for (String prog : new String[] {"busybox", "path_coverage", "renameat_garbage"}) {
+        for (String prog : new String[] {"busybox", "path_coverage", "renameat_garbage", "dontneed_image"}) {
             File f = new File(tools, prog);
             copyAsset("guest/" + abi + "/" + prog, f);
             f.setExecutable(true, false);
