@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Build the self-contained M0 spike APK: the loader for arm64-v8a and x86_64, plus Ubuntu's
+# busybox-static for each (from spikes/fixtures, verified against Ubuntu's package index).
+# Output: out/lampara-spike.apk and its SHA-256.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+HARNESS="$ROOT/spikes/android-harness"
+MAIN="$HARNESS/app/src/main"
+
+declare -A TARGET=([arm64-v8a]=aarch64-linux-android [x86_64]=x86_64-linux-android)
+declare -A GUEST=([arm64-v8a]="$ROOT/spikes/fixtures/arm64/pkg/usr/bin/busybox" [x86_64]="$ROOT/spikes/fixtures/amd64/pkg/usr/bin/busybox")
+
+for abi in "${!TARGET[@]}"; do
+  t="${TARGET[$abi]}"
+  echo "==> loader $abi ($t)"
+  (cd "$ROOT" && cargo ndk -t "$t" -P 29 build -p loader --release --quiet)
+  mkdir -p "$MAIN/jniLibs/$abi" "$MAIN/assets/guest/$abi"
+  cp "$ROOT/target/$t/release/gloader" "$MAIN/jniLibs/$abi/libgloader.so"
+  [ -f "${GUEST[$abi]}" ] || { echo "missing guest fixture for $abi: ${GUEST[$abi]}" >&2; exit 1; }
+  cp "${GUEST[$abi]}" "$MAIN/assets/guest/$abi/busybox"
+done
+
+echo "==> APK"
+printf 'sdk.dir=%s\n' "${ANDROID_HOME:?}" > "$HARNESS/local.properties"
+(cd "$HARNESS" && ./gradlew --quiet assembleDebug)
+mkdir -p "$ROOT/out"
+cp "$HARNESS/app/build/outputs/apk/debug/app-debug.apk" "$ROOT/out/lampara-spike.apk"
+(cd "$ROOT/out" && sha256sum lampara-spike.apk | tee lampara-spike.apk.sha256)
