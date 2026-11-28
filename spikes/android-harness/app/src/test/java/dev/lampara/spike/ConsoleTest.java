@@ -132,6 +132,24 @@ public class ConsoleTest {
         layout(a);
         assertFalse("scrolling up pauses following", ((TerminalScroll) scroll).isFollowing());
         shot(a, "2-scrolled-up");
+        int reading = scroll.getScrollY();
+
+        // New output while the reader holds the screen: the view stays where it is.
+        scroll.dispatchTouchEvent(android.view.MotionEvent.obtain(now, now + 2000, android.view.MotionEvent.ACTION_DOWN, 100, 300, 0));
+        a.append("Get:300 held\n");
+        a.drain();
+        layout(a);
+        assertEquals("holding the screen keeps the text still", reading, scroll.getScrollY());
+
+        // The finger lifts; once a fling would be over, new output returns to the newest line.
+        scroll.dispatchTouchEvent(android.view.MotionEvent.obtain(now, now + 2050, android.view.MotionEvent.ACTION_UP, 100, 300, 0));
+        org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofMillis(700));
+        a.append("Get:301 newest\n");
+        a.drain();
+        layout(a);
+        int end = ((android.view.ViewGroup) scroll).getChildAt(0).getHeight() - scroll.getHeight();
+        assertTrue("new output resumes following", ((TerminalScroll) scroll).isFollowing());
+        assertEquals("and shows the newest line", end, scroll.getScrollY());
     }
 
     /** Robolectric runs no traversals on its own: lay out the window as a frame would. */

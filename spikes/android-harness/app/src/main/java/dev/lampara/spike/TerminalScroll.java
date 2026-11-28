@@ -10,8 +10,10 @@ import android.widget.ScrollView;
  *
  * <ul>
  *   <li>Follows new output to the bottom by default.</li>
- *   <li>A finger scrolling up pauses following, so text being read never moves; reaching the
- *       bottom again (or {@link #follow()}) resumes it.</li>
+ *   <li>Scrolling up pauses following. While nothing is printing, earlier output stays put to be
+ *       read (the jump button returns to the end). New output brings the view back to the
+ *       newest line, unless a finger is on the screen: hold it there to read while a command
+ *       prints.</li>
  *   <li>Two fingers dragging scroll four times as far, to move through long output quickly.</li>
  * </ul>
  */
@@ -24,6 +26,8 @@ final class TerminalScroll extends ScrollView {
 
     private boolean following = true;
     private boolean touching;
+    /** When the last finger lifted; a fling may still be moving the view for a moment. */
+    private long liftedAt;
     private float twoFingerY = Float.NaN;
     /** A two-finger drag happened in this gesture. */
     private boolean multi;
@@ -48,8 +52,18 @@ final class TerminalScroll extends ScrollView {
         requestLayout(); // and again once any text added this frame is laid out
     }
 
-    /** Called after output is appended: the layout it triggers pins the view to the bottom. */
+    /** Grace after a finger lifts, so new output doesn't cut a fling short. */
+    private static final long FLING_MS = 600;
+
+    /**
+     * Called after output is appended: the layout it triggers pins the view to the bottom.
+     * New output also ends a pause, unless the reader is holding the screen (or flinging).
+     */
     void onContentAdded() {
+        if (!following && !touching
+                && android.os.SystemClock.uptimeMillis() - liftedAt > FLING_MS) {
+            setFollowing(true);
+        }
         if (following) requestLayout();
     }
 
@@ -102,6 +116,7 @@ final class TerminalScroll extends ScrollView {
         boolean handled = super.dispatchTouchEvent(e);
         if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
             touching = false;
+            liftedAt = android.os.SystemClock.uptimeMillis();
             multi = false;
             twoFingerY = Float.NaN;
         }
