@@ -24,7 +24,7 @@ for abi in "${!TARGET[@]}"; do
   cc="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/${t}29-clang"
   # The console's pseudo-terminal (JNI; src/main/cpp/pty.c).
   "$cc" -shared -fPIC -O2 -Wall -Werror -o "$MAIN/jniLibs/$abi/liblampara_pty.so" "$HARNESS/app/src/main/cpp/pty.c"
-  for prog in path_coverage renameat_garbage dontneed_image; do
+  for prog in path_coverage renameat_garbage dontneed_image sigmask spawn_stack io_uring_refused; do
     "$cc" -O2 -static -o "$MAIN/assets/guest/$abi/$prog" "$ROOT/spikes/regress/$prog.c"
   done
 done
