@@ -32,3 +32,15 @@ Ubuntu archives and tools create hard links: the base tarball, `dpkg`, `cp -l`, 
   are not modified in place. If a workload depends on shared inodes, the alternative is
   proot-style link2symlink (a hidden file plus symlinks); revisit with evidence.
 - `stat` shows a link count of 1 on the copies.
+
+## Addendum (2026-11-29): link counts
+
+A copy has one link. Unix lock files depend on the count: shadow's tools (groupadd, useradd,
+passwd, adduser) link a temporary file to the lock name and take the lock only if the file
+then has 2 links. Under Android's refusal they gave up: "lock file already used (nlink: 1)".
+Every package that adds a system user (dbus, openssh-client) failed to configure.
+
+The runtime now remembers each copy made for a link together with its original, per process.
+Stat results (`newfstatat`, `statx`, `fstat`) report one more link for both until either name
+is unlinked. Checked in all three modes: groupadd and useradd create a group and a user; the
+previous runtime fails in device mode.
