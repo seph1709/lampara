@@ -737,6 +737,7 @@ public final class UbuntuActivity extends Activity {
         Files.deleteIfExists(new File(root, "etc/resolv.conf").toPath()); // may be a dangling link
         write(new File(root, "etc/resolv.conf"), resolv.toString());
         write(new File(root, "etc/hosts"), "127.0.0.1 localhost\n::1 localhost ip6-localhost\n");
+        ensureHostname(root);
     }
 
     // ------------------------------------------------------------------ shell
@@ -746,6 +747,7 @@ public final class UbuntuActivity extends Activity {
         try {
             File root = rootfs();
             installTools(root);
+            ensureHostname(root);
             List<String> cmd = new ArrayList<>();
             cmd.add(loader().getAbsolutePath());
             cmd.add("--root");
@@ -779,6 +781,24 @@ public final class UbuntuActivity extends Activity {
         } catch (Exception e) {
             system("Cannot start bash");
             append(e + "\n");
+        }
+    }
+
+    /**
+     * The machine's own name resolves, as on any Ubuntu install: sudo and others look it up
+     * ("sudo: unable to resolve host"). Added once, keeping whatever else /etc/hosts holds.
+     */
+    private static void ensureHostname(File root) {
+        try {
+            String name = android.system.Os.uname().nodename;
+            File hosts = new File(root, "etc/hosts");
+            String text = hosts.exists() ? new String(Files.readAllBytes(hosts.toPath()), StandardCharsets.UTF_8) : "";
+            if (name == null || name.isEmpty() || text.matches("(?s).*\\s" + Pattern.quote(name) + "(\\s.*)?")) return;
+            try (OutputStream out = new FileOutputStream(hosts, true)) {
+                out.write(((text.isEmpty() || text.endsWith("\n") ? "" : "\n") + "127.0.1.1 " + name + "\n").getBytes(StandardCharsets.UTF_8));
+            }
+        } catch (Exception ignored) {
+            // name resolution of the hostname is a convenience; never block the shell on it
         }
     }
 

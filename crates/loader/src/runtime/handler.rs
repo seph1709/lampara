@@ -215,6 +215,7 @@ unsafe fn dispatch(number: usize, a: [usize; 6], ctx: *mut u8) -> isize {
             nr::DUP2 => err(Errno::EBADF),
             nr::DUP3 => err(Errno::EBADF),
             unified::CLOSE_RANGE => close_range(a),
+            nr::SOCKET => netlink_socket(a),
             nr::FSTAT => {
                 let r = pass(nr::FSTAT, a);
                 if r == 0 {
@@ -383,6 +384,9 @@ unsafe fn open_at(dirfd: usize, ptr: usize, flags: usize, mode: usize) -> isize 
     if let Some(t) = target {
         return match open_in_root(config().root_fd, t.as_cstr(), flags as u32, mode as u32) {
             Ok(fd) => fd as isize,
+            Err(Errno::EACCES) if identity::fs_root() => {
+                open_as_root(&t, flags as u32, mode as u32).map_or_else(err, |fd| fd as isize)
+            }
             Err(e) => err(e),
         };
     }
@@ -512,6 +516,93 @@ unsafe fn stat_at(ptr: usize, buf: usize, flags: usize, a: [usize; 6]) -> isize 
     }
 }
 
+// ---------------------------------------------------------------- root's permission override
+//
+// Real root ignores permission bits (CAP_DAC_OVERRIDE): dpkg creates /etc/sudoers.d/README
+// with mode 0440, then reopens it for writing to flush it; installers write into read-only
+// files and directories. To the kernel the app is an ordinary user, so these failed with
+// EACCES ("unable to open '/etc/sudoers.d/README.dpkg-new': Permission denied" installing
+// sudo). For a guest whose filesystem identity is root, a refusal on a file the app owns is
+// retried with the missing owner bits added, and the mode restored right after. Files the
+// app does not own get no override: real root's power over them cannot be emulated.
+
+/// `st_mode` in `struct stat`.
+#[cfg(target_arch = "x86_64")]
+const STAT_MODE: usize = 24;
+#[cfg(target_arch = "aarch64")]
+const STAT_MODE: usize = 16;
+
+/// The mode of the file `fd` refers to, if the app owns it.
+fn owned_mode(fd: i32) -> Option<u32> {
+    let mut st = [0u8; 256];
+    let r = sys6(nr::NEWFSTATAT, [fd as usize, EMPTY.as_ptr() as usize, st.as_mut_ptr() as usize, AT_EMPTY_PATH as usize, 0, 0]);
+    if r != 0 {
+        return None;
+    }
+    let word = |off: usize| u32::from_ne_bytes([st[off], st[off + 1], st[off + 2], st[off + 3]]);
+    (word(STAT_UID) == identity::host_uid()).then(|| word(STAT_MODE))
+}
+
+/// chmod through the descriptor's /proc link (an O_PATH descriptor takes no fchmod).
+fn chmod_fd(fd: i32, mode: u32) -> isize {
+    let mut link = PathBuf::new();
+    match fd_link(fd, &mut link) {
+        Ok(()) => sys6(nr::FCHMODAT, [AT_FDCWD as isize as usize, link.as_ptr(), (mode & 0o7777) as usize, 0, 0, 0]),
+        Err(e) => err(e),
+    }
+}
+
+/// Runs `retry` with `need` owner bits added to the app-owned file `fd`, then restores its
+/// mode. Answers EACCES when there is nothing root could override here.
+fn as_root(fd: i32, need: u32, retry: impl FnOnce() -> Result<i32, Errno>) -> Result<i32, Errno> {
+    let Some(mode) = owned_mode(fd) else {
+        return Err(Errno::EACCES);
+    };
+    if mode & need == need {
+        return Err(Errno::EACCES); // refused for another reason (a directory on the way)
+    }
+    if chmod_fd(fd, mode | need) != 0 {
+        return Err(Errno::EACCES);
+    }
+    let r = retry();
+    let _ = chmod_fd(fd, mode);
+    r
+}
+
+/// `open` as root would succeed: the file's own permissions, or (creating a file) its
+/// directory's, are lifted for the one call.
+fn open_as_root(t: &PathBuf, flags: u32, mode: u32) -> Result<i32, Errno> {
+    let root = config().root_fd;
+    let retry = || open_in_root(root, t.as_cstr(), flags, mode);
+    let acc = flags & O_ACCMODE;
+    let mut need = 0;
+    if acc == O_RDONLY || acc == O_RDWR {
+        need |= 0o400;
+    }
+    if acc == O_WRONLY || acc == O_RDWR || flags & O_TRUNC != 0 {
+        need |= 0o200;
+    }
+    match opath(t, flags & O_NOFOLLOW != 0) {
+        Ok(fd) => {
+            let r = as_root(fd, need, retry);
+            let _ = sys::close(fd);
+            r
+        }
+        Err(Errno::ENOENT) if flags & O_CREAT != 0 => {
+            // A new file in a directory root may write but the app may not.
+            let b = t.bytes();
+            let cut = b.iter().rposition(|&c| c == b'/').unwrap_or(0);
+            let mut parent = PathBuf::new();
+            parent.push(if cut == 0 { b"/" } else { &b[..cut] })?;
+            let dir = opath(&parent, false)?;
+            let r = as_root(dir, 0o300, retry);
+            let _ = sys::close(dir);
+            r
+        }
+        Err(_) => Err(Errno::EACCES),
+    }
+}
+
 /// Offsets of the owner fields: `struct stat` (uid, then gid) and `struct statx`.
 #[cfg(target_arch = "x86_64")]
 const STAT_UID: usize = 28;
@@ -565,7 +656,7 @@ unsafe fn access_at(ptr: usize, mode: usize, flags: usize, number: usize, a: [us
     // SAFETY: the guest passed these pointers as arguments of the trapped call.
     unsafe {
         with_opath(a[0], ptr, nofollow, number, a, |fd| {
-            if have_faccessat2() {
+            let r = if have_faccessat2() {
                 syscall6(
                     nr::FACCESSAT2,
                     fd as usize,
@@ -591,9 +682,27 @@ unsafe fn access_at(ptr: usize, mode: usize, flags: usize, number: usize, a: [us
                     ),
                     Err(e) => err(e),
                 }
+            };
+            if r == err(Errno::EACCES) && identity::fs_root() {
+                access_as_root(fd, mode as u32).map_or_else(err, |_| 0)
+            } else {
+                r
             }
         })
     }
+}
+
+/// `access` as root answers it for a file the app owns: reading and writing are always
+/// allowed; executing needs an execute bit somewhere, or a directory.
+fn access_as_root(fd: i32, mode: u32) -> Result<(), Errno> {
+    const X_OK: u32 = 1;
+    const S_IFMT: u32 = 0o170000;
+    const S_IFDIR: u32 = 0o040000;
+    let m = owned_mode(fd).ok_or(Errno::EACCES)?;
+    if mode & X_OK != 0 && m & S_IFMT != S_IFDIR && m & 0o111 == 0 {
+        return Err(Errno::EACCES);
+    }
+    Ok(())
 }
 
 unsafe fn readlink_at(ptr: usize, buf: usize, size: usize, _number: usize, a: [usize; 6]) -> isize {
@@ -752,6 +861,18 @@ unsafe fn sigaction(a: [usize; 6]) -> isize {
     }
 }
 
+/// A netlink socket (the filter traps no other family). The audit family is answered as by a
+/// kernel built without audit (EPROTONOSUPPORT), which libaudit and every PAM module treat as
+/// "no auditing here". Android's SELinux refuses it to apps (EACCES); with the guest's
+/// identity root, libaudit took that as a failure: `su` ended with "System error".
+fn netlink_socket(a: [usize; 6]) -> isize {
+    const NETLINK_AUDIT: usize = 9;
+    if a[2] as u32 as usize == NETLINK_AUDIT {
+        return err(Errno::EPROTONOSUPPORT);
+    }
+    pass(nr::SOCKET, a)
+}
+
 /// `close_range` around the root fd: Python's subprocess, `closefrom` and daemons close every
 /// descriptor from 3 up, which took the rootfs away (then every path failed).
 fn close_range(a: [usize; 6]) -> isize {
@@ -841,12 +962,16 @@ unsafe fn one(
     dirfd: usize,
     ptr: usize,
     follow: bool,
-    op: impl FnOnce(usize, usize) -> isize,
+    op: impl Fn(usize, usize) -> isize,
 ) -> isize {
     // SAFETY: forwarded.
     match unsafe { Side::new(dirfd, ptr, follow) } {
         Ok(side) => {
-            let r = op(side.dir, side.name());
+            let mut r = op(side.dir, side.name());
+            if r == err(Errno::EACCES) && identity::fs_root() {
+                // Root may change a directory it cannot write (mkdir, unlink, symlink...).
+                r = dir_as_root(side.dir, || op(side.dir, side.name()));
+            }
             side.done();
             r
         }
@@ -861,7 +986,7 @@ unsafe fn two(
     follow1: bool,
     d2: usize,
     p2: usize,
-    op: impl FnOnce(usize, usize, usize, usize) -> isize,
+    op: impl Fn(usize, usize, usize, usize) -> isize,
 ) -> isize {
     // SAFETY: forwarded.
     let first = match unsafe { Side::new(d1, p1, follow1) } {
@@ -876,10 +1001,33 @@ unsafe fn two(
             return err(e);
         }
     };
-    let r = op(first.dir, first.name(), second.dir, second.name());
+    let call = || op(first.dir, first.name(), second.dir, second.name());
+    let mut r = call();
+    if r == err(Errno::EACCES) && identity::fs_root() {
+        // Root may rename or link between directories it cannot write.
+        r = dir_as_root(first.dir, || dir_as_root(second.dir, call));
+        if r == err(Errno::EACCES) {
+            r = dir_as_root(second.dir, call);
+        }
+    }
     first.done();
     second.done();
     r
+}
+
+/// Runs `retry` with write and search added to the app-owned directory `dir` (a descriptor
+/// from a resolved path side), restoring its mode after; EACCES when root has nothing to
+/// override there. The guest's own relative directory (AT_FDCWD) is not touched.
+fn dir_as_root(dir: usize, retry: impl FnOnce() -> isize) -> isize {
+    let fd = dir as isize as i32;
+    if fd < 0 {
+        return err(Errno::EACCES);
+    }
+    as_root(fd, 0o300, || {
+        let r = retry();
+        if r < 0 { Err(Errno((-r) as _)) } else { Ok(r as i32) }
+    })
+    .map_or_else(err, |v| v as isize)
 }
 
 fn sys6(n: usize, a: [usize; 6]) -> isize {

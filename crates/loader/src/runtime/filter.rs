@@ -194,22 +194,33 @@ pub const TRAPPED_COMMON: &[usize] = &[
     nr::SETGROUPS,
 ];
 
-/// Trapped only when an argument matches, so the call stays free otherwise: the guest may
-/// close or replace any descriptor except the runtime's root directory (ADR-0011).
+/// Trapped only when an argument matches (compared on its low 32 bits, as the kernel reads
+/// ints), so the call stays free otherwise.
 #[derive(Clone, Copy)]
 enum Cond {
-    /// Argument `0` (an fd, compared on its low 32 bits as the kernel does) is the root fd.
+    /// The argument is the runtime's root directory fd: the guest may close or replace any
+    /// descriptor except that one (ADR-0011).
     IsRootFd(u32),
+    /// The argument equals a constant.
+    Eq(u32, u32),
 }
+
+const AF_NETLINK: u32 = 16;
 
 #[cfg(target_arch = "x86_64")]
 const CONDITIONAL: &[(usize, Cond)] = &[
     (nr::CLOSE, Cond::IsRootFd(0)),
     (nr::DUP2, Cond::IsRootFd(1)),
     (nr::DUP3, Cond::IsRootFd(1)),
+    // Netlink sockets: the audit family is answered as a kernel without audit (handler).
+    (nr::SOCKET, Cond::Eq(0, AF_NETLINK)),
 ];
 #[cfg(target_arch = "aarch64")]
-const CONDITIONAL: &[(usize, Cond)] = &[(nr::CLOSE, Cond::IsRootFd(0)), (nr::DUP3, Cond::IsRootFd(1))];
+const CONDITIONAL: &[(usize, Cond)] = &[
+    (nr::CLOSE, Cond::IsRootFd(0)),
+    (nr::DUP3, Cond::IsRootFd(1)),
+    (nr::SOCKET, Cond::Eq(0, AF_NETLINK)),
+];
 
 const MAX_TRAPPED: usize = 160;
 const PROG_LEN: usize = 4 + MAX_TRAPPED + 3 * 4 + 1 + 7;
@@ -258,12 +269,14 @@ pub fn install(trampoline: usize, root_fd: usize) -> Result<(), Errno> {
         let after = 3 * (c - k - 1); // instructions in the later rules
         // Not this number: skip this rule's other two instructions.
         push(jump(JEQ_K, number as u32, 0, 2));
-        match cond {
-            Cond::IsRootFd(arg) => push(stmt(LD_W_ABS, arg_lo(arg))),
-        }
-        // The root fd: to the IP check (past the later rules and ALLOW); else ALLOW. Rules
-        // after a match never run, since every rule's number is different.
-        push(jump(JEQ_K, root_fd as u32, (after + 1) as u8, after as u8));
+        let (arg, value) = match cond {
+            Cond::IsRootFd(arg) => (arg, root_fd as u32),
+            Cond::Eq(arg, value) => (arg, value),
+        };
+        push(stmt(LD_W_ABS, arg_lo(arg)));
+        // A match: to the IP check (past the later rules and ALLOW); else ALLOW. Rules after
+        // a match never run, since every rule's number is different.
+        push(jump(JEQ_K, value, (after + 1) as u8, after as u8));
     }
     push(stmt(RET_K, RET_ALLOW));
     // IP check: allowed only when the call comes from the trampoline page.
