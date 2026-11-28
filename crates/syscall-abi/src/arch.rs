@@ -243,6 +243,7 @@ pub mod nr {
 
 /// Syscalls numbered in the unified table (Linux 5.1+): the same number on every architecture.
 pub mod unified {
+    pub const IO_URING_SETUP: usize = 425;
     pub const CLOSE_RANGE: usize = 436;
     pub const EPOLL_PWAIT2: usize = 441;
     pub const OPEN_TREE: usize = 428;

@@ -222,6 +222,10 @@ unsafe fn dispatch(number: usize, a: [usize; 6], ctx: *mut u8) -> isize {
             nr::DUP3 => err(Errno::EBADF),
             unified::CLOSE_RANGE => close_range(a),
             nr::SOCKET => netlink_socket(a),
+            // io_uring runs file operations without system calls, so the runtime could not
+            // translate their paths: Node's fs.promises wrote to the host's /tmp. Answered as
+            // by a kernel without io_uring; libuv, liburing users and others fall back.
+            unified::IO_URING_SETUP => err(Errno::ENOSYS),
             nr::GETSOCKOPT => peer_credentials(a),
             nr::FSTAT => {
                 let r = pass(nr::FSTAT, a);

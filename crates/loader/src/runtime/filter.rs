@@ -138,6 +138,9 @@ pub const TRAPPED: &[usize] = &[
 /// per-architecture handling, then ownership and identity (answered by `identity.rs`).
 pub const TRAPPED_COMMON: &[usize] = &[
     unified::CLOSE_RANGE,
+    // io_uring's file operations bypass system calls, so no path in them is translated:
+    // refused as by a kernel without it (handler), and its users fall back to syscalls.
+    unified::IO_URING_SETUP,
     // Ownership as the guest's identity sees it (identity::view_owner); the path forms
     // (newfstatat, statx) are trapped above.
     nr::FSTAT,
