@@ -60,3 +60,19 @@ them is refused: content built from the boot clock, `sysinfo`, `uname` and the C
 mask, served from an unlinked scratch file in the rootfs. On desktop the shim's uptime and
 load averages equal the kernel's. `LAMPARA_SHIM_PROC=1` forces it; checked in every mode and in
 the device diagnose suite. Per-CPU times and context switches, which Android hides, read 0.
+
+## Addendum (2026-11-28): relative paths are confined too
+
+On the phone, `ca-certificates`' set-up failed with exit status 120: `openssl rehash` returns
+its error count, and all 120 certificates failed. In `/etc/ssl/certs` it opens `X.pem` by
+relative path; those are absolute symlinks to `/usr/share/ca-certificates/...`. Relative paths
+were passed to the kernel unchanged, so the kernel followed the links against the host's root
+(on the Ubuntu desktop the same files exist, so it worked there). The same gap let `..` climb
+out: `cd / && ls ../../..` listed the host directory above the rootfs.
+
+Relative paths are now made absolute (working directory or the `dirfd`'s guest path, plus the
+relative part) and resolved inside the rootfs like any absolute path; a `dirfd` outside the
+rootfs keeps host semantics. Regression checks in every mode: a relative open through an
+absolute symlink to a rootfs-only file; `..` from `/` staying in the rootfs. Cost: one
+`getcwd`/`readlink` per relative call (fork+exec unchanged: 215 vs 212 ms for 300; a
+relative-heavy `find` costs more). Next: cache the guest working directory per process.

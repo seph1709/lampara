@@ -86,6 +86,9 @@ runtime_checks() {
   check "[$mode] runtime: every path syscall reaches the rootfs" 0 "all-paths-translated" "${G[@]}" /tmp/.t-paths /.lampara-only
   check "[$mode] runtime: /proc shim stands in for refused files (uptime)" 0 "up " env LAMPARA_SHIM_PROC=1 "${G[@]}" /usr/bin/uptime -p
   check "[$mode] runtime: /proc shim: loadavg, stat, version readable" 0 "shim-ok" env LAMPARA_SHIM_PROC=1 "${G[@]}" /bin/bash -c 'grep -q "^btime " /proc/stat && [ "$(wc -w < /proc/loadavg)" = 5 ] && grep -q "^Linux version" /proc/version && [ -z "$(ls /.lampara/run 2>/dev/null)" ] && echo shim-ok'
+  check "[$mode] runtime: relative path through an absolute symlink stays in the rootfs" 0 "inside" "${G[@]}" /bin/bash -c 'cd /.lampara-only && echo inside > target && ln -sfn /.lampara-only/target rel-abs && cat rel-abs'
+  check "[$mode] runtime: relative .. cannot climb out of the rootfs" 0 "confined" "${G[@]}" /bin/bash -c 'cd / && ls ../../../ | grep -qx etc && ! ls ../../../ | grep -qx Cargo.toml && [ -e ../../../etc/os-release ] && echo confined'
+  check "[$mode] runtime: *at calls with a directory fd resolve inside the rootfs" 0 "dirfd-ok" "${G[@]}" /usr/bin/perl -e 'opendir(my $d, "/.lampara-only") or die; use POSIX; my $fd = POSIX::open("/.lampara-only", 0); chdir("/"); open(my $f, "<", "/.lampara-only/f") or die; print "dirfd-ok\n"'
   check "[$mode] runtime: guests start as root" 0 "uid=0(root) gid=0(root)" "${G[@]}" /usr/bin/id
   check "[$mode] runtime: setuid in a child, parent stays root" 0 "child=1000 parent=0" "${G[@]}" /bin/bash -c 'echo child=$(LC_ALL=C perl -e "\$< = \$> = 1000; print \$<") parent=$(id -u)'
   check "[$mode] runtime: su switches user (setgroups/setgid/setuid)" 0 "uid=65534(nobody)" "${G[@]}" /usr/bin/su -s /bin/sh nobody -c id
