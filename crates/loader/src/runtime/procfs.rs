@@ -37,13 +37,16 @@ pub enum Shim {
     Mounts,
     /// `/proc/self/mountinfo`: the same view in mountinfo format.
     MountInfo,
+    /// `/proc/<pid>/cmdline` (0: self): without the loader's own arguments, so `ps`, `pgrep -f`
+    /// and `top` show `bash -i`, not `libgloader.so --root /data/... --tramp ... bash -i`.
+    Cmdline(u32),
 }
 
 impl Shim {
     /// Shimmed even when Android allows the file: the host's version would describe the wrong
     /// system.
     pub fn always(self) -> bool {
-        matches!(self, Shim::Mounts | Shim::MountInfo)
+        matches!(self, Shim::Mounts | Shim::MountInfo | Shim::Cmdline(_))
     }
 }
 
@@ -55,20 +58,95 @@ pub fn shim_for(path: &[u8]) -> Option<Shim> {
         b"/proc/version" => Shim::Version,
         b"/proc/mounts" | b"/proc/self/mounts" | b"/proc/thread-self/mounts" => Shim::Mounts,
         b"/proc/self/mountinfo" | b"/proc/thread-self/mountinfo" => Shim::MountInfo,
-        _ => return None,
+        b"/proc/self/cmdline" | b"/proc/thread-self/cmdline" => Shim::Cmdline(0),
+        _ => return cmdline_of(path).map(Shim::Cmdline),
     })
+}
+
+/// `/proc/<digits>/cmdline` -> the pid.
+fn cmdline_of(path: &[u8]) -> Option<u32> {
+    let rest = path.strip_prefix(b"/proc/")?.strip_suffix(b"/cmdline")?;
+    if rest.is_empty() || rest.len() > 9 || !rest.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    Some(rest.iter().fold(0u32, |v, &d| v * 10 + (d - b'0') as u32))
+}
+
+/// A process's real command line minus the loader's: argv[0] (the loader) and its options
+/// (`--root X`, `--tramp X`, `--ids X`), when argv[0] is the loader. Others are unchanged.
+fn cmdline(pid: u32, out: &mut Text) {
+    let mut path = Text::new();
+    path.s(b"/proc/");
+    if pid == 0 {
+        path.s(b"self");
+    } else {
+        path.u(pid as u64);
+    }
+    path.s(b"/cmdline\0");
+    let fd = sys6(nr::OPENAT, [AT_FDCWD as usize, path.bytes().as_ptr() as usize, (O_RDONLY | O_CLOEXEC) as usize, 0, 0, 0]);
+    if fd < 0 {
+        return;
+    }
+    let mut raw = [0u8; 4096];
+    let mut n = 0;
+    while n < raw.len() {
+        let r = sys6(nr::READ, [fd as usize, raw[n..].as_mut_ptr() as usize, raw.len() - n, 0, 0, 0]);
+        if r <= 0 {
+            break;
+        }
+        n += r as usize;
+    }
+    let _ = sys::close(fd as i32);
+    let raw = &raw[..n];
+    let mut args = raw.split(|&b| b == 0);
+    let first = args.next().unwrap_or(&[]);
+    let base = first.rsplit(|&b| b == b'/').next().unwrap_or(first);
+    if base != b"libgloader.so" && base != b"gloader" {
+        out.s(raw);
+        return;
+    }
+    let mut rest = args.peekable();
+    while let Some(a) = rest.peek() {
+        if matches!(*a, b"--root" | b"--tramp" | b"--ids") {
+            rest.next();
+            rest.next();
+        } else {
+            break;
+        }
+    }
+    for a in rest {
+        if a.is_empty() && out.len == 0 {
+            continue;
+        }
+        out.s(a).s(b"\0");
+    }
+    // The kernel's own file ends in one NUL per argument; a trailing empty split is not one.
+    if raw.last() == Some(&0) && out.len >= 2 && out.buf[out.len - 2] == 0 {
+        out.len -= 1;
+    }
+}
+
+/// The guest program a loader process runs (its first argument after the loader's own), for
+/// `/proc/<pid>/exe`. Returns its length in `out`, 0 if unknown.
+pub fn program_of(pid: u32, out: &mut [u8]) -> usize {
+    let mut t = Text::new();
+    cmdline(pid, &mut t);
+    let first = t.bytes().split(|&b| b == 0).next().unwrap_or(&[]);
+    let n = first.len().min(out.len());
+    out[..n].copy_from_slice(&first[..n]);
+    n
 }
 
 /// Fixed-size text builder (no allocation; safe in the signal handler).
 struct Text {
-    buf: [u8; 2048],
+    buf: [u8; 4096],
     len: usize,
 }
 
 impl Text {
     fn new() -> Text {
         Text {
-            buf: [0; 2048],
+            buf: [0; 4096],
             len: 0,
         }
     }
@@ -163,6 +241,7 @@ fn root_dev(root_fd: i32, out: &mut Text) {
 
 fn content(shim: Shim, root_fd: i32, out: &mut Text) {
     match shim {
+        Shim::Cmdline(pid) => cmdline(pid, out),
         Shim::Uptime => {
             let (s, ns) = clock(CLOCK_BOOTTIME);
             out.fixed2(s, ns / 10_000_000).s(b" 0.00\n");

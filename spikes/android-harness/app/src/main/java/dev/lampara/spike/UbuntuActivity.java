@@ -768,6 +768,10 @@ public final class UbuntuActivity extends Activity {
             env.put("LANG", "C.UTF-8");
             env.put("TMPDIR", "/tmp");
             env.put("DEBIAN_FRONTEND", "noninteractive");
+            // Output is a pipe, so programs buffer it in blocks; Python then shows a script's
+            // progress only when it ends. (Every program prints as it goes once the terminal
+            // engine gives it a real terminal.)
+            env.put("PYTHONUNBUFFERED", "1");
             Process p = pb.start();
             shell = p;
             shellIn = p.getOutputStream();

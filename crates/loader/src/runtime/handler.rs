@@ -192,6 +192,13 @@ unsafe fn dispatch(number: usize, a: [usize; 6], ctx: *mut u8) -> isize {
             nr::GETCWD => getcwd(a[0], a[1]),
             nr::RT_SIGACTION => sigaction(a),
             nr::RT_SIGPROCMASK => sigprocmask(a),
+            // The filter traps these only when they target the root fd (or always, for
+            // close_range): the guest never sees or touches that descriptor (ADR-0011).
+            nr::CLOSE => err(Errno::EBADF),
+            #[cfg(target_arch = "x86_64")]
+            nr::DUP2 => err(Errno::EBADF),
+            nr::DUP3 => err(Errno::EBADF),
+            unified::CLOSE_RANGE => close_range(a),
             nr::STATFS => statfs(a),
             nr::GETXATTR | nr::SETXATTR | nr::LISTXATTR | nr::REMOVEXATTR => {
                 via_fd_link(number, a, false, number)
@@ -314,6 +321,15 @@ fn absolutize(dirfd: i32, rel: &[u8]) -> Result<Option<PathBuf>, Errno> {
     Ok(Some(out))
 }
 
+/// The host directory a relative path starts from: the working directory or `dirfd`'s.
+fn host_base(dirfd: i32, out: &mut PathBuf) -> Result<(), Errno> {
+    if dirfd == AT_FDCWD {
+        host_cwd(out)
+    } else {
+        super::path::fd_path(dirfd, out)
+    }
+}
+
 /// The process's working directory as a host path.
 fn host_cwd(out: &mut PathBuf) -> Result<(), Errno> {
     let mut host = [0u8; PATH_MAX];
@@ -349,11 +365,20 @@ unsafe fn open_at(dirfd: usize, ptr: usize, flags: usize, mode: usize) -> isize 
     }
     // Host trees (or a directory outside the rootfs): openat itself, with the guest's dirfd.
     // SAFETY: the guest passed this pointer as a path argument of the trapped call.
-    let shim = procfs::shim_for(
-        unsafe { PathBuf::from_guest(ptr) }
-            .as_ref()
-            .map_or(&[][..], |q| q.bytes()),
-    );
+    // `/proc/N/cmdline` may come as "N/cmdline" with /proc as the working directory or
+    // dirfd (procps: `ps`, `pidof`, `top`): match the shims on the full path.
+    // SAFETY: the guest passed this pointer as a path argument of the trapped call.
+    let q = unsafe { PathBuf::from_guest(ptr) }.unwrap_or_else(|_| PathBuf::new());
+    let mut full = PathBuf::new();
+    let shim = match place(q.bytes()) {
+        Place::Relative if host_base(dirfd as isize as i32, &mut full).is_ok()
+            && full.bytes().starts_with(b"/proc")
+            && full.push(b"/").and_then(|_| full.push(q.bytes())).is_ok() =>
+        {
+            procfs::shim_for(full.bytes())
+        }
+        _ => procfs::shim_for(q.bytes()),
+    };
     if let Some(shim) = shim {
         if procfs::forced() || shim.always() {
             return procfs::open(config().root_fd, shim, flags as u32)
@@ -528,6 +553,9 @@ unsafe fn readlink_at(ptr: usize, buf: usize, size: usize, _number: usize, a: [u
         if p.bytes() == b"/proc/self/exe" {
             return copy_out(config().exe.bytes(), buf, size, false);
         }
+        if p.bytes().starts_with(b"/proc/") {
+            return proc_link(p.as_cstr().as_ptr() as usize, p.bytes(), buf, size);
+        }
     }
     // Resolve the parent and read the link by name: a non-link then answers EINVAL, as
     // glibc's realpath expects (an empty name on an O_PATH descriptor answers ENOENT).
@@ -537,6 +565,39 @@ unsafe fn readlink_at(ptr: usize, buf: usize, size: usize, _number: usize, a: [u
             sys6(nr::READLINKAT, [d, n, buf, size, 0, 0])
         })
     }
+}
+
+/// A `/proc` link (`cwd`, `root`, `fd/N`, `exe` of any process) as the guest sees it: host
+/// paths inside the rootfs lose the rootfs prefix, and a process running under the loader
+/// names its guest program as `exe` (so `pidof`, `lsof` and `realpath /proc/self/fd/N`
+/// see Ubuntu's paths, not `/data/data/...`).
+fn proc_link(host_path: usize, guest_path: &[u8], buf: usize, size: usize) -> isize {
+    let mut target = [0u8; 4096];
+    let n = sys6(nr::READLINKAT, [AT_FDCWD as usize, host_path, target.as_mut_ptr() as usize, target.len(), 0, 0]);
+    if n < 0 {
+        return n;
+    }
+    let link = &target[..n as usize];
+    let root = config().root.bytes();
+    if link == config().loader.bytes() {
+        let pid = guest_path
+            .strip_prefix(b"/proc/")
+            .and_then(|r| r.strip_suffix(b"/exe"))
+            .filter(|d| !d.is_empty() && d.len() <= 9 && d.iter().all(u8::is_ascii_digit))
+            .map(|d| d.iter().fold(0u32, |v, &c| v * 10 + (c - b'0') as u32));
+        if let Some(pid) = pid {
+            let mut prog = [0u8; 4096];
+            let len = procfs::program_of(pid, &mut prog);
+            if len > 0 {
+                return copy_out(&prog[..len], buf, size, false);
+            }
+        }
+    } else if link == root {
+        return copy_out(b"/", buf, size, false);
+    } else if link.len() > root.len() && link.starts_with(root) && link[root.len()] == b'/' {
+        return copy_out(&link[root.len()..], buf, size, false);
+    }
+    copy_out(link, buf, size, false)
 }
 
 /// Copies `bytes` to guest memory: readlink style (truncate, no NUL) or getcwd style (NUL,
@@ -639,6 +700,26 @@ unsafe fn sigaction(a: [usize; 6]) -> isize {
             0,
         )
     }
+}
+
+/// `close_range` around the root fd: Python's subprocess, `closefrom` and daemons close every
+/// descriptor from 3 up, which took the rootfs away (then every path failed).
+fn close_range(a: [usize; 6]) -> isize {
+    const CLOSE_RANGE_CLOEXEC: usize = 4;
+    let (first, last, flags) = (a[0] as u32, a[1] as u32, a[2]);
+    let root = config().root_fd as u32;
+    if flags & CLOSE_RANGE_CLOEXEC != 0 || root < first || root > last {
+        return pass(unified::CLOSE_RANGE, a); // marking close-on-exec is harmless: it already is
+    }
+    let mut r = 0;
+    if first < root {
+        r = pass(unified::CLOSE_RANGE, [first as usize, (root - 1) as usize, flags, 0, 0, 0]);
+    }
+    if r >= 0 && root < last {
+        // CLOSE_RANGE_UNSHARE (if asked) already happened in the first call when there was one.
+        r = pass(unified::CLOSE_RANGE, [(root + 1) as usize, last as usize, flags, 0, 0, 0]);
+    }
+    r
 }
 
 unsafe fn sigprocmask(a: [usize; 6]) -> isize {

@@ -27,6 +27,7 @@ pub struct Errno(pub u32);
 impl Errno {
     pub const EINTR: Errno = Errno(4);
     pub const EIO: Errno = Errno(5);
+    pub const EBADF: Errno = Errno(9);
     pub const ENOEXEC: Errno = Errno(8);
     pub const ENOMEM: Errno = Errno(12);
     pub const EINVAL: Errno = Errno(22);

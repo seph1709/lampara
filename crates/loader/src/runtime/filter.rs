@@ -137,6 +137,7 @@ pub const TRAPPED: &[usize] = &[
 /// Trapped on both architectures (same names; numbers from `nr`): path calls that need no
 /// per-architecture handling, then ownership and identity (answered by `identity.rs`).
 pub const TRAPPED_COMMON: &[usize] = &[
+    unified::CLOSE_RANGE,
     nr::EXECVEAT,
     nr::BIND,
     nr::CONNECT,
@@ -190,15 +191,39 @@ pub const TRAPPED_COMMON: &[usize] = &[
     nr::SETGROUPS,
 ];
 
+/// Trapped only when an argument matches, so the call stays free otherwise: the guest may
+/// close or replace any descriptor except the runtime's root directory (ADR-0011).
+#[derive(Clone, Copy)]
+enum Cond {
+    /// Argument `0` (an fd, compared on its low 32 bits as the kernel does) is the root fd.
+    IsRootFd(u32),
+}
+
+#[cfg(target_arch = "x86_64")]
+const CONDITIONAL: &[(usize, Cond)] = &[
+    (nr::CLOSE, Cond::IsRootFd(0)),
+    (nr::DUP2, Cond::IsRootFd(1)),
+    (nr::DUP3, Cond::IsRootFd(1)),
+];
+#[cfg(target_arch = "aarch64")]
+const CONDITIONAL: &[(usize, Cond)] = &[(nr::CLOSE, Cond::IsRootFd(0)), (nr::DUP3, Cond::IsRootFd(1))];
+
 const MAX_TRAPPED: usize = 160;
-const PROG_LEN: usize = 4 + MAX_TRAPPED + 1 + 7;
+const PROG_LEN: usize = 4 + MAX_TRAPPED + 3 * 4 + 1 + 7;
+
+// struct seccomp_data: args[i] at 16 + 8 * i; the low 32 bits first (little endian).
+const fn arg_lo(i: u32) -> u32 {
+    16 + 8 * i
+}
 
 /// Installs the filter for this process and every descendant.
 ///
-/// `trampoline` is the page-aligned address of the session trampoline.
-pub fn install(trampoline: usize) -> Result<(), Errno> {
+/// `trampoline` is the page-aligned address of the session trampoline; `root_fd` the fixed
+/// descriptor number of the rootfs directory in every process of the session.
+pub fn install(trampoline: usize, root_fd: usize) -> Result<(), Errno> {
     let n = TRAPPED.len() + TRAPPED_COMMON.len();
-    if n > MAX_TRAPPED {
+    let c = CONDITIONAL.len();
+    if n > MAX_TRAPPED || c > 4 {
         return Err(Errno::E2BIG);
     }
     let mut p = [stmt(0, 0); PROG_LEN];
@@ -212,9 +237,30 @@ pub fn install(trampoline: usize) -> Result<(), Errno> {
     push(jump(JEQ_K, AUDIT_ARCH, 1, 0));
     push(stmt(RET_K, RET_KILL_PROCESS));
     push(stmt(LD_W_ABS, OFF_NR));
+    // Layout after the number is loaded:
+    //   n unconditional compares   (match: jump to IP)
+    //   c conditional rules, 3 instructions each: JEQ nr; LD arg; JEQ root -> IP / ALLOW
+    //   ALLOW
+    //   IP check
+    let cond_len = 3 * c;
     for (j, &number) in TRAPPED.iter().chain(TRAPPED_COMMON).enumerate() {
-        // A match jumps over the remaining comparisons and the ALLOW, to the IP check.
-        push(jump(JEQ_K, number as u32, (n - j) as u8, 0));
+        // A match jumps over the remaining compares, the conditional rules and the ALLOW.
+        let to_ip = (n - j - 1) + cond_len + 1;
+        if to_ip > 255 {
+            return Err(Errno::E2BIG);
+        }
+        push(jump(JEQ_K, number as u32, to_ip as u8, 0));
+    }
+    for (k, &(number, cond)) in CONDITIONAL.iter().enumerate() {
+        let after = 3 * (c - k - 1); // instructions in the later rules
+        // Not this number: skip this rule's other two instructions.
+        push(jump(JEQ_K, number as u32, 0, 2));
+        match cond {
+            Cond::IsRootFd(arg) => push(stmt(LD_W_ABS, arg_lo(arg))),
+        }
+        // The root fd: to the IP check (past the later rules and ALLOW); else ALLOW. Rules
+        // after a match never run, since every rule's number is different.
+        push(jump(JEQ_K, root_fd as u32, (after + 1) as u8, after as u8));
     }
     push(stmt(RET_K, RET_ALLOW));
     // IP check: allowed only when the call comes from the trampoline page.
