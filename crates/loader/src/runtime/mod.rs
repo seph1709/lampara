@@ -16,6 +16,7 @@ mod arch;
 mod filter;
 mod handler;
 pub mod identity;
+mod legacy;
 mod netlink;
 mod path;
 mod stacks;

@@ -172,7 +172,8 @@ extern "C" fn handle(_sig: usize, info: usize, ctx: usize) {
             // "not implemented", as a kernel without it would: glibc and other libraries
             // fall back (clone3 -> clone, rseq -> none) instead of the process dying.
             super::note_platform_block(number);
-            err(Errno::ENOSYS)
+            // x86_64's older calls that Android refuses: their replacements (legacy.rs).
+            super::legacy::answer(number, arch::args(ctx)).unwrap_or(err(Errno::ENOSYS))
         };
         arch::set_result(ctx, ret);
     }
