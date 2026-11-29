@@ -62,7 +62,36 @@ CASE[nvm]='curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/insta
 CASE[deno]='apt-get install -y -q unzip >/dev/null; curl -fsSL https://deno.land/install.sh | sh -s -- -y >/tmp/d.log 2>&1 || { tail /tmp/d.log; exit 1; }; deno --version | head -1; deno eval "console.log(await (await fetch(\"https://example.com\")).status)"'
 CASE[pip-heavy]="$(apt_install python3-venv python3-dev build-essential) rm -rf /tmp/v2; python3 -m venv /tmp/v2; /tmp/v2/bin/pip install -q numpy; /tmp/v2/bin/python -c 'import numpy as n; print(n.arange(6).reshape(2,3).sum())'"
 
-ORDER=(apt-update git python build-c node go rust-apt java ruby-php-perl-lua editors-tools net-tools services gpg-ssh-keys sudo-users claude rustup bun uv nvm deno pip-heavy)
+CASE[node-core]=$(cat <<'NODE'
+cd /tmp && cat > core.mjs <<'JS'
+import { execSync, spawn, fork } from "node:child_process";
+import { Worker } from "node:worker_threads";
+import http from "node:http"; import fs from "node:fs"; import dns from "node:dns/promises";
+import crypto from "node:crypto"; import zlib from "node:zlib"; import os from "node:os";
+const out = [];
+out.push("exec:" + execSync("echo hi").toString().trim());
+await new Promise(r => spawn("sh", ["-c", "exit 3"]).on("exit", c => { out.push("spawn:" + c); r(); }));
+fs.writeFileSync("/tmp/child.cjs", "process.on('message', m => { process.send(m * 2); process.exit(0); });");
+await new Promise(r => { const c = fork("/tmp/child.cjs"); c.on("message", m => { out.push("fork:" + m); r(); }); c.send(21); });
+await new Promise(r => { const w = new Worker("const {parentPort}=require('node:worker_threads'); parentPort.postMessage(6*7)", { eval: true }); w.on("message", m => { out.push("worker:" + m); w.terminate(); r(); }); });
+await new Promise(r => { fs.writeFileSync("/tmp/w.txt", "a"); const wt = fs.watch("/tmp/w.txt", () => { out.push("watch:ok"); wt.close(); r(); }); setTimeout(() => fs.appendFileSync("/tmp/w.txt", "b"), 100); });
+const srv = http.createServer((q, s) => s.end("pong")).listen(3456);
+out.push("http:" + await (await fetch("http://127.0.0.1:3456/")).text()); srv.close();
+out.push("dns:" + ((await dns.lookup("example.com")).address ? "ok" : "no"));
+out.push("crypto:" + crypto.createHash("sha256").update("x").digest("hex").slice(0, 8));
+out.push("zlib:" + zlib.gunzipSync(zlib.gzipSync("zz")).toString());
+out.push("cpus:" + (os.cpus().length > 0));
+console.log(out.join(" "));
+JS
+node core.mjs
+NODE
+)
+CASE[npm-native]="$(apt_install build-essential python3 nodejs npm) rm -rf /tmp/nn && mkdir /tmp/nn && cd /tmp/nn && npm init -y >/dev/null && npm install --no-audit --no-fund --build-from-source better-sqlite3 bcrypt >/tmp/nn.log 2>&1 || { tail -25 /tmp/nn.log; exit 1; }; node -e 'const D=require(\"better-sqlite3\"); const d=new D(\":memory:\"); d.exec(\"create table t(x)\"); d.prepare(\"insert into t values(?)\").run(5); const b=require(\"bcrypt\"); console.log(\"sqlite:\"+d.prepare(\"select x from t\").get().x, \"bcrypt:\"+b.compareSync(\"pw\", b.hashSync(\"pw\", 4)))'"
+CASE[npm-global]="npm install -g --no-audit --no-fund typescript >/tmp/ng.log 2>&1 || { tail -15 /tmp/ng.log; exit 1; }; tsc --version; cd /tmp && echo 'const n: number = 4; console.log(n * 2)' > t.ts && tsc t.ts && node t.js; npx --yes cowsay npx-ok | tail -2 | head -1"
+CASE[express]="rm -rf /tmp/ex && mkdir /tmp/ex && cd /tmp/ex && npm init -y >/dev/null && npm install --no-audit --no-fund express >/tmp/ex.log 2>&1 || { tail /tmp/ex.log; exit 1; }; (node -e 'require(\"express\")().get(\"/\",(q,s)=>s.send(\"express-ok\")).listen(3000)' &) ; sleep 2; curl -s http://localhost:3000/; echo; pkill -f 'listen(3000)' || true"
+CASE[vite]="rm -rf /tmp/vt && cd /tmp && npm create --yes vite@5 vt -- --template vanilla >/tmp/vt.log 2>&1 && cd vt && npm install --no-audit --no-fund >>/tmp/vt.log 2>&1 && npx vite build >>/tmp/vt.log 2>&1 || { tail -25 /tmp/vt.log; exit 1; }; ls dist/index.html; (npx vite --port 5173 --strictPort >/tmp/vd.log 2>&1 &); sleep 6; curl -s http://localhost:5173/ | grep -o '<title>[^<]*</title>'; pkill -f vite || true"
+
+ORDER=(apt-update git python build-c node node-core npm-native npm-global express vite go rust-apt java ruby-php-perl-lua editors-tools net-tools services gpg-ssh-keys sudo-users claude rustup bun uv nvm deno pip-heavy)
 [ $# -gt 0 ] && ORDER=("$@")
 
 pass=0; fail=0

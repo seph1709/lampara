@@ -41,6 +41,23 @@ Two patterns have hidden most bugs:
 - **`/dev/log`.** There is no syslog socket, and `logger` prints "send message failed"
   (harmless).
 
+## The app in the background
+
+Android freezes the processes of background apps (cached app freezer) and, from Android 12,
+kills child processes beyond a limit (phantom process killer). A long `apt`/`npm install` or
+build stopped when the user switched apps, and downloads broke ("Software caused connection
+abort"). `SessionService` is a foreground service (special use: terminal), with an ongoing
+notification and a partial wake lock, started with the shell. It keeps the app's processes
+running.
+
+Not covered by an app:
+
+- **The phantom process limit on Android 12–13.** Turned off with
+  `adb shell device_config put activity_manager max_phantom_processes 2147483647`. On Android
+  14+, Developer options has "Disable child process restrictions".
+- **Vendor battery managers** (Huawei, Xiaomi, Samsung). Allow Lampara to run in the
+  background in the phone's battery settings.
+
 ## Known side effects still open
 
 - **Shared content.** A copied hard link doesn't share later writes with its original
