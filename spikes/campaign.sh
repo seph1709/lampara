@@ -19,15 +19,21 @@ L="$ROOT/target/x86_64-unknown-linux-gnu/release/gloader"
 AL="$ROOT/target/android_like"
 
 (cd "$ROOT" && cargo build -q -p loader --target x86_64-unknown-linux-gnu --release) || exit 1
-# A private copy, so rebuilding the loader during a run cannot change it under running cases.
-cp "$L" "$WORK/gloader" 2>/dev/null || { mkdir -p "$WORK" && cp "$L" "$WORK/gloader"; }
-L="$WORK/gloader"
+# A private copy per run, so rebuilding the loader during a run cannot change it under running
+# cases. A new name each run: a leftover process from an earlier run keeps its copy busy, and
+# overwriting it failed silently, so a run used an old loader.
+mkdir -p "$WORK"
+rm -f "$WORK"/gloader.* 2>/dev/null
+COPY="$WORK/gloader.$$"
+cp "$L" "$COPY" || exit 1
+L="$COPY"
 cc -O2 -o "$AL" "$ROOT/spikes/platform-filter/android_like.c" || exit 1
 mkdir -p "$LOGS"
 [ "${FRESH:-0}" = 1 ] && rm -rf "$RFS"
 if [ ! -e "$RFS/.campaign-base" ]; then
   rm -rf "$RFS" && cp -a "$ROOT/spikes/fixtures/rootfs-amd64" "$RFS" || exit 1
   printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > "$RFS/etc/resolv.conf"
+  printf '127.0.0.1 localhost\n::1 localhost ip6-localhost\n' > "$RFS/etc/hosts"   # as the app writes it
   touch "$RFS/.campaign-base"
 fi
 
@@ -51,7 +57,7 @@ CASE[java]="$(apt_install openjdk-17-jdk-headless) cd /tmp; printf 'public class
 CASE[ruby-php-perl-lua]="$(apt_install ruby php-cli perl lua5.4) ruby -e 'puts [1,2].sum'; php -r 'echo json_encode([1,2]), PHP_EOL;'; perl -MJSON::PP -e 'print encode_json([1]), \"\n\"'; lua5.4 -e 'print(1+1)'"
 CASE[editors-tools]="$(apt_install vim nano less file tree jq sqlite3 zip unzip xz-utils bzip2 wget rsync) echo '{\"a\":1}' | jq .a; sqlite3 /tmp/t.db 'create table t(x); insert into t values(1); select count(*) from t;'; cd /tmp; zip -q z.zip a.c 2>/dev/null || echo x > a.c && zip -q z.zip a.c; unzip -l z.zip >/dev/null; file /bin/ls | grep -q ELF; vim -es -c 'q' ; rsync -a /etc/hostname /tmp/h2; echo ok"
 CASE[net-tools]="$(apt_install iproute2 iputils-ping dnsutils openssh-client netcat-openbsd) dig +short example.com | head -1; ip -br addr | head -3 || true; ssh -V; ping -c1 -W3 1.1.1.1 >/dev/null && echo ping-ok || echo ping-refused"
-CASE[services]="$(apt_install nginx-light redis-server) (redis-server --port 6390 --daemonize yes) && sleep 1 && redis-cli -p 6390 ping; nginx -t 2>&1 | tail -1"
+CASE[services]="$(apt_install nginx-light redis-server curl) (redis-server --port 6390 --daemonize yes) && sleep 1 && redis-cli -p 6390 ping; redis-cli -p 6390 shutdown nosave >/dev/null 2>&1 || true; nginx -t 2>&1 | tail -1; nginx; sleep 1; curl -s http://localhost/ | grep -o '<title>[^<]*</title>'; nginx -s stop"
 CASE[gpg-ssh-keys]="$(apt_install gnupg openssh-client) mkdir -p ~/.ssh; rm -f ~/.ssh/id_t; ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/id_t; ssh-keygen -l -f ~/.ssh/id_t.pub; gpg --batch --passphrase '' --quick-gen-key t@t default default never 2>/dev/null; gpg --list-keys t@t | grep -q t@t; echo ok"
 CASE[sudo-users]="$(apt_install sudo) useradd -m dev 2>/dev/null || true; echo 'dev ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/dev; sudo -u dev whoami; su - dev -c 'id -un'; sudo -u dev sudo whoami"
 CASE[claude]='curl -fsSL https://claude.ai/install.sh | bash >/tmp/c.log 2>&1 || { tail /tmp/c.log; exit 1; }; claude --version'
@@ -86,12 +92,28 @@ JS
 node core.mjs
 NODE
 )
-CASE[npm-native]="$(apt_install build-essential python3 nodejs npm) rm -rf /tmp/nn && mkdir /tmp/nn && cd /tmp/nn && npm init -y >/dev/null && npm install --no-audit --no-fund --build-from-source better-sqlite3 bcrypt >/tmp/nn.log 2>&1 || { tail -25 /tmp/nn.log; exit 1; }; node -e 'const D=require(\"better-sqlite3\"); const d=new D(\":memory:\"); d.exec(\"create table t(x)\"); d.prepare(\"insert into t values(?)\").run(5); const b=require(\"bcrypt\"); console.log(\"sqlite:\"+d.prepare(\"select x from t\").get().x, \"bcrypt:\"+b.compareSync(\"pw\", b.hashSync(\"pw\", 4)))'"
+CASE[npm-native]="$(apt_install build-essential python3 nodejs npm) rm -rf /tmp/nn && mkdir /tmp/nn && cd /tmp/nn && npm init -y >/dev/null && npm install --no-audit --no-fund --build-from-source better-sqlite3@11 bcrypt@5 >/tmp/nn.log 2>&1 || { tail -25 /tmp/nn.log; exit 1; }; node -e 'const D=require(\"better-sqlite3\"); const d=new D(\":memory:\"); d.exec(\"create table t(x)\"); d.prepare(\"insert into t values(?)\").run(5); const b=require(\"bcrypt\"); console.log(\"sqlite:\"+d.prepare(\"select x from t\").get().x, \"bcrypt:\"+b.compareSync(\"pw\", b.hashSync(\"pw\", 4)))'"
+CASE[node-gyp]=$(cat <<'GYP'
+rm -rf /tmp/addon && mkdir -p /tmp/addon && cd /tmp/addon
+cat > binding.gyp <<'G'
+{ "targets": [ { "target_name": "hello", "sources": [ "hello.cc" ] } ] }
+G
+cat > hello.cc <<'C'
+#include <node_api.h>
+static napi_value Hello(napi_env env, napi_callback_info info) { napi_value s; napi_create_string_utf8(env, "addon-ok", NAPI_AUTO_LENGTH, &s); return s; }
+static napi_value Init(napi_env env, napi_value exports) { napi_value f; napi_create_function(env, "hello", NAPI_AUTO_LENGTH, Hello, NULL, &f); napi_set_named_property(env, exports, "hello", f); return exports; }
+NAPI_MODULE(NODE_GYP_MODULE_NAME, Init)
+C
+# node-gyp 11+ needs Node 20+; Ubuntu 24.04 ships 18
+npx --yes node-gyp@10 rebuild >/tmp/gyp.log 2>&1 || { tail -20 /tmp/gyp.log; exit 1; }
+node -e 'console.log(require("./build/Release/hello.node").hello())'
+GYP
+)
 CASE[npm-global]="npm install -g --no-audit --no-fund typescript >/tmp/ng.log 2>&1 || { tail -15 /tmp/ng.log; exit 1; }; tsc --version; cd /tmp && echo 'const n: number = 4; console.log(n * 2)' > t.ts && tsc t.ts && node t.js; npx --yes cowsay npx-ok | tail -2 | head -1"
-CASE[express]="rm -rf /tmp/ex && mkdir /tmp/ex && cd /tmp/ex && npm init -y >/dev/null && npm install --no-audit --no-fund express >/tmp/ex.log 2>&1 || { tail /tmp/ex.log; exit 1; }; (node -e 'require(\"express\")().get(\"/\",(q,s)=>s.send(\"express-ok\")).listen(3000)' &) ; sleep 2; curl -s http://localhost:3000/; echo; pkill -f 'listen(3000)' || true"
-CASE[vite]="rm -rf /tmp/vt && cd /tmp && npm create --yes vite@5 vt -- --template vanilla >/tmp/vt.log 2>&1 && cd vt && npm install --no-audit --no-fund >>/tmp/vt.log 2>&1 && npx vite build >>/tmp/vt.log 2>&1 || { tail -25 /tmp/vt.log; exit 1; }; ls dist/index.html; (npx vite --port 5173 --strictPort >/tmp/vd.log 2>&1 &); sleep 6; curl -s http://localhost:5173/ | grep -o '<title>[^<]*</title>'; pkill -f vite || true"
+CASE[express]="rm -rf /tmp/ex && mkdir /tmp/ex && cd /tmp/ex && npm init -y >/dev/null && npm install --no-audit --no-fund express >/tmp/ex.log 2>&1 || { tail /tmp/ex.log; exit 1; }; node -e 'require(\"express\")().get(\"/\",(q,s)=>s.send(\"express-ok\")).listen(3000)' & srv=\$!; sleep 2; curl -s http://localhost:3000/; echo; kill \$srv"
+CASE[vite]="rm -rf /tmp/vt && cd /tmp && npm create --yes vite@5 vt -- --template vanilla >/tmp/vt.log 2>&1 && cd vt && npm install --no-audit --no-fund >>/tmp/vt.log 2>&1 && npx vite build >>/tmp/vt.log 2>&1 || { tail -25 /tmp/vt.log; exit 1; }; ls dist/index.html; npx vite --port 5173 --strictPort >/tmp/vd.log 2>&1 & srv=\$!; sleep 6; curl -s http://localhost:5173/ | grep -o '<title>[^<]*</title>' || { tail /tmp/vd.log; kill \$srv; exit 1; }; kill \$srv"
 
-ORDER=(apt-update git python build-c node node-core npm-native npm-global express vite go rust-apt java ruby-php-perl-lua editors-tools net-tools services gpg-ssh-keys sudo-users claude rustup bun uv nvm deno pip-heavy)
+ORDER=(apt-update git python build-c node node-core npm-native node-gyp npm-global express vite go rust-apt java ruby-php-perl-lua editors-tools net-tools services gpg-ssh-keys sudo-users claude rustup bun uv nvm deno pip-heavy)
 [ $# -gt 0 ] && ORDER=("$@")
 
 pass=0; fail=0
