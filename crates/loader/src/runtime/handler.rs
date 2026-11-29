@@ -1308,10 +1308,114 @@ unsafe fn inotify_add_watch(a: [usize; 6]) -> isize {
 
 /// `bind`/`connect` on a Unix socket with an absolute path: the socket file lives in the
 /// rootfs. Abstract sockets (leading NUL), relative paths and other families pass through.
+/// Ports below 1024 are privileged, and Android never lets apps use them: nginx and Apache on
+/// 80, sshd on 22 failed with EACCES although the guest is root. A refused bind moves to the
+/// port plus 8000 (80 -> 8080, 443 -> 8443, 22 -> 8022), with a notice on stderr. A TCP
+/// connect to such a port on this machine, where nothing listens, goes to the moved port, so
+/// `curl localhost` reaches nginx.
+const PORT_SHIFT: u16 = 8000;
+
+/// AF_INET / AF_INET6 address: (port offset, port, is loopback).
+fn inet_port(raw: &[u8]) -> Option<(u16, bool)> {
+    const AF_INET: u16 = 2;
+    const AF_INET6: u16 = 10;
+    let family = u16::from_ne_bytes([raw[0], raw[1]]);
+    let port = u16::from_be_bytes([raw[2], raw[3]]);
+    match family {
+        AF_INET if raw.len() >= 16 => Some((port, raw[4] == 127)),
+        AF_INET6 if raw.len() >= 28 => {
+            let a = &raw[8..24];
+            let v6_loop = a[..15].iter().all(|&b| b == 0) && a[15] == 1;
+            let mapped_loop = a[..10].iter().all(|&b| b == 0) && a[10] == 0xff && a[11] == 0xff && a[12] == 127;
+            Some((port, v6_loop || mapped_loop))
+        }
+        _ => None,
+    }
+}
+
+/// The address with its port replaced, in `out` (at most 128 bytes, a sockaddr_storage).
+fn with_port<'a>(raw: &[u8], port: u16, out: &'a mut [u8; 128]) -> &'a [u8] {
+    let n = raw.len().min(128);
+    out[..n].copy_from_slice(&raw[..n]);
+    out[2..4].copy_from_slice(&port.to_be_bytes());
+    &out[..n]
+}
+
+fn privileged_port(number: usize, a: [usize; 6], raw: &[u8], port: u16, loopback: bool) -> isize {
+    let shifted = port + PORT_SHIFT;
+    let mut buf = [0u8; 128];
+    if number == nr::BIND {
+        let r = pass(number, a);
+        if r != err(Errno::EACCES) {
+            return r;
+        }
+        let moved = with_port(raw, shifted, &mut buf);
+        let r2 = sys6(nr::BIND, [a[0], moved.as_ptr() as usize, moved.len(), 0, 0, 0]);
+        if r2 == 0 {
+            let mut msg = [0u8; 96];
+            let mut n = 0;
+            for part in [&b"lampara: port "[..], u16_dec(port, &mut [0u8; 5]), b" is reserved on Android; listening on ", u16_dec(shifted, &mut [0u8; 5]), b"\n"] {
+                msg[n..n + part.len()].copy_from_slice(part);
+                n += part.len();
+            }
+            let _ = sys::write_all(2, &msg[..n]);
+            return 0;
+        }
+        return r;
+    }
+    // connect: only TCP to this machine, and only when nothing listens on the port itself.
+    const SOL_SOCKET: usize = 1;
+    const SO_TYPE: usize = 3;
+    const SOCK_STREAM: u32 = 1;
+    let mut ty = 0u32;
+    let mut tl = 4u32;
+    let _ = sys6(nr::GETSOCKOPT, [a[0], SOL_SOCKET, SO_TYPE, &mut ty as *mut u32 as usize, &mut tl as *mut u32 as usize, 0]);
+    if !loopback || ty != SOCK_STREAM {
+        return pass(number, a);
+    }
+    let family = u16::from_ne_bytes([raw[0], raw[1]]) as usize;
+    const SOCK_CLOEXEC: usize = 0o2_000_000;
+    let probe = sys6(nr::SOCKET, [family, SOCK_STREAM as usize | SOCK_CLOEXEC, 0, 0, 0, 0]);
+    let mut target = a;
+    if probe >= 0 {
+        let refused = sys6(nr::CONNECT, [probe as usize, a[1], a[2], 0, 0, 0]) == err(Errno::ECONNREFUSED);
+        let _ = sys::close(probe as i32);
+        if refused {
+            let moved = with_port(raw, shifted, &mut buf);
+            target = [a[0], moved.as_ptr() as usize, moved.len(), 0, 0, 0];
+            return sys6(nr::CONNECT, target);
+        }
+    }
+    pass(number, target)
+}
+
+fn u16_dec(mut v: u16, buf: &mut [u8; 5]) -> &[u8] {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    &buf[i..]
+}
+
 unsafe fn unix_address(number: usize, a: [usize; 6]) -> isize {
     const AF_UNIX: u16 = 1;
     const SUN_PATH: usize = 108;
     let (addr, len) = (a[1], a[2]);
+    if addr != 0 && (16..=128).contains(&len) {
+        // SAFETY: the guest passed a sockaddr of `len` bytes.
+        let raw = unsafe { core::slice::from_raw_parts(addr as *const u8, len) };
+        if let Some((port, loopback)) = inet_port(raw) {
+            if port != 0 && port < 1024 && port as u32 + PORT_SHIFT as u32 <= 65535 {
+                return privileged_port(number, a, raw, port, loopback);
+            }
+            return pass(number, a);
+        }
+    }
     if addr == 0 || !(3..=2 + SUN_PATH).contains(&len) {
         return pass(number, a);
     }
@@ -1868,7 +1972,21 @@ unsafe fn exec(path_ptr: usize, how: Named, argv_ptr: usize, envp: usize, ctx: *
         }
     };
     let hex = format_hex(c.trampoline, &mut s.hex).as_ptr() as usize;
-    let ids = identity::encode(&mut s.ids).as_ptr() as usize;
+    // Set-user-ID: the program's file mode (the interpreter's bit does not count for scripts,
+    // as in Linux, which ignores setuid on scripts).
+    let setuid = !script && {
+        let mut st = [0u8; 256];
+        let fd = open_in_root(c.root_fd, s.program.as_cstr(), O_PATH | O_CLOEXEC, 0);
+        match fd {
+            Ok(fd) => {
+                let ok = sys6(nr::NEWFSTATAT, [fd as usize, EMPTY.as_ptr() as usize, st.as_mut_ptr() as usize, AT_EMPTY_PATH as usize, 0, 0]) == 0;
+                let _ = sys::close(fd);
+                ok && stat_mode(&st) & 0o4000 != 0
+            }
+            Err(_) => false,
+        }
+    };
+    let ids = identity::encode_exec(&mut s.ids, setuid).as_ptr() as usize;
 
     let out = (block + scratch) as *mut usize;
     let mut i = 0;
