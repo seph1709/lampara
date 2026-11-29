@@ -1391,11 +1391,14 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
     void showDistros(boolean firstRun) {
         String arch = Distro.deviceArch(Build.SUPPORTED_ABIS[0]);
         java.util.List<Distro> list = Distro.available(arch);
-        CharSequence[] items = new CharSequence[list.size()];
-        for (int i = 0; i < items.length; i++) {
+        CharSequence[] items = new CharSequence[list.size() + (firstRun ? 0 : 1)];
+        refreshSizes(list);
+        for (int i = 0; i < list.size(); i++) {
             Distro d = list.get(i);
             boolean inUse = d == distro && installed(d) && session != null && session.running();
-            String state = inUse ? "In use" : installed(d) ? "Installed" : d.size + " download";
+            String size = sizeText(d);
+            String state = (inUse ? "In use" : installed(d) ? "Installed" : d.size + " download")
+                    + (installed(d) && !size.isEmpty() ? " \u00b7 " + size : "");
             int stateColor = inUse ? Theme.CODE_SYSTEM_LIGHT : installed(d) ? Theme.INK : Theme.DIM;
             // Name first and strongest; its state in its own colour; what it is, smaller.
             android.text.SpannableStringBuilder b = new android.text.SpannableStringBuilder();
@@ -1409,9 +1412,13 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
             b.setSpan(new android.text.style.RelativeSizeSpan(0.85f), from, b.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
             items[i] = b;
         }
+        if (!firstRun) items[list.size()] = "Restore from a backup\u2026";
         android.app.AlertDialog.Builder b = new android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                 .setTitle(firstRun ? "Choose a Linux distribution" : "Distributions")
-                .setItems(items, (dlg, which) -> chooseDistro(list.get(which)));
+                .setItems(items, (dlg, which) -> {
+                    if (which == list.size()) pickBackup();
+                    else chooseDistro(list.get(which));
+                });
         if (!firstRun) b.setNegativeButton(android.R.string.cancel, null);
         android.app.AlertDialog dialog = b.create();
         dialog.setCancelable(!firstRun);
@@ -1428,19 +1435,266 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
             new Thread(() -> install(d), "install").start();
             return;
         }
-        if (d == distro && session != null && session.running()) return;
-        if (d == distro) {
-            switchTo(d);
-            return;
-        }
+        boolean shown = d == distro;
+        String[] options = shown
+                ? new String[] {"Back up to Downloads"}
+                : new String[] {"Switch to " + d.name, "Back up to Downloads", "Remove " + d.name + " and all its files"};
         new android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle(d.name)
-                .setItems(new String[] {"Switch to " + d.name, "Remove " + d.name + " and all its files"}, (dlg, which) -> {
-                    if (which == 0) switchTo(d);
+                .setTitle(d.name + (sizeText(d).isEmpty() ? "" : "  \u00b7  " + sizeText(d)))
+                .setItems(options, (dlg, which) -> {
+                    String o = options[which];
+                    if (o.startsWith("Switch")) switchTo(d);
+                    else if (o.startsWith("Back up")) new Thread(() -> backup(d), "backup").start();
                     else confirmRemove(d);
                 })
                 .setNegativeButton(android.R.string.cancel, null)
                 .show();
+    }
+
+    // ------------------------------------------------------------------ sizes, backup, restore
+
+    /** Each installed distribution's size on disk, measured in the background (shown next time). */
+    private final java.util.Map<String, Long> sizes = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private String sizeText(Distro d) {
+        Long n = sizes.get(d.id);
+        if (n == null) {
+            long saved = getSharedPreferences(PREFS, MODE_PRIVATE).getLong("size_" + d.id, -1);
+            if (saved < 0) return "";
+            n = saved;
+        }
+        return bytes(n);
+    }
+
+    static String bytes(long n) {
+        if (n < 1024L * 1024) return Math.max(1, n / 1024) + " KB";
+        if (n < 1024L * 1024 * 1024) return n / (1024 * 1024) + " MB";
+        return String.format(java.util.Locale.ROOT, "%.1f GB", n / (1024.0 * 1024 * 1024));
+    }
+
+    private void refreshSizes(java.util.List<Distro> list) {
+        new Thread(() -> {
+            for (Distro d : list) {
+                if (!installed(d)) continue;
+                long n = treeSize(rootfs(d).toPath());
+                sizes.put(d.id, n);
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit().putLong("size_" + d.id, n).apply();
+            }
+        }, "sizes").start();
+    }
+
+    /** Bytes in a tree, not following links (a distribution's absolute links point at Android's /). */
+    static long treeSize(Path root) {
+        long[] total = {0};
+        try {
+            Files.walkFileTree(root, new java.nio.file.SimpleFileVisitor<Path>() {
+                @Override
+                public java.nio.file.FileVisitResult visitFile(Path f, java.nio.file.attribute.BasicFileAttributes a) {
+                    if (a.isRegularFile()) total[0] += a.size();
+                    return java.nio.file.FileVisitResult.CONTINUE;
+                }
+
+                @Override
+                public java.nio.file.FileVisitResult visitFileFailed(Path f, IOException e) {
+                    return java.nio.file.FileVisitResult.CONTINUE; // unreadable: skipped
+                }
+            });
+        } catch (IOException ignored) {
+            // partial total is still useful
+        }
+        return total[0];
+    }
+
+    /** Names at the top of a rootfs that a backup leaves out: the phone's trees, Lampara's tools. */
+    private static final java.util.Set<String> NOT_BACKED_UP = new java.util.HashSet<>(java.util.Arrays.asList(
+            "dev", "proc", "sys", "storage", "sdcard", ".lampara"));
+    private static final String BACKUP_MARK = ".lampara-backup";
+
+    /**
+     * Packs a distribution into Download/Lampara/lampara-<id>-<date>.tar.gz. busybox tar runs
+     * inside it under the runtime, so links, modes and owners are kept as the distribution sees
+     * them; the phone's trees are left out.
+     */
+    private void backup(Distro d) {
+        File root = rootfs(d);
+        String name = "lampara-" + d.id + "-" + new java.text.SimpleDateFormat("yyyy-MM-dd-HHmm", java.util.Locale.ROOT).format(new java.util.Date()) + ".tar.gz";
+        android.net.Uri uri = null;
+        try {
+            system("Backing up " + d.name + " to Download/Lampara/" + name);
+            write(new File(root, BACKUP_MARK), d.id + "\n");
+            installTools(root);
+            java.util.List<String> argv = new java.util.ArrayList<>(java.util.Arrays.asList(
+                    loader().getAbsolutePath(), "--root", root.getAbsolutePath(), "/.lampara/busybox", "tar", "-czf", "-"));
+            String[] top = root.list();
+            if (top == null) throw new IOException("cannot list " + root);
+            java.util.Arrays.sort(top);
+            for (String t : top) if (!NOT_BACKED_UP.contains(t)) argv.add(t);
+            android.content.ContentValues v = new android.content.ContentValues();
+            v.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, name);
+            v.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "application/gzip");
+            v.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, android.os.Environment.DIRECTORY_DOWNLOADS + "/Lampara");
+            v.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1);
+            uri = getContentResolver().insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+            if (uri == null) throw new IOException("cannot create the file in Downloads");
+            ProcessBuilder pb = new ProcessBuilder(argv).directory(root);
+            File errors = new File(getCacheDir(), "backup-errors.txt");
+            pb.redirectError(errors);
+            Process tar = pb.start();
+            tar.getOutputStream().close();
+            long done = 0, shown = -1;
+            try (InputStream in = tar.getInputStream(); OutputStream out = getContentResolver().openOutputStream(uri)) {
+                if (out == null) throw new IOException("cannot write to Downloads");
+                byte[] buf = new byte[1 << 16];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    out.write(buf, 0, n);
+                    done += n;
+                    if (done >> 20 != shown) {
+                        shown = done >> 20;
+                        setStatus("Backing up\u2026 " + bytes(done));
+                    }
+                }
+            }
+            int code = tar.waitFor();
+            if (code != 0) {
+                String why = errors.isFile() ? new String(Files.readAllBytes(errors.toPath()), StandardCharsets.UTF_8).trim() : "";
+                throw new IOException("tar exited with " + code + (why.isEmpty() ? "" : ": " + why));
+            }
+            v.clear();
+            v.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0);
+            getContentResolver().update(uri, v, null, null);
+            system(d.name + " backed up: Download/Lampara/" + name + " (" + bytes(done) + ")");
+        } catch (Exception e) {
+            if (uri != null) getContentResolver().delete(uri, null, null);
+            system("Backup failed: " + e.getMessage());
+        } finally {
+            new File(root, BACKUP_MARK).delete();
+            runOnUiThread(this::showStatus);
+        }
+    }
+
+    private static final int PICK_BACKUP = 7;
+
+    private void pickBackup() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+                .putExtra(Intent.EXTRA_MIME_TYPES, new String[] {"application/gzip", "application/x-gzip", "application/x-tar", "application/octet-stream"});
+        startActivityForResult(i, PICK_BACKUP);
+    }
+
+    @Override
+    protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request == PICK_BACKUP && result == RESULT_OK && data != null && data.getData() != null) {
+            android.net.Uri uri = data.getData();
+            new Thread(() -> restore(uri), "restore").start();
+        }
+    }
+
+    /**
+     * Unpacks a backup into a fresh folder first (the runtime's tar, as for an install), reads
+     * which distribution it is, and only then puts it in place: a failed or cancelled restore
+     * never touches an installed one. Replacing one asks first.
+     */
+    private void restore(android.net.Uri uri) {
+        File tmp = new File(getFilesDir(), "restore-tmp");
+        try {
+            system("Restoring a backup\u2026");
+            deleteTree(tmp.toPath());
+            File tools = new File(tmp, ".lampara");
+            if (!tools.mkdirs()) throw new IOException("cannot create " + tools);
+            copyAsset("guest/" + Build.SUPPORTED_ABIS[0] + "/busybox", new File(tools, "busybox"));
+            new File(tools, "busybox").setExecutable(true, false);
+            Process tar = new ProcessBuilder(loader().getAbsolutePath(), "--root", tmp.getAbsolutePath(),
+                    "/.lampara/busybox", "tar", "-xzo", "-f", "-", "-C", "/")
+                    .directory(tmp).redirectErrorStream(true).start();
+            Thread pump = new Thread(() -> {
+                try (InputStream in = getContentResolver().openInputStream(uri); OutputStream out = tar.getOutputStream()) {
+                    if (in == null) return;
+                    byte[] buf = new byte[1 << 16];
+                    long done = 0, shown = -1;
+                    int n;
+                    while ((n = in.read(buf)) > 0) {
+                        out.write(buf, 0, n);
+                        done += n;
+                        if (done >> 20 != shown) {
+                            shown = done >> 20;
+                            setStatus("Restoring\u2026 " + bytes(done));
+                        }
+                    }
+                } catch (IOException ignored) {
+                    // tar reports the broken stream
+                }
+            }, "restore-input");
+            pump.start();
+            String out = new String(readAll(tar.getInputStream()), StandardCharsets.UTF_8)
+                    .replaceAll("(?m)^tar: can't create node [^\\n]*\\n?", "");
+            pump.join();
+            int code = tar.waitFor();
+            if (code != 0) throw new IOException("not a Lampara backup, or damaged (tar: " + out.trim() + ")");
+            File mark = new File(tmp, BACKUP_MARK);
+            Distro d = mark.isFile() ? Distro.byId(new String(Files.readAllBytes(mark.toPath()), StandardCharsets.UTF_8).trim()) : null;
+            if (d == null || !new File(tmp, MARKER).isFile()) throw new IOException("not a Lampara backup");
+            mark.delete();
+            chmod(tmp, 0755); // the archive holds the tree's contents, not its top folder's mode
+            runOnUiThread(() -> {
+                if (!installed(d)) {
+                    finishRestore(d, tmp);
+                    return;
+                }
+                new android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                        .setTitle("Replace " + d.name + "?")
+                        .setMessage("The installed " + d.name + " and everything in it is replaced by the backup.")
+                        .setPositiveButton("Replace", (x, y) -> finishRestore(d, tmp))
+                        .setNegativeButton(android.R.string.cancel, (x, y) -> new Thread(() -> {
+                            try {
+                                deleteTree(tmp.toPath());
+                            } catch (IOException ignored) {
+                                // left for the next restore to clear
+                            }
+                        }).start())
+                        .show();
+            });
+        } catch (Exception e) {
+            system("Restore failed: " + e.getMessage());
+            try {
+                deleteTree(tmp.toPath());
+            } catch (IOException ignored) {
+                // left for the next restore to clear
+            }
+        } finally {
+            runOnUiThread(this::showStatus);
+        }
+    }
+
+    /** Puts a restored tree in place (one rename) and switches to it. */
+    private void finishRestore(Distro d, File tmp) {
+        try {
+            File target = rootfs(d);
+            if (d == distro) {
+                TerminalSession old = session;
+                session = newSession();
+                if (old != null) old.close();
+                term.attach(session, this);
+            }
+            File old = new File(getFilesDir(), "restore-old");
+            deleteTree(old.toPath());
+            if (target.exists()) Files.move(target.toPath(), old.toPath());
+            File parent = target.getParentFile();
+            if (parent != null && !parent.isDirectory() && !parent.mkdirs()) throw new IOException("cannot create " + parent);
+            Files.move(tmp.toPath(), target.toPath());
+            new Thread(() -> {
+                try {
+                    deleteTree(old.toPath());
+                } catch (IOException ignored) {
+                    // removed on the next restore
+                }
+            }, "restore-cleanup").start();
+            layout(target);
+            system(d.name + " restored from the backup.");
+            switchTo(d);
+        } catch (IOException e) {
+            system("Restore failed: " + e.getMessage());
+        }
     }
 
     private void switchTo(Distro d) {
