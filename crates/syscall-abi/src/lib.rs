@@ -29,6 +29,7 @@ impl Errno {
     pub const EIO: Errno = Errno(5);
     pub const EBADF: Errno = Errno(9);
     pub const EPROTONOSUPPORT: Errno = Errno(93);
+    pub const ECONNREFUSED: Errno = Errno(111);
     pub const ENOEXEC: Errno = Errno(8);
     pub const ENOMEM: Errno = Errno(12);
     pub const EINVAL: Errno = Errno(22);

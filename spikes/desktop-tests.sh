@@ -27,6 +27,8 @@ cc -O2 -static -o "$RFS/tmp/.t-small" "$ROOT/spikes/regress/small_stack.c" || ex
 cc -O2 -static -o "$RFS/tmp/.t-selfexe" "$ROOT/spikes/regress/self_exe.c" || exit 1
 ln -sfn /tmp/.t-selfexe "$RFS/tmp/.t-selfexe-link"
 mkdir -p "$RFS/dev/shm" && chmod 1777 "$RFS/dev/shm"   # as the app creates it
+cc -O2 -static -o "$RFS/tmp/.t-euid" "$ROOT/spikes/regress/euid.c" || exit 1
+cp "$RFS/tmp/.t-euid" "$RFS/tmp/.t-euid-suid" && chmod 4755 "$RFS/tmp/.t-euid-suid"
 # A directory that exists only in the rootfs, so an untranslated call cannot succeed by
 # finding the same path on the (Ubuntu) host.
 rm -rf "$RFS/.lampara-only" && mkdir -p "$RFS/.lampara-only" && echo x > "$RFS/.lampara-only/f"
@@ -101,6 +103,8 @@ runtime_checks() {
   check "[$mode] /proc/self/exe resolves symlinks (\$ORIGIN: Java, Electron)" 0 "/tmp/.t-selfexe" "${G[@]}" /bin/sh -c 'test "$(/tmp/.t-selfexe-link)" = /tmp/.t-selfexe && echo /tmp/.t-selfexe'
   check "[$mode] groupadd/useradd take /etc lock files (link count of copied links)" 0 "uid=" "${G[@]}" /bin/bash -c 'cp -a /etc/passwd /etc/group /etc/shadow /etc/gshadow /tmp/ 2>/dev/null; groupadd .tgrp$$ && useradd -g .tgrp$$ .tusr$$ && id .tusr$$; r=$?; userdel .tusr$$ 2>/dev/null; groupdel .tgrp$$ 2>/dev/null; exit $r'
   check "[$mode] POSIX shared memory lives in Ubuntu's /dev/shm (Android has none)" 0 "shm-ok" "${G[@]}" /usr/bin/perl -e 'open(my $f, ">", "/dev/shm/.t-shm$$") or die "open: $!"; print $f "x"; close $f; -e "/dev/shm/.t-shm$$" or die; unlink "/dev/shm/.t-shm$$"; print "shm-ok\n"'
+  check "[$mode] set-user-ID programs run as root for any user (sudo, su, passwd)" 0 "65534 65534|65534 0" "${G[@]}" /bin/sh -c 'echo "$(su -s /bin/sh nobody -c /tmp/.t-euid)|$(su -s /bin/sh nobody -c /tmp/.t-euid-suid)"'
+  check "[$mode] privileged ports move up 8000 (listen 80 -> 8080; localhost:80 reaches it)" 0 "hello over port 80" "${G[@]}" /usr/bin/perl -MIO::Socket::INET -e 'my $s = IO::Socket::INET->new(LocalAddr => "127.0.0.1", LocalPort => 80, Listen => 1, ReuseAddr => 1) or die "listen: $!"; if (!fork) { my $c = IO::Socket::INET->new(PeerAddr => "127.0.0.1", PeerPort => 80) or die "connect: $!"; print $c "hello over port 80\n"; exit 0 } my $c = $s->accept; print scalar <$c>; wait'
   check "[$mode] /proc links name guest paths (cwd, fd, exe of a child)" 0 "/etc|/etc/hostname|/usr/bin/sleep" "${G[@]}" /bin/bash -c 'sleep 3 & p=$!; sleep 0.2; cd /etc; exec 7</etc/hostname; echo "$(readlink /proc/self/cwd)|$(readlink /proc/self/fd/7)|$(readlink /proc/$p/exe)"; kill $p'
   check "[$mode] runtime: guest signal handlers work"        0   "got-USR1"          "${G[@]}" /bin/bash -c 'trap "echo got-USR1" USR1; kill -USR1 $$'
   check "[$mode] runtime: guest cannot block SIGSYS"         0   "still-alive"       "${G[@]}" /usr/bin/perl -MPOSIX -e 'sigprocmask(SIG_BLOCK, POSIX::SigSet->new(31)); stat("/etc") or die; print "still-alive\\n"'

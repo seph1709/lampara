@@ -20,6 +20,9 @@ Two patterns have hidden most bugs:
 | Root's permission override | emulated for app-owned files (ADR-0013) |
 | Signal masks lost on sigreturn | the saved mask is edited |
 | `/proc/self/exe` unresolved | resolved like the kernel's |
+| Set-user-ID programs ran as their caller (sudo by a normal user: "no new privileges") | a setuid program's exec gets effective and saved uid 0 (every setuid file Ubuntu ships is root's) |
+| Ownership looked like the viewer's group (sudo: "owned by gid 1000, should be 0") | a root viewer sees the app's files as root:root |
+| Ports below 1024 refused (nginx on 80, sshd on 22) | a refused bind moves to port + 8000 with a notice; a TCP connect to such a local port with no listener goes to the moved port |
 
 ## To confirm on a phone (diagnose.sh probes them)
 
@@ -30,8 +33,9 @@ Two patterns have hidden most bugs:
 
 ## Android limits (not emulated; workarounds)
 
-- **Ports below 1024.** Apps cannot bind them. Servers run on 8080 or 8443, and sshd on 2222
-  (probed as INFO).
+- **Ports below 1024.** Apps can't bind them. Lampara moves them up by 8000 (80 → 8080,
+  443 → 8443, 22 → 8022). Clients outside Ubuntu, such as the phone's browser, use the moved
+  port.
 - **Namespaces and containers.** Unprivileged user namespaces are disabled: no Docker
   daemon, bubblewrap, or Chromium sandbox. Chromium-based tools need `--no-sandbox`.
 - **`/dev/log`.** There is no syslog socket, and `logger` prints "send message failed"

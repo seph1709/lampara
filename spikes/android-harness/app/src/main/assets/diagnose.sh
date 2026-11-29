@@ -62,7 +62,7 @@ try "dpkg database readable" sh -c "dpkg -l coreutils | grep -q '^ii'"
 
 # Information only (not failures): what Android itself allows apps here.
 info() { name="$1"; shift; if "$@" >/tmp/.diag.out 2>&1; then echo "INFO  $name: yes"; else echo "INFO  $name: no ($(head -1 /tmp/.diag.out))"; fi; }
-info "open port 80 (else use 8080; sshd on 2222)" perl -MIO::Socket::INET -e 'IO::Socket::INET->new(LocalPort => 80, Listen => 1, ReuseAddr => 1) or die "$!\n"'
+try "servers on port 80 (moved to 8080 by Lampara)" perl -MIO::Socket::INET -e 'IO::Socket::INET->new(LocalPort => 80, Listen => 1, ReuseAddr => 1) or die "$!\n"'
 info "list /proc/net/dev (netstat, ifconfig)" sh -c 'head -3 /proc/net/dev'
 info "ping (ICMP)" sh -c 'command -v ping >/dev/null || exit 0; ping -c1 -W3 1.1.1.1'
 

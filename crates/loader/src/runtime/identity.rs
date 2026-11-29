@@ -68,7 +68,11 @@ pub fn restore(spec: &[u8]) -> Result<(), Errno> {
 }
 
 /// Writes the ids as `a:b:c:d:e:f` into `buf` (NUL-terminated) for the next loader.
-pub fn encode(buf: &mut [u8; 72]) -> &[u8] {
+/// The ids for the program an exec starts. A set-user-ID program runs with effective and
+/// saved uid root, as the kernel would do for a root-owned setuid file; every setuid program
+/// Ubuntu ships is root-owned (sudo, su, passwd, chsh, newgrp, pkexec). The real uid stays,
+/// so the program knows who called it.
+pub fn encode_exec(buf: &mut [u8; 72], setuid_root: bool) -> &[u8] {
     let mut n = 0;
     for i in 0..6 {
         if i > 0 {
@@ -77,7 +81,7 @@ pub fn encode(buf: &mut [u8; 72]) -> &[u8] {
         }
         let mut digits = [0u8; 10];
         let mut d = 0;
-        let mut v = get(i);
+        let mut v = if setuid_root && (i == UID + E || i == UID + S) { 0 } else { get(i) };
         loop {
             digits[d] = b'0' + (v % 10) as u8;
             d += 1;
@@ -228,9 +232,18 @@ fn host(i: usize, number: usize) -> u32 {
 /// them: Claude Code ("Temp directory /tmp/claude-0 is owned by uid 1000, expected 0"), git
 /// ("dubious ownership"), ssh ("bad owner"). The app's ids are shown as the guest's
 /// filesystem ids; other owners are shown unchanged.
+///
+/// A viewer whose filesystem uid is root sees them as root:root, group included. Package files
+/// are root's on real Ubuntu, and a setuid-root program keeps its caller's group (sudo run by
+/// `dev` refused "/etc/sudoers.d/dev is owned by gid 1000, should be 0").
 pub fn view_owner(uid: u32, gid: u32) -> (u32, u32) {
-    let u = if uid == host(0, syscall_abi::nr::GETUID) { FSUID.load(Ordering::Relaxed) } else { uid };
-    let g = if gid == host(1, syscall_abi::nr::GETGID) { FSGID.load(Ordering::Relaxed) } else { gid };
+    let fsuid = FSUID.load(Ordering::Relaxed);
+    let u = if uid == host(0, syscall_abi::nr::GETUID) { fsuid } else { uid };
+    let g = if gid == host(1, syscall_abi::nr::GETGID) {
+        if fsuid == 0 { 0 } else { FSGID.load(Ordering::Relaxed) }
+    } else {
+        gid
+    };
     (u, g)
 }
 
