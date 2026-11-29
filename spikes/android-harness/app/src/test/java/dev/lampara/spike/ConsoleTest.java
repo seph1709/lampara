@@ -39,6 +39,11 @@ import java.time.Duration;
 @Config(sdk = 34, qualifiers = "w393dp-h852dp-xxhdpi")
 public class ConsoleTest {
 
+    @org.junit.Before
+    public void freshApp() {
+        UbuntuActivity.resetSessions(); // sessions are the process's: none from an earlier test
+    }
+
     private UbuntuActivity launch() throws Exception {
         ActivityController<UbuntuActivity> c = Robolectric.buildActivity(UbuntuActivity.class);
         File root = new File(c.get().getFilesDir(), "ubuntu");
@@ -286,6 +291,27 @@ public class ConsoleTest {
             if (title != null && title.toString().contains("apt install nmap") && title.toString().startsWith("\u2713")) found = true;
         }
         assertTrue("notified: " + all.size() + " notifications", found);
+    }
+
+    @Test
+    public void reopeningFromTheNotificationKeepsTheRunningSession() throws Exception {
+        ActivityController<UbuntuActivity> first = Robolectric.buildActivity(UbuntuActivity.class);
+        File root = new File(first.get().getFilesDir(), "ubuntu");
+        assertTrue(root.mkdirs() || root.isDirectory());
+        new File(root, ".lampara-installed").createNewFile();
+        first.setup().visible();
+        idle();
+        UbuntuActivity a = first.get();
+        feed(a, "\033]133;C;npm install\007downloading packages...\r\n");
+        TerminalSession running = a.session();
+        // In the background Android destroys the screen; the notification opens a new one.
+        first.pause().stop().destroy();
+        ActivityController<UbuntuActivity> again = Robolectric.buildActivity(UbuntuActivity.class);
+        again.setup().visible();
+        idle();
+        UbuntuActivity b = again.get();
+        assertTrue("the same session, not a new one", b.session() == running);
+        assertTrue(b.session().emulator.screenText(), b.session().emulator.screenText().contains("downloading packages"));
     }
 
     @Test

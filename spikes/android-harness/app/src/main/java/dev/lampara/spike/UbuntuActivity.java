@@ -106,6 +106,23 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         installCrashReporter();
         buildUi();
         applySettings();
+        owner = this;
+        if (current != null && tabs.contains(current)) {
+            // Shells from before this screen existed (a notification, a recreated activity):
+            // shown again as they are, not restarted.
+            session = current.session;
+            distro = current.distro;
+            cwd = current.cwd;
+            commandRunning = current.running;
+            strip.state = current.state;
+            term.attach(session, this);
+            whenLaidOut(() -> {
+                showStatus();
+                showTabCount();
+                if (commandRunning && animations()) status.postDelayed(pulse, PULSE_MS);
+            });
+            return;
+        }
         session = newSession();
         term.attach(session, this);
         // After the first layout: text printed before the terminal knows its width went into
@@ -141,10 +158,21 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
 
     @Override
     protected void onDestroy() {
-        for (Tab t : tabs) t.session.close();
-        keepRunning(false);
+        // The shells keep running (SessionService): the next screen adopts them. Only Exit
+        // (menu) ends them.
+        saveCurrent();
+        if (owner == this) owner = null;
         status.removeCallbacks(pulse);
         super.onDestroy();
+    }
+
+    /** Exit (menu): ends every session and the background service, and closes the app. */
+    private void exitApp() {
+        for (Tab t : tabs) t.session.close();
+        tabs.clear();
+        current = null;
+        keepRunning(false);
+        finishAndRemoveTask();
     }
 
     /** For tests and previews. */
@@ -178,8 +206,22 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
 
     private static int tabIds;
 
-    private final java.util.List<Tab> tabs = new java.util.ArrayList<>();
-    private Tab current;
+    // The sessions belong to the app's process, not to this screen: Android recreates the
+    // activity (from a notification, after reclaiming memory in the background) while the
+    // shells keep running under SessionService. A new activity adopts them (owner); session
+    // events always go to the current owner, never to a destroyed screen.
+    private static final java.util.List<Tab> tabs = new java.util.ArrayList<>();
+    private static Tab current;
+    @android.annotation.SuppressLint("StaticFieldLeak") // cleared in onDestroy: never a destroyed screen
+    private static UbuntuActivity owner;
+
+    /** For tests: forget the sessions of an earlier test's app. */
+    static void resetSessions() {
+        for (Tab t : tabs) t.session.close();
+        tabs.clear();
+        current = null;
+        owner = null;
+    }
     private TextView tabCount;
 
     /** A new session for `tab` (or a new tab when null), not started. */
@@ -199,29 +241,45 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
             @Override public void reply(byte[] b) { }
             @Override public void onDirectory(String path) {
                 tab.cwd = path;
-                if (tab == current) setDirectory(path);
+                UbuntuActivity a = owner;
+                if (a != null && tab == current) a.setDirectory(path);
             }
             @Override public void onCommandStart(String command) {
                 tab.command = command;
                 tab.startedAt = android.os.SystemClock.elapsedRealtime();
                 tab.running = true;
                 tab.state = CodeStrip.State.RUNNING;
-                if (tab == current) commandStarted();
-                showTabCount();
+                UbuntuActivity a = owner;
+                if (a == null) return;
+                if (tab == current) a.commandStarted();
+                a.showTabCount();
             }
             @Override public void onCommandDone(int code) {
                 boolean was = tab.running;
                 tab.running = false;
                 if (was) tab.state = code == 0 ? CodeStrip.State.OK : CodeStrip.State.FAILED;
-                if (was) maybeNotifyFinished(tab, code);
-                if (tab == current) commandDone(code);
-                showTabCount();
+                UbuntuActivity a = owner;
+                if (a == null) return;
+                if (was) a.maybeNotifyFinished(tab, code);
+                if (tab == current) a.commandDone(code);
+                a.showTabCount();
             }
-            @Override public void onOpenRequest(String target) { openTarget(target); }
+            @Override public void onOpenRequest(String target) {
+                UbuntuActivity a = owner;
+                if (a != null) a.openTarget(target);
+            }
         }, new TerminalSession.Listener() {
-            @Override public void onScreenChanged() { if (tab == current) term.onScreenChanged(); }
+            @Override public void onScreenChanged() {
+                UbuntuActivity a = owner;
+                if (a != null && tab == current) a.term.onScreenChanged();
+            }
             // A session closed on purpose (switching distribution, restarting) is not news.
-            @Override public void onExit(int code) { if (self[0] == tab.session) tabExited(tab, code); }
+            @Override public void onExit(int code) {
+                UbuntuActivity a = owner;
+                if (self[0] != tab.session) return;
+                if (a != null) a.tabExited(tab, code);
+                else tabs.remove(tab); // no screen: the session just ends
+            }
         });
         self[0].emulator.setOpenToken(openToken);
         tab.session = self[0];
@@ -555,7 +613,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
     }
 
     /** The menu everyone sees. */
-    private static final String[] ACTIONS = {"New session", "Paste", "Clear screen", "Update packages", "Switch distribution…", "Phone storage…", "Settings…", "Restart shell"};
+    private static final String[] ACTIONS = {"New session", "Paste", "Clear screen", "Update packages", "Switch distribution…", "Phone storage…", "Settings…", "Restart shell", "Exit"};
 
     /**
      * Development and debugging, hidden until developer options are on (tap LAMPARA seven
@@ -613,6 +671,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
                     case "Switch distribution…": showDistros(false); break;
                     case "Phone storage…": showStorage(); break;
                     case "Settings…": showSettings(); break;
+                    case "Exit": exitApp(); break;
                     default: restartShell();
                 }
             }
@@ -947,7 +1006,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
      * The secret lampara-open presents to the terminal (TerminalEmulator.onOpenRequest), new
      * each launch: only programs started in these sessions know it.
      */
-    private final String openToken = randomHex(16);
+    private static final String openToken = randomHex(16); // the running shells were given it
 
     private static String randomHex(int bytes) {
         byte[] r = new byte[bytes];
