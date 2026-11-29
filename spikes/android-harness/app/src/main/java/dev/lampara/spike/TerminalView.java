@@ -109,6 +109,11 @@ final class TerminalView extends View {
                     endSelection();
                     return true;
                 }
+                // A program that asked for the mouse (htop, mc, vim with mouse=a, tmux) gets
+                // the tap as a click where the finger was, as a mouse click in a desktop terminal.
+                if (session != null && session.emulator.mouseMode() != 0) {
+                    click(e.getX(), e.getY());
+                }
                 performClick();
                 return true;
             }
@@ -531,6 +536,14 @@ final class TerminalView extends View {
     }
 
     // ---------------------------------------------------------------- clipboard
+
+    /** A left-button press and release at the cell under (x, y), in the program's encoding. */
+    private void click(float x, float y) {
+        TerminalEmulator t = session.emulator;
+        int col = Math.max(0, Math.min(t.cols() - 1, (int) ((x - getPaddingLeft()) / cellW))) + 1;
+        int row = Math.max(0, Math.min(t.rows() - 1, (int) ((y - getPaddingTop()) / cellH))) + 1;
+        session.write(TerminalEmulator.mouseClick(t.mouseSgr(), col, row));
+    }
 
     // ---------------------------------------------------------------- selection
 

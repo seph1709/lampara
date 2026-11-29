@@ -70,4 +70,11 @@ public class SelectionTest {
         assertNull(t.lineAt(first));
         assertEquals("d\ne\nf\ng", t.textBetween(t.firstLine(), 0, t.lastLine() - 1, 9));
     }
+
+    @Test
+    public void aTapIsAClickWhereTheProgramAskedForTheMouse() {
+        assertEquals("\033[<0;5;3M\033[<0;5;3m", TerminalEmulator.mouseClick(true, 5, 3));
+        assertEquals("\033[M" + (char) 32 + (char) 37 + (char) 35 + "\033[M" + (char) 35 + (char) 37 + (char) 35,
+                TerminalEmulator.mouseClick(false, 5, 3));
+    }
 }

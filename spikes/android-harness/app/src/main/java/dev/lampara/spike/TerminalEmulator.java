@@ -173,6 +173,15 @@ final class TerminalEmulator {
     int scrollbackSize() { return onAlt ? 0 : scrollback.size(); }
     long scrolledTotal() { return scrolledTotal; }
 
+    /** xterm's encoding of a left click at 1-based (col, row): SGR (1006), or the classic one. */
+    static String mouseClick(boolean sgr, int col, int row) {
+        if (sgr) return "\033[<0;" + col + ";" + row + "M\033[<0;" + col + ";" + row + "m";
+        // Classic: 32 + button, 32 + col, 32 + row; release is button 3. Cells past 223 cannot
+        // be encoded there, so they are clamped (programs that need more ask for SGR).
+        char c = (char) (32 + Math.min(col, 223)), r = (char) (32 + Math.min(row, 223));
+        return "\033[M" + (char) 32 + c + r + "\033[M" + (char) (32 + 3) + c + r;
+    }
+
     // ---------------------------------------------------------------- selection
 
     /**
