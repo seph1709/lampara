@@ -206,11 +206,26 @@ enum Cond {
     IsRootFd(u32),
     /// The argument equals a constant.
     Eq(u32, u32),
+    /// The argument is in [lo, hi).
+    Range(u32, u32, u32),
 }
+
+impl Cond {
+    fn len(self) -> usize {
+        match self {
+            Cond::Range(..) => 4,
+            _ => 3,
+        }
+    }
+}
+
+/// Descriptors of emulated netlink route sockets (netlink.rs): their sends and receives trap.
+pub const NETLINK_FD_LO: u32 = 800;
+pub const NETLINK_FD_HI: u32 = 816;
 
 const AF_NETLINK: u32 = 16;
 const SO_PEERCRED: u32 = 17;
-const MAX_CONDITIONAL: usize = 8;
+const MAX_CONDITIONAL: usize = 16;
 
 #[cfg(target_arch = "x86_64")]
 const CONDITIONAL: &[(usize, Cond)] = &[
@@ -221,6 +236,13 @@ const CONDITIONAL: &[(usize, Cond)] = &[
     (nr::SOCKET, Cond::Eq(0, AF_NETLINK)),
     // A Unix socket peer's credentials: shown with the guest's identity (handler).
     (nr::GETSOCKOPT, Cond::Eq(2, SO_PEERCRED)),
+    // Emulated netlink route sockets (Android 11+ refuses parts of netlink to apps).
+    (nr::SENDTO, Cond::Range(0, NETLINK_FD_LO, NETLINK_FD_HI)),
+    (nr::SENDMSG, Cond::Range(0, NETLINK_FD_LO, NETLINK_FD_HI)),
+    (nr::RECVFROM, Cond::Range(0, NETLINK_FD_LO, NETLINK_FD_HI)),
+    (nr::RECVMSG, Cond::Range(0, NETLINK_FD_LO, NETLINK_FD_HI)),
+    (nr::WRITE, Cond::Range(0, NETLINK_FD_LO, NETLINK_FD_HI)),
+    (nr::READ, Cond::Range(0, NETLINK_FD_LO, NETLINK_FD_HI)),
 ];
 #[cfg(target_arch = "aarch64")]
 const CONDITIONAL: &[(usize, Cond)] = &[
@@ -228,10 +250,17 @@ const CONDITIONAL: &[(usize, Cond)] = &[
     (nr::DUP3, Cond::IsRootFd(1)),
     (nr::SOCKET, Cond::Eq(0, AF_NETLINK)),
     (nr::GETSOCKOPT, Cond::Eq(2, SO_PEERCRED)),
+    (nr::SENDTO, Cond::Range(0, NETLINK_FD_LO, NETLINK_FD_HI)),
+    (nr::SENDMSG, Cond::Range(0, NETLINK_FD_LO, NETLINK_FD_HI)),
+    (nr::RECVFROM, Cond::Range(0, NETLINK_FD_LO, NETLINK_FD_HI)),
+    (nr::RECVMSG, Cond::Range(0, NETLINK_FD_LO, NETLINK_FD_HI)),
+    (nr::WRITE, Cond::Range(0, NETLINK_FD_LO, NETLINK_FD_HI)),
+    (nr::READ, Cond::Range(0, NETLINK_FD_LO, NETLINK_FD_HI)),
 ];
 
 const MAX_TRAPPED: usize = 160;
-const PROG_LEN: usize = 4 + MAX_TRAPPED + 3 * MAX_CONDITIONAL + 1 + 7;
+const PROG_LEN: usize = 4 + MAX_TRAPPED + 4 * MAX_CONDITIONAL + 1 + 7;
+const JGE_K: u16 = 0x35;
 
 // struct seccomp_data: args[i] at 16 + 8 * i; the low 32 bits first (little endian).
 const fn arg_lo(i: u32) -> u32 {
@@ -261,10 +290,10 @@ pub fn install(trampoline: usize, root_fd: usize) -> Result<(), Errno> {
     push(stmt(LD_W_ABS, OFF_NR));
     // Layout after the number is loaded:
     //   n unconditional compares   (match: jump to IP)
-    //   c conditional rules, 3 instructions each: JEQ nr; LD arg; JEQ root -> IP / ALLOW
+    //   c conditional rules:  JEQ nr; LD arg; test(s) -> IP / ALLOW   (3 or 4 instructions)
     //   ALLOW
     //   IP check
-    let cond_len = 3 * c;
+    let cond_len: usize = CONDITIONAL.iter().map(|&(_, c)| c.len()).sum();
     for (j, &number) in TRAPPED.iter().chain(TRAPPED_COMMON).enumerate() {
         // A match jumps over the remaining compares, the conditional rules and the ALLOW.
         let to_ip = (n - j - 1) + cond_len + 1;
@@ -274,17 +303,24 @@ pub fn install(trampoline: usize, root_fd: usize) -> Result<(), Errno> {
         push(jump(JEQ_K, number as u32, to_ip as u8, 0));
     }
     for (k, &(number, cond)) in CONDITIONAL.iter().enumerate() {
-        let after = 3 * (c - k - 1); // instructions in the later rules
-        // Not this number: skip this rule's other two instructions.
-        push(jump(JEQ_K, number as u32, 0, 2));
-        let (arg, value) = match cond {
-            Cond::IsRootFd(arg) => (arg, root_fd as u32),
-            Cond::Eq(arg, value) => (arg, value),
-        };
-        push(stmt(LD_W_ABS, arg_lo(arg)));
-        // A match: to the IP check (past the later rules and ALLOW); else ALLOW. Rules after
-        // a match never run, since every rule's number is different.
-        push(jump(JEQ_K, value, (after + 1) as u8, after as u8));
+        // Instructions in the later rules (a match skips them; rules have distinct numbers).
+        let after: usize = CONDITIONAL[k + 1..].iter().map(|&(_, c)| c.len()).sum();
+        // Not this number: skip the rest of this rule.
+        push(jump(JEQ_K, number as u32, 0, (cond.len() - 1) as u8));
+        match cond {
+            Cond::IsRootFd(arg) | Cond::Eq(arg, _) => {
+                let value = if let Cond::Eq(_, v) = cond { v } else { root_fd as u32 };
+                push(stmt(LD_W_ABS, arg_lo(arg)));
+                push(jump(JEQ_K, value, (after + 1) as u8, after as u8));
+            }
+            Cond::Range(arg, lo, hi) => {
+                push(stmt(LD_W_ABS, arg_lo(arg)));
+                // Below lo: ALLOW (past the next instruction and the later rules).
+                push(jump(JGE_K, lo, 0, (after + 1) as u8));
+                // At or above hi: ALLOW; else the IP check.
+                push(jump(JGE_K, hi, after as u8, (after + 1) as u8));
+            }
+        }
     }
     push(stmt(RET_K, RET_ALLOW));
     // IP check: allowed only when the call comes from the trampoline page.

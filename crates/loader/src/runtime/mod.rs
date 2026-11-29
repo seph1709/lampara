@@ -16,6 +16,7 @@ mod arch;
 mod filter;
 mod handler;
 pub mod identity;
+mod netlink;
 mod path;
 mod stacks;
 pub mod procfs;
@@ -119,6 +120,11 @@ fn new_trampoline(random: u64, page: usize) -> Result<usize, Errno> {
 }
 
 static DEBUG: AtomicBool = AtomicBool::new(false);
+
+/// Testing: netlink as on Android 11+ (`LAMPARA_NETLINK_LIKE_ANDROID=1`).
+pub fn netlink_like_android(on: bool) {
+    netlink::set_like_android(on);
+}
 
 /// Reports platform-blocked syscalls on stderr (`LAMPARA_DEBUG=1`).
 pub fn set_debug(on: bool) {

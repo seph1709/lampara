@@ -295,6 +295,8 @@ unsafe fn dispatch(number: usize, a: [usize; 6], ctx: *mut u8) -> isize {
             // by a kernel without io_uring; libuv, liburing users and others fall back.
             unified::IO_URING_SETUP => err(Errno::ENOSYS),
             nr::GETSOCKOPT => peer_credentials(a),
+            nr::SENDTO | nr::SENDMSG | nr::WRITE => super::netlink::send(number, a).unwrap_or_else(|| pass(number, a)),
+            nr::RECVFROM | nr::RECVMSG | nr::READ => super::netlink::recv(number, a).unwrap_or_else(|| pass(number, a)),
             nr::FSTAT => {
                 let r = pass(nr::FSTAT, a);
                 if r == 0 {
@@ -964,7 +966,7 @@ fn netlink_socket(a: [usize; 6]) -> isize {
     if a[2] as u32 as usize == NETLINK_AUDIT {
         return err(Errno::EPROTONOSUPPORT);
     }
-    pass(nr::SOCKET, a)
+    super::netlink::socket(a) // route sockets get Android 11+'s refusals answered (netlink.rs)
 }
 
 /// `getsockopt(SO_PEERCRED)` (the filter traps no other option): a Unix socket peer's
@@ -1391,7 +1393,21 @@ fn privileged_port(number: usize, a: [usize; 6], raw: &[u8], port: u16, loopback
             let _ = sys::write_all(2, &msg[..n]);
             return 0;
         }
-        return r;
+        // The moved port failed too: say why, and return that error (not the original EACCES,
+        // which hid it: "Permission denied" when another app already had 8080).
+        let why: &[u8] = match r2 {
+            r if r == err(Errno::EADDRINUSE) => b" is in use by another program",
+            r if r == err(Errno::EACCES) => b" was refused too",
+            _ => b" failed",
+        };
+        let mut msg = [0u8; 128];
+        let mut n = 0;
+        for part in [&b"lampara: port "[..], u16_dec(port, &mut [0u8; 5]), b" is reserved on Android; port ", u16_dec(shifted, &mut [0u8; 5]), why, b"\n"] {
+            msg[n..n + part.len()].copy_from_slice(part);
+            n += part.len();
+        }
+        let _ = sys::write_all(2, &msg[..n]);
+        return r2;
     }
     // connect: only TCP to this machine, and only when nothing listens on the port itself.
     const SOL_SOCKET: usize = 1;
@@ -1436,6 +1452,16 @@ unsafe fn unix_address(number: usize, a: [usize; 6]) -> isize {
     const AF_UNIX: u16 = 1;
     const SUN_PATH: usize = 108;
     let (addr, len) = (a[1], a[2]);
+    if addr != 0 && len >= 2 {
+        const AF_NETLINK: u16 = 16;
+        // SAFETY: the guest passed a sockaddr of at least 2 bytes.
+        let family = unsafe { (addr as *const u16).read_unaligned() };
+        if family == AF_NETLINK && number == nr::BIND {
+            if let Some(r) = super::netlink::bind(a) {
+                return r;
+            }
+        }
+    }
     if addr != 0 && (16..=128).contains(&len) {
         // SAFETY: the guest passed a sockaddr of `len` bytes.
         let raw = unsafe { core::slice::from_raw_parts(addr as *const u8, len) };
