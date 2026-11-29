@@ -101,6 +101,7 @@ runtime_checks() {
   check "[$mode] exec from a posix_spawn child's 32 KiB stack, as glibc gives (make, build tools)" 0 "spawned" "${G[@]}" /bin/sh -c '/tmp/.t-spawn 32 /bin/echo spawned'
   check "[$mode] exec of a #! script through a symlinked interpreter path" 0 "script-ok" "${G[@]}" /bin/bash -c 'printf "#!/usr/bin/env sh\necho script-ok\n" > /tmp/.t-sh && chmod +x /tmp/.t-sh && /tmp/.t-spawn 32 /tmp/.t-sh; rm -f /tmp/.t-sh'
   check "[$mode] interfaces listed when netlink is restricted as on Android 11+" 0 "$IFA_NATIVE" env LAMPARA_NETLINK_LIKE_ANDROID=1 "${G[@]}" /tmp/.t-ifa
+  check "[$mode] /proc/net/dev built from the interfaces where Android refuses it" 0 "    lo:       0" env LAMPARA_SHIM_PROC=1 "${G[@]}" /bin/cat /proc/net/dev
   check "[$mode] interfaces listed through unrestricted netlink" 0 "$IFA_NATIVE" "${G[@]}" /tmp/.t-ifa
   check "[$mode] io_uring refused (its file operations would bypass path translation)" 0 "io_uring-refused" "${G[@]}" /tmp/.t-uring
   check "[$mode] blocked signals stay blocked (rt_sigprocmask on the saved mask)" 0 "mask-ok" "${G[@]}" /tmp/.t-mask

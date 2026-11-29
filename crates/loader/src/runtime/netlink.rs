@@ -263,11 +263,10 @@ struct Link {
 
 /// RTM_NEWLINK messages for every interface with an address, then NLMSG_DONE; returns the
 /// length written to `out`.
-fn synthesize_links(seq: u32, pid: u32, want: u32, out: &mut [u8; BUF]) -> usize {
-    let mut links = [Link { index: 0, name: [0; 16] }; 64];
-    let ctl = sys6(nr::SOCKET, [AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0, 0, 0, 0]);
-    let mut count = interfaces(&mut links);
-    // Interfaces without an address are not in the address list: probe indexes by name.
+/// Every interface (index order), with names; returns the count. Uses only what Android 11+
+/// allows apps: the address dump and SIOCGIFNAME probes (interfaces without an address).
+fn gather(ctl: isize, links: &mut [Link; 64]) -> usize {
+    let mut count = interfaces(links);
     if ctl >= 0 {
         for index in 1..=128u32 {
             if count == links.len() {
@@ -283,8 +282,34 @@ fn synthesize_links(seq: u32, pid: u32, want: u32, out: &mut [u8; BUF]) -> usize
                 count += 1;
             }
         }
+        for l in links[..count].iter_mut() {
+            if l.name[0] == 0 {
+                if_name(ctl as usize, l.index, &mut l.name);
+            }
+        }
     }
     links[..count].sort_unstable_by_key(|l| l.index);
+    count
+}
+
+/// Interface names in index order, for /proc/net/dev (procfs.rs); returns the count.
+pub fn names(out: &mut [[u8; 16]; 64]) -> usize {
+    let mut links = [Link { index: 0, name: [0; 16] }; 64];
+    let ctl = sys6(nr::SOCKET, [AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0, 0, 0, 0]);
+    let count = gather(ctl, &mut links);
+    if ctl >= 0 {
+        let _ = sys::close(ctl as i32);
+    }
+    for (o, l) in out.iter_mut().zip(&links[..count]) {
+        *o = l.name;
+    }
+    count
+}
+
+fn synthesize_links(seq: u32, pid: u32, want: u32, out: &mut [u8; BUF]) -> usize {
+    let mut links = [Link { index: 0, name: [0; 16] }; 64];
+    let ctl = sys6(nr::SOCKET, [AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0, 0, 0, 0]);
+    let count = gather(ctl, &mut links);
     let mut n = 0;
     for l in links[..count].iter().filter(|l| want == 0 || l.index == want) {
         let mut name = l.name;

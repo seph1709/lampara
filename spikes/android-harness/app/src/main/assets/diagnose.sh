@@ -65,8 +65,9 @@ try "dpkg database readable" sh -c "dpkg -l coreutils | grep -q '^ii'"
 # Information only (not failures): what Android itself allows apps here.
 info() { name="$1"; shift; if "$@" >/tmp/.diag.out 2>&1; then echo "INFO  $name: yes"; else echo "INFO  $name: no ($(head -1 /tmp/.diag.out))"; fi; }
 try "servers on a normal port (9090)" perl -MIO::Socket::INET -e 'IO::Socket::INET->new(LocalPort => 9090, Listen => 1, ReuseAddr => 1) or die "$!\n"'
-try "servers on port 80 (moved to 8080 by Lampara)" perl -MIO::Socket::INET -e 'IO::Socket::INET->new(LocalPort => 80, Listen => 1, ReuseAddr => 1) or die "$!\n"'
-info "list /proc/net/dev (netstat, ifconfig)" sh -c 'head -3 /proc/net/dev'
+try "ports below 1024 move up 8000 (80 -> 8080)" sh -c 'perl -MIO::Socket::INET -e "IO::Socket::INET->new(LocalPort => 80, Listen => 1, ReuseAddr => 1)" 2>&1 | grep "reserved on Android"'
+info "port 8080 free (another program may hold it)" perl -MIO::Socket::INET -e 'IO::Socket::INET->new(LocalPort => 8080, Listen => 1, ReuseAddr => 1) or die "$!: curl -sI http://127.0.0.1:8080 shows what holds it\n"'
+try "/proc/net/dev (ifconfig, netstat -i, psutil)" sh -c 'grep -q "lo:" /proc/net/dev'
 info "ping (ICMP)" sh -c 'command -v ping >/dev/null || exit 0; ping -c1 -W3 1.1.1.1'
 
 rm -rf "$D" /tmp/.diag.out
