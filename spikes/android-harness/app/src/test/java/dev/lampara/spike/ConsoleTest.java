@@ -3,6 +3,7 @@ package dev.lampara.spike;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
+import static org.robolectric.Shadows.shadowOf;
 
 import android.graphics.Bitmap;
 import android.os.SystemClock;
@@ -115,6 +116,62 @@ public class ConsoleTest {
         ShadowSystemClock.advanceBy(Duration.ofMillis(1600));
         feed(a, "newest\r\n");
         assertTrue("new output follows again", v.following());
+    }
+
+    /** The view position of the middle of cell (row, col). */
+    private static float[] cell(TerminalView v, int row, int col) {
+        return new float[] {v.getPaddingLeft() + (col + 0.5f) * v.cellWidth(), v.getPaddingTop() + (row + 0.5f) * v.cellHeight()};
+    }
+
+    private static int rowOf(UbuntuActivity a, String text) {
+        TerminalEmulator t = a.session().emulator;
+        for (int r = 0; r < t.rows(); r++) if (t.line(r).text().contains(text)) return r;
+        throw new AssertionError(text + " not on screen");
+    }
+
+    @Test
+    public void longPressSelectsAndHandlesExtendIt() throws Exception {
+        UbuntuActivity a = launch();
+        a.clear();
+        layout(a);
+        feed(a, "$ cat /etc/apt/sources.list\r\ndeb http://ports.ubuntu.com/ noble main\r\n");
+        TerminalView v = a.terminalView();
+        int row = rowOf(a, "cat /etc");
+        int col = a.session().emulator.line(row).text().indexOf("/etc") + 3;
+        float[] p = cell(v, row, col);
+
+        // Long press on the path: the whole path is selected.
+        long t = SystemClock.uptimeMillis();
+        v.dispatchTouchEvent(MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, p[0], p[1], 0));
+        ShadowSystemClock.advanceBy(Duration.ofMillis(700));
+        shadowOf(android.os.Looper.getMainLooper()).idleFor(Duration.ofMillis(700));
+        assertTrue("long press starts a selection", v.selecting());
+        assertEquals("/etc/apt/sources.list", v.selectedText());
+
+        // Still holding, the finger moves down a line: the selection follows it.
+        int end = a.session().emulator.line(row + 1).text().indexOf("noble") + 5;
+        float[] q = cell(v, row + 1, end);
+        long t2 = SystemClock.uptimeMillis();
+        v.dispatchTouchEvent(MotionEvent.obtain(t, t2, MotionEvent.ACTION_MOVE, q[0] + v.cellWidth() / 2, q[1], 0));
+        v.dispatchTouchEvent(MotionEvent.obtain(t, t2 + 16, MotionEvent.ACTION_UP, q[0] + v.cellWidth() / 2, q[1], 0));
+        assertEquals("/etc/apt/sources.list\ndeb http://ports.ubuntu.com/ noble", v.selectedText());
+        shot(a, "3-selection");
+
+        // Output keeps arriving: the selection stays on its text.
+        StringBuilder many = new StringBuilder();
+        for (int i = 0; i < 5; i++) many.append("more ").append(i).append("\r\n");
+        feed(a, many.toString());
+        assertEquals("/etc/apt/sources.list\ndeb http://ports.ubuntu.com/ noble", v.selectedText());
+
+        // Select all, then a tap dismisses.
+        v.selectAll();
+        assertTrue(v.selectedText(), v.selectedText().contains("more 4"));
+        long t3 = SystemClock.uptimeMillis();
+        float mx = v.getWidth() / 2f, my = v.getHeight() / 2f; // away from the handles
+        v.dispatchTouchEvent(MotionEvent.obtain(t3, t3, MotionEvent.ACTION_DOWN, mx, my, 0));
+        v.dispatchTouchEvent(MotionEvent.obtain(t3, t3 + 50, MotionEvent.ACTION_UP, mx, my, 0));
+        idle();
+        assertFalse("a tap dismisses the selection", v.selecting());
     }
 
     @Test

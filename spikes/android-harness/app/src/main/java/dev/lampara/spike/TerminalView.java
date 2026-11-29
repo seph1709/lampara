@@ -3,14 +3,21 @@ package dev.lampara.spike;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.content.res.TypedArray;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.graphics.Rect;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.os.SystemClock;
 import android.text.InputType;
+import android.view.ActionMode;
 import android.view.GestureDetector;
+import android.view.HapticFeedbackConstants;
 import android.view.KeyEvent;
+import android.view.Menu;
+import android.view.MenuItem;
 import android.view.MotionEvent;
 import android.view.ScaleGestureDetector;
 import android.view.View;
@@ -19,7 +26,6 @@ import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.OverScroller;
-import android.widget.PopupMenu;
 
 /**
  * Draws a {@link TerminalSession}'s screen and turns touch and keys into terminal input.
@@ -32,7 +38,11 @@ import android.widget.PopupMenu;
  *       keys (or mouse-wheel events when the program asked for the mouse), as terminals do.
  *       New output follows to the bottom unless a finger is on the screen; two fingers scroll
  *       four times as fast; pinch changes the text size.</li>
- *   <li>Long press: copy the screen, paste (bracketed when the program asked for it).</li>
+ *   <li>Selection: long press selects the word (a path or URL whole) with Android's drag
+ *       handles and floating toolbar (Copy, Paste, Select all). Dragging a handle past the top
+ *       or bottom edge scrolls the history. The selection is anchored to absolute lines, so it
+ *       stays on its text while output keeps arriving; tap to dismiss. Paste is bracketed when
+ *       the program asked for it.</li>
  * </ul>
  */
 final class TerminalView extends View {
@@ -60,6 +70,18 @@ final class TerminalView extends View {
     private final GestureDetector gestures;
     private final ScaleGestureDetector scaler;
 
+    // Selection, in absolute lines (TerminalEmulator.firstLine..lastLine); start <= end.
+    private boolean selecting;
+    private long selL0, selL1;
+    private int selC0, selC1;
+    private ActionMode actionMode;
+    /** 0: no handle held; 1: the start handle; 2: the end handle. */
+    private int dragging;
+    private float dragOffsetY;
+    private float dragX, dragY;
+    private final Drawable handleLeft, handleRight;
+    private static final int SELECTION = Color.argb(110, 52, 98, 214); // Theme.CODE_SYSTEM, see-through
+
     // Modifiers armed from the extra-keys row, applied to the next key.
     private boolean ctrlArmed, altArmed;
 
@@ -68,6 +90,10 @@ final class TerminalView extends View {
         setFocusable(true);
         setFocusableInTouchMode(true);
         flinger = new OverScroller(c);
+        TypedArray ta = c.obtainStyledAttributes(new int[] {android.R.attr.textSelectHandleLeft, android.R.attr.textSelectHandleRight});
+        handleLeft = tinted(ta.getDrawable(0));
+        handleRight = tinted(ta.getDrawable(1));
+        ta.recycle();
         paint.setTypeface(Typeface.MONOSPACE);
         setTextSize(13);
         gestures = new GestureDetector(c, new GestureDetector.SimpleOnGestureListener() {
@@ -79,7 +105,11 @@ final class TerminalView extends View {
 
             @Override
             public boolean onSingleTapUp(MotionEvent e) {
-                showKeyboard();
+                if (selecting) {
+                    endSelection();
+                    return true;
+                }
+                performClick();
                 return true;
             }
 
@@ -101,7 +131,7 @@ final class TerminalView extends View {
 
             @Override
             public void onLongPress(MotionEvent e) {
-                showClipboardMenu(e);
+                if (dragging == 0) selectWordAt(e.getX(), e.getY());
             }
         });
         scaler = new ScaleGestureDetector(c, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
@@ -157,11 +187,12 @@ final class TerminalView extends View {
     void onScreenChanged() {
         long sinceLift = SystemClock.uptimeMillis() - liftedAt;
         // Not while a finger holds the screen, nor during a fling (at most 1.5 s after lifting).
-        if (back > 0 && !touching && sinceLift > 600 && (flinger.isFinished() || sinceLift > 1500)) {
+        if (back > 0 && !touching && !selecting && sinceLift > 600 && (flinger.isFinished() || sinceLift > 1500)) {
             flinger.forceFinished(true);
             setBack(0); // new output returns to the newest line unless the reader holds the screen
         }
         back = Math.min(back, session == null ? 0 : session.emulator.scrollbackSize());
+        if (selecting && session != null && session.emulator.lineAt(selL1) == null) endSelection(); // scrolled away or cleared
         invalidate();
     }
 
@@ -222,6 +253,7 @@ final class TerminalView extends View {
     @Override
     public boolean onTouchEvent(MotionEvent e) {
         int a = e.getActionMasked();
+        if (selecting && handleTouch(e)) return true;
         if (a == MotionEvent.ACTION_DOWN) touching = true;
         if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
             touching = false;
@@ -235,6 +267,7 @@ final class TerminalView extends View {
 
     // ---------------------------------------------------------------- drawing
 
+    private final char[] glyphBuf = new char[2];
     private static final int[] PALETTE = new int[256];
 
     static {
@@ -264,12 +297,20 @@ final class TerminalView extends View {
         TerminalEmulator t = session.emulator;
         int rows = t.rows(), cols = t.cols();
         float left = getPaddingLeft(), top = getPaddingTop();
-        char[] buf = new char[2];
+        char[] buf = glyphBuf;
         for (int r = 0; r < rows; r++) {
             TerminalEmulator.Row row = t.line(r - back);
             if (row == null) continue;
             float y = top + r * cellH;
             int n = Math.min(cols, row.cp.length);
+            if (selecting) {
+                long abs = t.scrolledTotal() + r - back;
+                if (abs >= selL0 && abs <= selL1) {
+                    int c0 = abs == selL0 ? selC0 : 0, c1 = abs == selL1 ? selC1 : cols - 1;
+                    paint.setColor(SELECTION);
+                    canvas.drawRect(left + c0 * cellW, y, left + (c1 + 1) * cellW, y + cellH, paint);
+                }
+            }
             for (int c = 0; c < n; c++) {
                 int cp = row.cp[c];
                 if (cp == TerminalEmulator.WIDE_TAIL) continue;
@@ -284,7 +325,7 @@ final class TerminalView extends View {
                 if (inverse) { int s = fg; fg = bg; bg = s; }
                 if (cursorHere) { fg = Theme.GROUND; bg = Theme.INK; } // a solid block, its character dark
                 float x = left + c * cellW, w = cellW * (wide ? 2 : 1);
-                if (bg != Theme.GROUND) {
+                if (bg != Theme.GROUND && !(selecting && selected(t.scrolledTotal() + r - back, c))) {
                     paint.setColor(bg);
                     canvas.drawRect(x, y, x + w, y + cellH, paint);
                 }
@@ -311,9 +352,17 @@ final class TerminalView extends View {
         paint.setTextSkewX(0f);
         paint.setUnderlineText(false);
         paint.setStrikeThruText(false);
+        if (selecting) drawHandles(canvas);
     }
 
     // ---------------------------------------------------------------- keyboard
+
+    @Override
+    public boolean performClick() {
+        super.performClick();
+        showKeyboard(); // a tap (or an accessibility click) brings up the keyboard
+        return true;
+    }
 
     void showKeyboard() {
         requestFocus();
@@ -483,26 +532,311 @@ final class TerminalView extends View {
 
     // ---------------------------------------------------------------- clipboard
 
-    private void showClipboardMenu(MotionEvent e) {
-        PopupMenu m = new PopupMenu(getContext(), this);
-        m.getMenu().add(0, 1, 0, "Copy screen");
-        m.getMenu().add(0, 2, 1, "Paste");
-        m.setOnMenuItemClickListener(item -> {
-            ClipboardManager cm = getContext().getSystemService(ClipboardManager.class);
-            if (cm == null || session == null) return true;
-            if (item.getItemId() == 1) {
-                cm.setPrimaryClip(ClipData.newPlainText("terminal", visibleText()));
-            } else {
-                ClipData clip = cm.getPrimaryClip();
-                if (clip != null && clip.getItemCount() > 0) {
-                    CharSequence text = clip.getItemAt(0).coerceToText(getContext());
-                    paste(text.toString());
-                }
-            }
-            return true;
-        });
-        m.show();
+    // ---------------------------------------------------------------- selection
+
+    private static final int ID_COPY = 1, ID_PASTE = 2, ID_ALL = 3;
+    private final Rect startBounds = new Rect(), endBounds = new Rect();
+    /** The drag began as the long press that started the selection (the gesture detector saw its down). */
+    private boolean dragFromLongPress;
+    private float dragOffsetX;
+
+    private static Drawable tinted(Drawable d) {
+        if (d == null) return null;
+        d = d.mutate();
+        d.setTint(Theme.CODE_SYSTEM);
+        return d;
     }
+
+    boolean selecting() { return selecting; }
+
+    float cellWidth() { return cellW; }
+
+    float cellHeight() { return cellH; }
+
+    /** Screen row of absolute line {@code abs} (may be off screen). */
+    private long screenRow(long abs) {
+        return abs - (session.emulator.scrolledTotal() - back);
+    }
+
+    private int colAt(float x) {
+        int cols = session.emulator.cols();
+        return Math.max(0, Math.min(cols - 1, (int) ((x - getPaddingLeft()) / cellW)));
+    }
+
+    private long lineAtY(float y) {
+        int rows = session.emulator.rows();
+        int r = Math.max(0, Math.min(rows - 1, (int) Math.floor((y - getPaddingTop()) / cellH)));
+        return session.emulator.scrolledTotal() - back + r;
+    }
+
+    private boolean selected(long abs, int c) {
+        if (abs < selL0 || abs > selL1) return false;
+        if (abs == selL0 && c < selC0) return false;
+        return !(abs == selL1 && c > selC1);
+    }
+
+    private void selectWordAt(float x, float y) {
+        if (session == null || cellW <= 0) return;
+        TerminalEmulator t = session.emulator;
+        long abs = lineAtY(y);
+        TerminalEmulator.Row row = t.lineAt(abs);
+        if (row == null) return;
+        int[] w = TerminalEmulator.wordAt(row, colAt(x));
+        selL0 = selL1 = abs;
+        selC0 = w[0];
+        selC1 = w[1];
+        selecting = true;
+        flinger.forceFinished(true);
+        performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+        // Keep moving the finger to extend the selection, as in Android's text fields.
+        dragging = 2;
+        dragFromLongPress = true;
+        dragOffsetX = 0;
+        dragOffsetY = 0;
+        if (actionMode == null) actionMode = startActionMode(actionCallback, ActionMode.TYPE_FLOATING);
+        else actionMode.invalidateContentRect();
+        invalidate();
+    }
+
+    void endSelection() {
+        if (!selecting) return;
+        selecting = false;
+        dragging = 0;
+        removeCallbacks(edgeScroll);
+        if (actionMode != null) {
+            ActionMode m = actionMode;
+            actionMode = null;
+            m.finish();
+        }
+        invalidate();
+    }
+
+    /** Touches while a selection is shown: handle drags. True when consumed. */
+    private boolean handleTouch(MotionEvent e) {
+        int a = e.getActionMasked();
+        float x = e.getX(), y = e.getY();
+        if (a == MotionEvent.ACTION_DOWN) {
+            int slop = (int) (16 * getResources().getDisplayMetrics().density);
+            Rect s = new Rect(startBounds), en = new Rect(endBounds);
+            s.inset(-slop, -slop);
+            en.inset(-slop, -slop);
+            // The end handle wins where both are close (a one-cell selection).
+            int hit = !endBounds.isEmpty() && en.contains((int) x, (int) y) ? 2
+                    : !startBounds.isEmpty() && s.contains((int) x, (int) y) ? 1 : 0;
+            if (hit == 0) return false;
+            dragging = hit;
+            dragFromLongPress = false;
+            // Where the finger is relative to the handle's point (the selection edge, mid-line).
+            long line = hit == 1 ? selL0 : selL1;
+            float edgeX = getPaddingLeft() + (hit == 1 ? selC0 : selC1 + 1) * cellW;
+            float midY = getPaddingTop() + (screenRow(line) + 0.5f) * cellH;
+            dragOffsetX = x - edgeX;
+            dragOffsetY = y - midY;
+            touching = true;
+            flinger.forceFinished(true);
+            if (actionMode != null) actionMode.hide(3000);
+            return true;
+        }
+        if (dragging == 0) return false;
+        switch (a) {
+            case MotionEvent.ACTION_MOVE:
+                dragX = x;
+                dragY = y;
+                moveHandle(x - dragOffsetX, y - dragOffsetY);
+                if (actionMode != null) actionMode.hide(3000);
+                removeCallbacks(edgeScroll);
+                if (nearEdge(y) != 0) postDelayed(edgeScroll, 60);
+                return true;
+            case MotionEvent.ACTION_UP:
+            case MotionEvent.ACTION_CANCEL:
+                if (dragFromLongPress) gestures.onTouchEvent(e); // close the detector's gesture
+                dragging = 0;
+                touching = false;
+                liftedAt = SystemClock.uptimeMillis();
+                removeCallbacks(edgeScroll);
+                if (actionMode != null) {
+                    actionMode.invalidateContentRect();
+                    actionMode.hide(0); // show it again
+                }
+                return true;
+            default:
+                return true; // second fingers etc. do not start other gestures mid-drag
+        }
+    }
+
+    /** -1 above the top row, 1 below the bottom row, 0 inside. */
+    private int nearEdge(float y) {
+        if (y < getPaddingTop() + cellH * 0.75f) return -1;
+        if (y > getHeight() - getPaddingBottom() - cellH * 0.75f) return 1;
+        return 0;
+    }
+
+    /** While a handle is held at an edge: scroll the history and follow with the handle. */
+    private final Runnable edgeScroll = new Runnable() {
+        @Override
+        public void run() {
+            if (dragging == 0 || session == null) return;
+            int edge = nearEdge(dragY);
+            if (edge == 0) return;
+            if (!session.emulator.onAltScreen()) setBack(back - edge);
+            moveHandle(dragX - dragOffsetX, dragY - dragOffsetY);
+            postDelayed(this, 60);
+        }
+    };
+
+    /** Moves the held handle to the cell boundary nearest (x, y); handles may cross. */
+    private void moveHandle(float x, float y) {
+        if (session == null) return;
+        int cols = session.emulator.cols();
+        long line = lineAtY(y);
+        // The boundary between cells nearest the point: a start handle selects from the cell
+        // after it, an end handle up to the cell before it.
+        int b = Math.max(0, Math.min(cols, Math.round((x - getPaddingLeft()) / cellW)));
+        if (dragging == 1) {
+            long l = line;
+            int c = Math.min(b, cols - 1);
+            if (l > selL1 || (l == selL1 && c > selC1)) { // crossed the end: now dragging the end
+                selL0 = selL1;
+                selC0 = selC1;
+                selL1 = l;
+                selC1 = Math.max(0, b - 1);
+                dragging = 2;
+            } else {
+                selL0 = l;
+                selC0 = c;
+            }
+        } else {
+            long l = line;
+            int c = Math.max(0, b - 1);
+            if (l < selL0 || (l == selL0 && c < selC0)) { // crossed the start
+                selL1 = selL0;
+                selC1 = selC0;
+                selL0 = l;
+                selC0 = Math.min(b, cols - 1);
+                dragging = 1;
+            } else {
+                selL1 = l;
+                selC1 = c;
+            }
+        }
+        invalidate();
+    }
+
+    private void drawHandles(Canvas canvas) {
+        startBounds.setEmpty();
+        endBounds.setEmpty();
+        if (session == null) return;
+        int rows = session.emulator.rows();
+        float left = getPaddingLeft(), top = getPaddingTop();
+        long r0 = screenRow(selL0), r1 = screenRow(selL1);
+        // Android's handles: the left one points up-right at the start, the right one up-left
+        // at the end; their tips sit 1/4 and 3/4 across (as TextView places them).
+        if (handleLeft != null && r0 >= 0 && r0 < rows) {
+            int w = handleLeft.getIntrinsicWidth(), h = handleLeft.getIntrinsicHeight();
+            int x = (int) (left + selC0 * cellW), y = (int) (top + (r0 + 1) * cellH);
+            startBounds.set(x - w * 3 / 4, y, x + w / 4, y + h);
+            handleLeft.setBounds(startBounds);
+            handleLeft.draw(canvas);
+        }
+        if (handleRight != null && r1 >= 0 && r1 < rows) {
+            int w = handleRight.getIntrinsicWidth(), h = handleRight.getIntrinsicHeight();
+            int x = (int) (left + (selC1 + 1) * cellW), y = (int) (top + (r1 + 1) * cellH);
+            endBounds.set(x - w / 4, y, x + w * 3 / 4, y + h);
+            handleRight.setBounds(endBounds);
+            handleRight.draw(canvas);
+        }
+    }
+
+    /** The selected text (what Copy copies). */
+    String selectedText() {
+        if (!selecting || session == null) return "";
+        return session.emulator.textBetween(selL0, selC0, selL1, selC1);
+    }
+
+    /** Everything held: the scrollback and the screen, up to the last line with text. */
+    void selectAll() {
+        if (session == null) return;
+        TerminalEmulator t = session.emulator;
+        long last = t.lastLine();
+        while (last > t.firstLine()) {
+            TerminalEmulator.Row r = t.lineAt(last);
+            if (r != null && !r.text().isEmpty()) break;
+            last--;
+        }
+        selL0 = t.firstLine();
+        selC0 = 0;
+        selL1 = last;
+        selC1 = t.cols() - 1;
+        selecting = true;
+        if (actionMode != null) actionMode.invalidateContentRect();
+        invalidate();
+    }
+
+    private final ActionMode.Callback2 actionCallback = new ActionMode.Callback2() {
+        @Override
+        public boolean onCreateActionMode(ActionMode mode, Menu menu) {
+            menu.add(0, ID_COPY, 0, android.R.string.copy).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS);
+            menu.add(0, ID_PASTE, 1, android.R.string.paste).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS);
+            menu.add(0, ID_ALL, 2, android.R.string.selectAll).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS);
+            return true;
+        }
+
+        @Override
+        public boolean onPrepareActionMode(ActionMode mode, Menu menu) {
+            return false;
+        }
+
+        @Override
+        public boolean onActionItemClicked(ActionMode mode, MenuItem item) {
+            ClipboardManager cm = getContext().getSystemService(ClipboardManager.class);
+            switch (item.getItemId()) {
+                case ID_COPY:
+                    if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("terminal", selectedText()));
+                    endSelection();
+                    return true;
+                case ID_PASTE:
+                    endSelection();
+                    if (cm != null) {
+                        ClipData clip = cm.getPrimaryClip();
+                        if (clip != null && clip.getItemCount() > 0) {
+                            CharSequence text = clip.getItemAt(0).coerceToText(getContext());
+                            if (text != null) paste(text.toString());
+                        }
+                    }
+                    return true;
+                case ID_ALL:
+                    selectAll();
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        @Override
+        public void onDestroyActionMode(ActionMode mode) {
+            if (actionMode != mode) return;
+            actionMode = null;
+            endSelection(); // dismissed by the system (Back, another app)
+        }
+
+        @Override
+        public void onGetContentRect(ActionMode mode, View view, Rect out) {
+            if (session == null) {
+                out.set(0, 0, getWidth(), getHeight());
+                return;
+            }
+            int rows = session.emulator.rows();
+            long r0 = Math.max(0, Math.min(rows - 1, screenRow(selL0)));
+            long r1 = Math.max(0, Math.min(rows - 1, screenRow(selL1)));
+            int top = (int) (getPaddingTop() + r0 * cellH), bottom = (int) (getPaddingTop() + (r1 + 1) * cellH);
+            int l = 0, r = getWidth();
+            if (selL0 == selL1) {
+                l = (int) (getPaddingLeft() + selC0 * cellW);
+                r = (int) (getPaddingLeft() + (selC1 + 1) * cellW);
+            }
+            out.set(l, top, r, bottom);
+        }
+    };
 
     void paste(String text) {
         if (session == null) return;
