@@ -248,7 +248,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
     }
 
     /** The menu everyone sees. */
-    private static final String[] ACTIONS = {"Paste", "Clear screen", "Update packages", "Switch distribution…", "Restart shell"};
+    private static final String[] ACTIONS = {"Paste", "Clear screen", "Update packages", "Switch distribution…", "Phone storage…", "Restart shell"};
 
     /**
      * Development and debugging, hidden until developer options are on (tap LAMPARA seven
@@ -303,6 +303,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
                     case "Clear screen": clear(); break;
                     case "Update packages": runCommand(distro.update); break;
                     case "Switch distribution…": showDistros(false); break;
+                    case "Phone storage…": showStorage(); break;
                     default: restartShell();
                 }
             }
@@ -854,7 +855,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
      * own, since Android has none. Also mends installs from before (stray files in dev).
      */
     static void layout(File root) throws IOException {
-        for (String t : new String[] {"dev", "proc", "sys"}) {
+        for (String t : new String[] {"dev", "proc", "sys", "storage", "sdcard"}) {
             File dir = new File(root, t);
             Path p = dir.toPath();
             if (Files.isSymbolicLink(p)) Files.delete(p);
@@ -868,7 +869,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         File shm = new File(root, "dev/shm");
         if (!shm.isDirectory() && !shm.mkdirs()) throw new IOException("cannot create " + shm);
         chmod(shm, 01777);
-        for (String t : new String[] {"dev", "proc", "sys"}) chmod(new File(root, t), 0555);
+        for (String t : new String[] {"dev", "proc", "sys", "storage", "sdcard"}) chmod(new File(root, t), 0555);
     }
 
     private static void chmod(File f, int mode) throws IOException {
@@ -901,6 +902,81 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
             }
         }
         return p.waitFor();
+    }
+
+    // ------------------------------------------------------------------ phone storage
+
+    /** Whether Linux can reach the phone's shared storage (Android's "All files access"). */
+    private static boolean storageAllowed() {
+        try {
+            return android.os.Environment.isExternalStorageManager();
+        } catch (RuntimeException e) {
+            return false; // no shared storage on this device (or in a test): treated as not allowed
+        }
+    }
+
+    /** Explains, then opens Android's switch for this app; ~/storage is made on return. */
+    private void showStorage() {
+        if (storageAllowed()) {
+            storageLinks(rootfs());
+            new android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                    .setTitle("Phone storage")
+                    .setMessage("Linux can use the phone's files.\n\n~/storage/shared   the whole storage (/sdcard)\n~/storage/downloads   Download\n~/storage/dcim   camera photos\n~/storage/documents   Documents")
+                    .setPositiveButton(android.R.string.ok, null)
+                    .show();
+            return;
+        }
+        new android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Let Linux use your files?")
+                .setMessage("Programs in Linux will be able to read and change the files in your phone's storage (Download, DCIM, Documents and the rest), at ~/storage and /sdcard.\n\nAndroid asks this with its own switch: turn on \"Allow access to manage all files\" for Lampara, then come back.")
+                .setPositiveButton("Open setting", (d, w) -> {
+                    try {
+                        startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                                android.net.Uri.parse("package:" + getPackageName())));
+                    } catch (RuntimeException e) {
+                        startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+                    }
+                })
+                .setNegativeButton("Not now", null)
+                .show();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (storageAllowed()) {
+            try {
+                storageLinks(rootfs());
+            } catch (RuntimeException ignored) {
+                // links are a convenience; /sdcard works without them
+            }
+        }
+    }
+
+    /**
+     * ~/storage in the distribution's home: names for the usual places, as Termux's
+     * termux-setup-storage makes them. Links to /storage, which the runtime sends to the
+     * phone's own (ADR-0020); made once, kept if the user changed them.
+     */
+    static void storageLinks(File root) {
+        File dir = new File(root, "root/storage");
+        if (!new File(root, "root").isDirectory()) return;
+        if (!dir.isDirectory() && !dir.mkdirs()) return;
+        String base = "/storage/emulated/0";
+        String[][] links = {
+            {"shared", base}, {"downloads", base + "/Download"}, {"dcim", base + "/DCIM"},
+            {"documents", base + "/Documents"}, {"pictures", base + "/Pictures"},
+            {"music", base + "/Music"}, {"movies", base + "/Movies"},
+        };
+        for (String[] l : links) {
+            Path link = new File(dir, l[0]).toPath();
+            if (Files.exists(link, LinkOption.NOFOLLOW_LINKS)) continue;
+            try {
+                Files.createSymbolicLink(link, java.nio.file.Paths.get(l[1]));
+            } catch (IOException ignored) {
+                // one missing name is no reason to stop the others
+            }
+        }
     }
 
     // ------------------------------------------------------------------ distributions
