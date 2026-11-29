@@ -29,6 +29,8 @@ ln -sfn /tmp/.t-selfexe "$RFS/tmp/.t-selfexe-link"
 mkdir -p "$RFS/dev/shm" && chmod 1777 "$RFS/dev/shm"   # as the app creates it
 cc -O2 -static -o "$RFS/tmp/.t-euid" "$ROOT/spikes/regress/euid.c" || exit 1
 cc -O2 -static -o "$RFS/tmp/.t-alt" "$ROOT/spikes/regress/altstack_nested.c" || exit 1
+cc -O2 -static -o "$RFS/tmp/.t-ifa" "$ROOT/spikes/regress/ifaddrs.c" 2>/dev/null || exit 1
+IFA_NATIVE="$("$RFS/tmp/.t-ifa")"
 cp "$RFS/tmp/.t-euid" "$RFS/tmp/.t-euid-suid" && chmod 4755 "$RFS/tmp/.t-euid-suid"
 # A directory that exists only in the rootfs, so an untranslated call cannot succeed by
 # finding the same path on the (Ubuntu) host.
@@ -98,6 +100,8 @@ runtime_checks() {
   check "[$mode] root changes its own read-only directories (mkdir, mv, ln, rm)" 0 "ok ok ok ok ok|555 555" "${G[@]}" /bin/bash -c 'cd /tmp && rm -rf .t-d1 .t-d2 && mkdir .t-d1 .t-d2 && echo a > .t-d1/a && chmod 555 .t-d1 .t-d2; o=""; mkdir .t-d1/s && o="$o ok"; mv .t-d1/a .t-d2/b && o="$o ok"; ln -s x .t-d1/l && o="$o ok"; rm .t-d2/b .t-d1/l && o="$o ok"; rmdir .t-d1/s && o="$o ok"; echo "${o# }|$(stat -c %a .t-d1) $(stat -c %a .t-d2)"; chmod 755 .t-d1 .t-d2; rm -rf .t-d1 .t-d2'
   check "[$mode] exec from a posix_spawn child's 32 KiB stack, as glibc gives (make, build tools)" 0 "spawned" "${G[@]}" /bin/sh -c '/tmp/.t-spawn 32 /bin/echo spawned'
   check "[$mode] exec of a #! script through a symlinked interpreter path" 0 "script-ok" "${G[@]}" /bin/bash -c 'printf "#!/usr/bin/env sh\necho script-ok\n" > /tmp/.t-sh && chmod +x /tmp/.t-sh && /tmp/.t-spawn 32 /tmp/.t-sh; rm -f /tmp/.t-sh'
+  check "[$mode] interfaces listed when netlink is restricted as on Android 11+" 0 "$IFA_NATIVE" env LAMPARA_NETLINK_LIKE_ANDROID=1 "${G[@]}" /tmp/.t-ifa
+  check "[$mode] interfaces listed through unrestricted netlink" 0 "$IFA_NATIVE" "${G[@]}" /tmp/.t-ifa
   check "[$mode] io_uring refused (its file operations would bypass path translation)" 0 "io_uring-refused" "${G[@]}" /tmp/.t-uring
   check "[$mode] blocked signals stay blocked (rt_sigprocmask on the saved mask)" 0 "mask-ok" "${G[@]}" /tmp/.t-mask
   check "[$mode] path syscalls from an 8 KiB stack (goroutines, coroutines, vfork children)" 0 "small-stack-ok" "${G[@]}" /tmp/.t-small
