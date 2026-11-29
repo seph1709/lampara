@@ -31,7 +31,7 @@ public final class SessionService extends Service {
         NotificationManager nm = getSystemService(NotificationManager.class);
         if (nm != null && nm.getNotificationChannel(CHANNEL) == null) {
             NotificationChannel ch = new NotificationChannel(CHANNEL, "Running shell", NotificationManager.IMPORTANCE_LOW);
-            ch.setDescription("Shown while Ubuntu is running, so Android keeps its programs going");
+            ch.setDescription("Shown while Linux is running, so Android keeps its programs going");
             nm.createNotificationChannel(ch);
         }
         PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, UbuntuActivity.class),
@@ -39,7 +39,7 @@ public final class SessionService extends Service {
         Notification n = new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(R.drawable.ic_notification)
                 .setContentTitle("Lampara is running")
-                .setContentText("Ubuntu keeps running in the background")
+                .setContentText("Linux keeps running in the background")
                 .setContentIntent(open)
                 .setOngoing(true)
                 .build();

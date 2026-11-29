@@ -1,0 +1,12 @@
+9de2e5d4c69880edc8571314cce196e69161d7a1217850a59b4e856c920e4882  kali-nethunter-rootfs-full-amd64.tar.xz
+cc677eac68d6699873b1d617dda2957506665e71f9910923584248c80e1ec007  kali-nethunter-rootfs-full-arm64.tar.xz
+a66efc85f9ae705cbc990f308975a43575d8f72f57b0c415328c6ad14fddb2c5  kali-nethunter-rootfs-full-armhf.tar.xz
+ee07db6c443ecaafa975d63d259c9598710e2541798ba316484c69481da79239  kali-nethunter-rootfs-full-i386.tar.xz
+612e81433fe4adfaff96743ecdf6f0caea39a7e148808b5ededc34eca1c49c1a  kali-nethunter-rootfs-minimal-amd64.tar.xz
+96aeced81a857a987715a14417af05c2934e3e19052d6151c398a1c215448b60  kali-nethunter-rootfs-minimal-arm64.tar.xz
+a361dca67700a6a54bbd25a2e219903eddf0cfbfdce5008ed8b2aab63ded7a31  kali-nethunter-rootfs-minimal-armhf.tar.xz
+13cbf6fbb7d3f37b843d95d810967f4af6087ee6ba303a3da429ee4f5cde8fb2  kali-nethunter-rootfs-minimal-i386.tar.xz
+6d6d9b3bbf36fd50f4104fa3346c2e1b5535d0cf4f5b98dcd585e1f029c71b60  kali-nethunter-rootfs-nano-amd64.tar.xz
+4fe2db857e2b3a7924e7e53059813c475fa461e0747de313f87272a049a08484  kali-nethunter-rootfs-nano-arm64.tar.xz
+d4e71533880119fb2a5d8ba98832b5c8c893ccc6865a1a6776ecf1ef494ba90a  kali-nethunter-rootfs-nano-armhf.tar.xz
+1471701c8c36d6e81daa4c5777b6eaed947e7d87723f09998b18e31fb16d848e  kali-nethunter-rootfs-nano-i386.tar.xz

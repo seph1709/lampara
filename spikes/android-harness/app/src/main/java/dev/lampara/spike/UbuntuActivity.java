@@ -40,7 +40,6 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.security.MessageDigest;
-import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
@@ -59,7 +58,6 @@ import java.util.stream.Stream;
  * command state (yellow block travelling: running; white: done; red: failed) and the directory.
  */
 public final class UbuntuActivity extends Activity implements TerminalView.Listener, TerminalView.ModifierListener {
-    private static final String RELEASE_URL = "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/";
     private static final String MARKER = ".lampara-installed";
     private static final long PULSE_MS = 140;
 
@@ -72,9 +70,34 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
     private boolean commandRunning;
     private String cwd = "";
 
+    /** The distribution the terminal runs; each is installed in its own folder. */
+    private Distro distro = Distro.UBUNTU;
+
     private File rootfs() {
-        return new File(getFilesDir(), "ubuntu");
+        return rootfs(distro);
     }
+
+    private File rootfs(Distro d) {
+        return new File(getFilesDir(), d.dir);
+    }
+
+    boolean installed(Distro d) {
+        return new File(rootfs(d), MARKER).exists();
+    }
+
+    /** The one chosen last, else any installed one (Ubuntu first), else null. */
+    private Distro chosen() {
+        Distro d = Distro.byId(getSharedPreferences(PREFS, MODE_PRIVATE).getString(DISTRO_KEY, ""));
+        if (d != null && installed(d)) return d;
+        for (Distro o : Distro.ALL) if (installed(o)) return o;
+        return null;
+    }
+
+    Distro distro() {
+        return distro;
+    }
+
+    private static final String DISTRO_KEY = "distro";
 
     @Override
     protected void onCreate(Bundle state) {
@@ -84,10 +107,13 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         session = newSession();
         term.attach(session, this);
         showLastCrash();
-        if (new File(rootfs(), MARKER).exists()) {
+        Distro d = chosen();
+        if (d != null) {
+            distro = d;
             runOnUiThread(this::startShell); // the terminal and the top bar belong to the main thread
         } else {
-            new Thread(this::install, "install").start();
+            system("Welcome to Lampara. Choose a Linux distribution to install.");
+            showDistros(true);
         }
     }
 
@@ -198,7 +224,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
     }
 
     /** The menu everyone sees. */
-    private static final String[] ACTIONS = {"Paste", "Clear screen", "Update packages", "Restart shell"};
+    private static final String[] ACTIONS = {"Paste", "Clear screen", "Update packages", "Switch distribution…", "Restart shell"};
 
     /**
      * Development and debugging, hidden until developer options are on (tap LAMPARA seven
@@ -251,7 +277,8 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
                 switch (ACTIONS[id]) {
                     case "Paste": pasteClipboard(); break;
                     case "Clear screen": clear(); break;
-                    case "Update packages": runCommand("apt-get update && apt-get upgrade -y"); break;
+                    case "Update packages": runCommand(distro.update); break;
+                    case "Switch distribution…": showDistros(false); break;
                     default: restartShell();
                 }
             }
@@ -477,17 +504,24 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         try {
             File root = rootfs();
             installTools(root);
+            layout(root);
             ensureHostname(root);
             String loader = loader().getAbsolutePath();
-            String[] argv = {loader, "--root", root.getAbsolutePath(), "/bin/bash", "--rcfile", "/.lampara/bashrc", "-i"};
+            boolean bash = new File(root, "usr/bin/bash").exists() || new File(root, "bin/bash").exists();
+            String[] argv = bash
+                    ? new String[] {loader, "--root", root.getAbsolutePath(), "/bin/bash", "--rcfile", "/.lampara/bashrc", "-i"}
+                    : new String[] {loader, "--root", root.getAbsolutePath(), "/bin/sh", "-l"};
             String[] env = {
-                // Nothing of Android's environment leaks into Ubuntu. ~/.local/bin first, as
+                // Nothing of Android's environment leaks into Linux. ~/.local/bin first, as
                 // Ubuntu's ~/.profile does: user installers (pipx, uv, Claude Code) put
                 // programs there, and they should work without editing PATH.
                 "PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
                 "HOME=/root", "USER=root", "LOGNAME=root", "SHELL=/bin/bash",
                 "TERM=xterm-256color", "COLORTERM=truecolor", "LANG=C.UTF-8",
                 "TMPDIR=/tmp", "TZ=" + timeZone(root),
+                // Root here is the app's user to the kernel: no raw sockets. nmap then picks
+                // the scans that work (TCP connect) instead of quitting on a SYN scan.
+                "NMAP_UNPRIVILEGED=1",
             };
             session.start(loader, argv, env, new File(root, "root").getAbsolutePath());
             keepRunning(true);
@@ -546,40 +580,39 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         if (session != null) session.close();
         session = newSession();
         term.attach(session, this);
-        system("Restarting bash");
+        system("Restarting the shell");
         startShell();
     }
 
     // ------------------------------------------------------------------ install
 
-    private void install() {
-        String arch = Build.SUPPORTED_ABIS[0].equals("x86_64") ? "amd64" : "arm64";
-        File root = rootfs();
-        File archive = new File(getCacheDir(), "ubuntu-base.tar.gz");
+    /**
+     * Downloads, verifies, unpacks and sets up `d`, then switches to it. The image is checked
+     * before anything is unpacked: against the SHA-256 its project lists over HTTPS, or its
+     * OpenPGP signature by the project's key built into the app (Arch Linux ARM).
+     */
+    private void install(Distro d) {
+        String arch = Distro.deviceArch(Build.SUPPORTED_ABIS[0]);
+        File root = rootfs(d);
+        File archive = new File(getCacheDir(), d.id + "-rootfs.tar");
         try {
-            system("Installing Ubuntu 24.04 (" + arch + ")");
-            setStatus("Fetching checksums…");
-            String sums = fetchText(RELEASE_URL + "SHA256SUMS");
-            Matcher m = Pattern.compile("([0-9a-f]{64}) [ *]?(ubuntu-base-24\\.04(\\.\\d+)?-base-" + arch + "\\.tar\\.gz)").matcher(sums);
-            String name = null, want = null;
-            int best = -1;
-            while (m.find()) {
-                int point = m.group(3) == null ? 0 : Integer.parseInt(m.group(3).substring(1));
-                if (point > best) {
-                    best = point;
-                    want = m.group(1);
-                    name = m.group(2);
-                }
+            system("Installing " + d.name + " (" + arch + ")");
+            setStatus("Finding the latest image…");
+            Distro.Image image = d.resolver.resolve(arch, fetcher);
+            append("Image: " + image.name + "\n");
+            java.security.Signature signed = null;
+            if (image.signature != null) {
+                signed = image.signature.start(d.signer);
+                append("Signed by: " + d.signer.fingerprint + "\n");
+            } else {
+                append("SHA-256 (published): " + image.sha256 + "\n");
             }
-            if (name == null) throw new IOException("no " + arch + " image listed in SHA256SUMS");
-            append("Image: " + name + "\nSHA-256 (Canonical): " + want + "\n");
-
-            String got = download(RELEASE_URL + name, archive);
-            if (!got.equals(want)) {
+            String got = download(image.url, archive, signed);
+            if (signed != null ? !image.signature.finish(signed, d.signer) : !got.equals(image.sha256)) {
                 archive.delete();
-                throw new IOException("checksum mismatch: got " + got);
+                throw new IOException(signed != null ? "the signature does not match: not the genuine image" : "checksum mismatch: got " + got);
             }
-            append("Checksum verified.\n");
+            append(signed != null ? "Signature verified.\n" : "Checksum verified.\n");
 
             setStatus("Unpacking…");
             deleteTree(root.toPath());
@@ -590,29 +623,224 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
             File tools = new File(root, ".lampara");
             if (!tools.mkdirs()) throw new IOException("cannot create " + tools);
             copyAsset("guest/" + Build.SUPPORTED_ABIS[0] + "/busybox", new File(tools, "busybox"));
+            new File(tools, "busybox").setExecutable(true, false);
             long t0 = System.nanoTime();
             Process tar = new ProcessBuilder(loader().getAbsolutePath(), "--root", root.getAbsolutePath(),
-                    "/.lampara/busybox", "tar", "-xzo", "-f", "-", "-C", "/")
+                    "/.lampara/busybox", "tar", "-x" + d.compression + "o", "-f", "-", "-C", "/")
                     .directory(root)
                     .redirectErrorStream(true)
                     .redirectInput(ProcessBuilder.Redirect.from(archive))
                     .start();
             String tarOut = new String(readAll(tar.getInputStream()), StandardCharsets.UTF_8);
+            // Device nodes cannot be made by an app, and are not needed: /dev is the phone's.
+            tarOut = tarOut.replaceAll("(?m)^tar: can't create node [^\n]*\n?", "");
             if (!tarOut.isEmpty()) append(tarOut);
             int code = tar.waitFor();
-            if (code != 0) throw new IOException("tar exited with " + code);
+            if (code != 0 && !tarOut.isEmpty()) throw new IOException("tar exited with " + code);
             append("Unpacked in " + (System.nanoTime() - t0) / 1_000_000 + " ms.\n");
             archive.delete();
+            if (d.wrapper != null) liftWrapper(root, d.wrapper.replace("{arch}", arch));
 
-            configureNetwork(root);
-            write(new File(root, MARKER), name + "\n");
-            system("Ubuntu is installed. Type a command below, or open the menu for shortcuts.");
-            runOnUiThread(this::startShell); // the terminal and the top bar belong to the main thread
+            setup(d, root);
+            if (d.firstRun != null) {
+                setStatus("Setting up " + d.name + "…");
+                int rc = runInside(root, d.firstRun);
+                if (rc != 0) throw new IOException("setup exited with " + rc);
+            }
+            write(new File(root, MARKER), image.name + "\n");
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(DISTRO_KEY, d.id).apply();
+            system(d.name + " is installed. Type a command below, or open the menu for shortcuts.");
+            runOnUiThread(() -> {
+                distro = d;
+                startShell();
+            });
         } catch (Throwable e) {
-            system("Install failed. Close and reopen the app to retry.");
+            archive.delete();
+            system("Install failed. Open the menu and choose Switch distribution… to try again.");
             append(e + "\n");
             setStatus("Install failed");
         }
+    }
+
+    private final Distro.Fetch fetcher = new Distro.Fetch() {
+        @Override
+        public String text(String url) throws IOException {
+            return fetchText(url);
+        }
+
+        @Override
+        public byte[] bytes(String url) throws IOException {
+            HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+            try (InputStream in = c.getInputStream()) {
+                return readAll(in);
+            } finally {
+                c.disconnect();
+            }
+        }
+    };
+
+    /** Moves everything out of the folder an archive wraps its root in (Kali: kali-arm64/). */
+    private static void liftWrapper(File root, String wrapper) throws IOException {
+        File w = new File(root, wrapper);
+        if (!w.isDirectory()) return;
+        File[] children = w.listFiles();
+        if (children != null) {
+            for (File c : children) {
+                Path target = new File(root, c.getName()).toPath();
+                if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) deleteTree(target);
+                Files.move(c.toPath(), target);
+            }
+        }
+        deleteTree(w.toPath());
+    }
+
+    /** What every distribution needs here, and the few things particular to one. */
+    private void setup(Distro d, File root) throws IOException {
+        layout(root);
+        configureNetwork(root);
+        // A machine ID (D-Bus, systemd tools: "uninitialized /etc/ detected"), as first boot makes.
+        File id = new File(root, "etc/machine-id");
+        if (!id.exists() || id.length() == 0) {
+            byte[] r = new byte[16];
+            new java.security.SecureRandom().nextBytes(r);
+            StringBuilder hex = new StringBuilder();
+            for (byte b : r) hex.append(String.format(java.util.Locale.ROOT, "%02x", b));
+            Files.deleteIfExists(id.toPath());
+            write(id, hex + "\n");
+        }
+        if (d == Distro.ARCH) {
+            // pacman downloads in a sandbox that needs Landlock, which Android gives apps no
+            // access to: its documented switch for kernels and containers without it.
+            File conf = new File(root, "etc/pacman.conf");
+            String text = new String(Files.readAllBytes(conf.toPath()), StandardCharsets.UTF_8);
+            if (!text.contains("\nDisableSandbox")) {
+                write(conf, text.replaceFirst("(?m)^\\[options\\]$", "[options]\n# Lampara: Android gives apps no Landlock, which the download sandbox needs\nDisableSandbox"));
+            }
+        }
+    }
+
+    /**
+     * The layout every rootfs gets (ADR-0020): dev, proc and sys empty and read-only, as in a
+     * container image (paths reaching them go to the phone's own trees); dev/shm the distro's
+     * own, since Android has none. Also mends installs from before (stray files in dev).
+     */
+    static void layout(File root) throws IOException {
+        for (String t : new String[] {"dev", "proc", "sys"}) {
+            File dir = new File(root, t);
+            Path p = dir.toPath();
+            if (Files.isSymbolicLink(p)) Files.delete(p);
+            if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("cannot create " + dir);
+            chmod(dir, 0755);
+            File[] children = dir.listFiles();
+            if (children != null) {
+                for (File c : children) if (!(t.equals("dev") && c.getName().equals("shm"))) deleteTree(c.toPath());
+            }
+        }
+        File shm = new File(root, "dev/shm");
+        if (!shm.isDirectory() && !shm.mkdirs()) throw new IOException("cannot create " + shm);
+        chmod(shm, 01777);
+        for (String t : new String[] {"dev", "proc", "sys"}) chmod(new File(root, t), 0555);
+    }
+
+    private static void chmod(File f, int mode) throws IOException {
+        try {
+            android.system.Os.chmod(f.getAbsolutePath(), mode);
+        } catch (android.system.ErrnoException e) {
+            throw new IOException("cannot set the mode of " + f, e);
+        }
+    }
+
+    /** Runs a shell command inside `root` as its root user, its output in the terminal. */
+    private int runInside(File root, String command) throws Exception {
+        Process p = new ProcessBuilder(loader().getAbsolutePath(), "--root", root.getAbsolutePath(), "/bin/sh", "-c", command)
+                .directory(root)
+                .redirectErrorStream(true)
+                .start();
+        p.getOutputStream().close();
+        byte[] buf = new byte[4096];
+        int n;
+        try (InputStream in = p.getInputStream()) {
+            while ((n = in.read(buf)) > 0) {
+                String out = new String(buf, 0, n, StandardCharsets.UTF_8);
+                if (!out.startsWith("lampara: platform")) append(out);
+            }
+        }
+        return p.waitFor();
+    }
+
+    // ------------------------------------------------------------------ distributions
+
+    /** The list of distributions: switch to an installed one, install another, or remove one. */
+    void showDistros(boolean firstRun) {
+        String arch = Distro.deviceArch(Build.SUPPORTED_ABIS[0]);
+        java.util.List<Distro> list = Distro.available(arch);
+        String[] items = new String[list.size()];
+        for (int i = 0; i < items.length; i++) {
+            Distro d = list.get(i);
+            String state = d == distro && installed(d) && session != null && session.running() ? "in use"
+                    : installed(d) ? "installed" : d.size + " download";
+            items[i] = d.name + "  ·  " + state + "\n" + d.about;
+        }
+        android.app.AlertDialog.Builder b = new android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle(firstRun ? "Choose a Linux distribution" : "Distributions")
+                .setItems(items, (dlg, which) -> chooseDistro(list.get(which)));
+        if (!firstRun) b.setNegativeButton(android.R.string.cancel, null);
+        android.app.AlertDialog dialog = b.create();
+        dialog.setCancelable(!firstRun);
+        dialog.setCanceledOnTouchOutside(!firstRun);
+        dialog.show();
+    }
+
+    private void chooseDistro(Distro d) {
+        if (!installed(d)) {
+            if (session != null) session.close();
+            session = newSession();
+            term.attach(session, this);
+            new Thread(() -> install(d), "install").start();
+            return;
+        }
+        if (d == distro && session != null && session.running()) return;
+        if (d == distro) {
+            switchTo(d);
+            return;
+        }
+        new android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle(d.name)
+                .setItems(new String[] {"Switch to " + d.name, "Remove " + d.name + " and all its files"}, (dlg, which) -> {
+                    if (which == 0) switchTo(d);
+                    else confirmRemove(d);
+                })
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
+    }
+
+    private void switchTo(Distro d) {
+        distro = d;
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(DISTRO_KEY, d.id).apply();
+        if (session != null) session.close();
+        session = newSession();
+        term.attach(session, this);
+        system("Switched to " + d.name);
+        startShell();
+    }
+
+    private void confirmRemove(Distro d) {
+        new android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Remove " + d.name + "?")
+                .setMessage("Everything inside it is deleted: installed programs, and the files in its home folders. This cannot be undone.")
+                .setPositiveButton("Remove", (dlg, w) -> new Thread(() -> {
+                    try {
+                        // Deleting a removed distribution's marker first: a half-deleted one is
+                        // never offered as installed.
+                        Files.deleteIfExists(new File(rootfs(d), MARKER).toPath());
+                        deleteTree(rootfs(d).toPath());
+                        system(d.name + " was removed.");
+                    } catch (IOException e) {
+                        system("Could not remove " + d.name + ": " + e.getMessage());
+                    }
+                }, "remove").start())
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
     }
 
     private String fetchText(String url) throws IOException {
@@ -624,8 +852,8 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         }
     }
 
-    /** Downloads to {@code dest}, returning the file's SHA-256 in hex. */
-    private String download(String url, File dest) throws Exception {
+    /** Downloads to {@code dest}, returning the file's SHA-256 in hex; feeds `signed` too. */
+    private String download(String url, File dest, java.security.Signature signed) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         MessageDigest sha = MessageDigest.getInstance("SHA-256");
         long total = c.getContentLengthLong(), done = 0, lastShown = -1;
@@ -635,6 +863,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
             while ((n = in.read(buf)) > 0) {
                 out.write(buf, 0, n);
                 sha.update(buf, 0, n);
+                if (signed != null) signed.update(buf, 0, n);
                 done += n;
                 long mb = done >> 20;
                 if (mb != lastShown) {
@@ -650,7 +879,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         return hex.toString();
     }
 
-    /** DNS servers from Android into Ubuntu's resolv.conf; a minimal hosts file. */
+    /** DNS servers from Android into the distribution's resolv.conf; a minimal hosts file. */
     private void configureNetwork(File root) throws IOException {
         StringBuilder resolv = new StringBuilder();
         try {
@@ -668,7 +897,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
     }
 
     /**
-     * The machine's own name resolves, as on any Ubuntu install: sudo and others look it up
+     * The machine's own name resolves, as on any Linux install: sudo and others look it up
      * ("sudo: unable to resolve host"). Added once, keeping whatever else /etc/hosts holds.
      */
     private static void ensureHostname(File root) {
@@ -697,14 +926,6 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         }
         copyAsset("diagnose.sh", new File(tools, "diagnose.sh"));
         copyAsset("bashrc", new File(tools, "bashrc"));
-        // POSIX shared memory and semaphores: Android has no /dev/shm; the runtime maps it here.
-        File shm = new File(root, "dev/shm");
-        if (!shm.isDirectory() && !shm.mkdirs()) throw new IOException("cannot create " + shm);
-        try {
-            android.system.Os.chmod(shm.getAbsolutePath(), 01777);
-        } catch (android.system.ErrnoException e) {
-            throw new IOException("cannot set the mode of " + shm, e);
-        }
     }
 
     private File loader() {

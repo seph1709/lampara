@@ -1,0 +1,1 @@
+signed data for the verifier test
