@@ -453,6 +453,40 @@ pub fn resolve(root_fd: i32, path: &[u8], follow_last: bool) -> Result<At, Errno
             return Ok(At::keep(&stack, depth, &name[..comp_len]));
         }
 
+        // An inner component is nearly always a plain directory: open it first, one syscall.
+        // Only when that fails as "not a directory" (a symlink, under O_NOFOLLOW) is the link
+        // read. Asking readlinkat first cost two syscalls per directory on every path.
+        if !is_last {
+            if depth + 1 >= MAX_DEPTH {
+                close_all(&stack, depth);
+                return Err(Errno::ENAMETOOLONG);
+            }
+            // SAFETY: openat on our directory descriptor with a NUL-terminated name.
+            let fd = sys::check(unsafe {
+                syscall6(
+                    nr::OPENAT,
+                    stack[depth] as usize,
+                    name.as_ptr() as usize,
+                    (O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) as usize,
+                    0,
+                    0,
+                    0,
+                )
+            });
+            match fd {
+                Ok(fd) => {
+                    depth += 1;
+                    stack[depth] = fd as i32;
+                    continue;
+                }
+                Err(Errno::ENOTDIR) => {} // a symlink, or a file: the link check decides
+                Err(e) => {
+                    close_all(&stack, depth);
+                    return Err(e);
+                }
+            }
+        }
+
         // SAFETY: readlinkat on our directory descriptor; writes at most PATH_MAX - 1 bytes.
         let link = sys::check(unsafe {
             syscall6(

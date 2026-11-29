@@ -455,6 +455,18 @@ fn host_cwd(out: &mut PathBuf) -> Result<(), Errno> {
 }
 
 unsafe fn open_at(dirfd: usize, ptr: usize, flags: usize, mode: usize) -> isize {
+    // One name: the kernel's own open, kept from following a final symlink (which would
+    // resolve against Android's root); a symlink (ELOOP) takes the full route. Not for O_PATH:
+    // with O_NOFOLLOW it opens the link itself instead of failing.
+    if flags as u32 & O_PATH == 0 && kernel_name(ptr) {
+        let r = sys6(nr::OPENAT, [dirfd, ptr, flags | O_NOFOLLOW as usize, mode, 0, 0]);
+        if r >= 0 || (r != err(Errno::ELOOP) && r != err(Errno::EACCES)) {
+            return r;
+        }
+        if r == err(Errno::ELOOP) && flags as u32 & O_NOFOLLOW != 0 {
+            return r; // the guest asked not to follow: ELOOP is its answer
+        }
+    }
     // SAFETY: the guest passed this pointer as a path argument of the trapped call.
     let p = match unsafe { PathBuf::from_guest(ptr) } {
         Ok(p) => p,
@@ -591,9 +603,81 @@ unsafe fn with_opath(
 const EMPTY: &[u8; 1] = b"\0";
 
 /// `newfstatat` semantics; `a` is the call as `newfstatat(dirfd, path, buf, flags)`.
+
+// ---------------------------------------------------------------- the kernel's own lookup
+//
+// A path relative to a directory descriptor (or the working directory) made of one name, the
+// way find, git, tar, ls -l and most directory walkers ask, resolves in the kernel exactly as
+// the runtime's own walk would: the directory is already inside the rootfs (or a host tree,
+// where the kernel's answer is the right one), and one name has no `..` to climb out and no
+// inner symlink to resolve against the wrong root. Only a final symlink that must be followed
+// needs the walk (its target belongs to the rootfs), and names the runtime itself stands in
+// for. Such calls are answered with the guest's own call: one syscall instead of six (35x the
+// native cost before, measured with spikes/regress/bench_stat.c).
+
+/// Whether the kernel can resolve the guest's relative name itself (see above).
+fn kernel_name(ptr: usize) -> bool {
+    if ptr == 0 {
+        return false;
+    }
+    let mut name = [0u8; 16];
+    let mut n = 0;
+    loop {
+        // SAFETY: the guest passed a NUL-terminated path; reading stops at its NUL.
+        let c = unsafe { *((ptr + n) as *const u8) };
+        if c == 0 {
+            break;
+        }
+        if c == b'/' {
+            return false;
+        }
+        if n < name.len() {
+            name[n] = c;
+        }
+        n += 1;
+        if n > 255 {
+            return false;
+        }
+    }
+    let name = &name[..n.min(16)];
+    if n > 16 {
+        return true; // longer than any name below
+    }
+    !matches!(
+        name,
+        b"" | b"." | b".."
+            // The rootfs's placeholders for the host trees (ADR-0020).
+            | b"dev" | b"proc" | b"sys"
+            // Names under /proc the runtime stands in for (procfs.rs, proc links).
+            | b"cmdline" | b"mounts" | b"mountinfo" | b"uptime" | b"loadavg" | b"stat"
+            | b"version" | b"exe" | b"fd" | b"root" | b"cwd"
+    )
+}
+
+fn mode_is_symlink(mode: u32) -> bool {
+    mode & 0o170000 == 0o120000
+}
+
 unsafe fn stat_at(ptr: usize, buf: usize, flags: usize, a: [usize; 6]) -> isize {
     let nofollow = flags & AT_SYMLINK_NOFOLLOW as usize != 0;
     let rest = flags & !((AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) as usize);
+    if kernel_name(ptr) {
+        let r = sys6(nr::NEWFSTATAT, [a[0], ptr, buf, rest | AT_SYMLINK_NOFOLLOW as usize, 0, 0]);
+        // SAFETY: the kernel filled the guest's struct stat.
+        let link = r == 0 && mode_is_symlink(unsafe { ((buf + STAT_MODE) as *const u32).read_unaligned() });
+        if r == 0 && !(link && !nofollow) {
+            // SAFETY: as above.
+            unsafe {
+                own(buf, STAT_UID);
+                add_links(buf, false);
+            }
+            return 0;
+        }
+        if r != 0 && r != err(Errno::EACCES) {
+            return r; // ENOENT, ENOTDIR, ...: the walk would say the same
+        }
+        // A symlink to follow, or a refusal root may override: the full route below.
+    }
     // SAFETY: the guest passed these pointers as arguments of the trapped call.
     unsafe {
         let r = with_opath(a[0], ptr, nofollow, nr::NEWFSTATAT, a, |fd| {
@@ -728,6 +812,24 @@ unsafe fn statx_at(a: [usize; 6]) -> isize {
     let flags = a[2];
     let nofollow = flags & AT_SYMLINK_NOFOLLOW as usize != 0;
     let rest = flags & !((AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) as usize);
+    if kernel_name(a[1]) {
+        // struct statx: stx_mode (u16) at 28; the kernel fills it whenever it is asked for
+        // anything (STATX_TYPE is always returned).
+        let r = sys6(nr::STATX, [a[0], a[1], rest | AT_SYMLINK_NOFOLLOW as usize, a[3], a[4], 0]);
+        // SAFETY: the kernel filled the guest's struct statx.
+        let link = r == 0 && mode_is_symlink(unsafe { ((a[4] + 28) as *const u16).read_unaligned() } as u32);
+        if r == 0 && !(link && !nofollow) {
+            // SAFETY: as above.
+            unsafe {
+                own(a[4], STATX_UID);
+                add_links(a[4], true);
+            }
+            return 0;
+        }
+        if r != 0 && r != err(Errno::EACCES) {
+            return r;
+        }
+    }
     // SAFETY: the guest passed these pointers as arguments of the trapped call; the syscall reads or
     // writes them exactly as the guest's own call would.
     unsafe {
