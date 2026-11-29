@@ -106,15 +106,35 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         buildUi();
         session = newSession();
         term.attach(session, this);
-        showLastCrash();
-        Distro d = chosen();
-        if (d != null) {
-            distro = d;
-            runOnUiThread(this::startShell); // the terminal and the top bar belong to the main thread
-        } else {
-            system("Welcome to Lampara. Choose a Linux distribution to install.");
-            showDistros(true);
+        // After the first layout: text printed before the terminal knows its width went into
+        // an 80-column grid and was cut when it narrowed to the screen ("Choose a Linux distr").
+        whenLaidOut(() -> {
+            showLastCrash();
+            Distro d = chosen();
+            if (d != null) {
+                distro = d;
+                startShell();
+            } else {
+                system("Welcome to Lampara. Choose a Linux distribution to install.");
+                showDistros(true);
+            }
+        });
+    }
+
+    /** Runs `r` once the terminal has been laid out (its grid sized to the screen). */
+    private void whenLaidOut(Runnable r) {
+        if (term.getWidth() > 0) {
+            r.run();
+            return;
         }
+        term.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+            @Override
+            public void onLayoutChange(View v, int l, int t, int ri, int b, int ol, int ot, int or, int ob) {
+                if (v.getWidth() == 0) return;
+                v.removeOnLayoutChangeListener(this);
+                v.post(r); // after this layout pass, which resizes the grid
+            }
+        });
     }
 
     @Override
@@ -135,15 +155,18 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
     }
 
     private TerminalSession newSession() {
-        return new TerminalSession(24, 80, new TerminalEmulator.Client() {
+        TerminalSession[] self = new TerminalSession[1];
+        self[0] = new TerminalSession(24, 80, new TerminalEmulator.Client() {
             @Override public void reply(byte[] b) { }
             @Override public void onDirectory(String path) { setDirectory(path); }
             @Override public void onCommandStart() { commandStarted(); }
             @Override public void onCommandDone(int code) { commandDone(code); }
         }, new TerminalSession.Listener() {
             @Override public void onScreenChanged() { term.onScreenChanged(); }
-            @Override public void onExit(int code) { shellExited(code); }
+            // A session closed on purpose (switching distribution, restarting) is not news.
+            @Override public void onExit(int code) { if (self[0] == session) shellExited(code); }
         });
+        return self[0];
     }
 
     // ------------------------------------------------------------------ layout
@@ -511,7 +534,22 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
             String[] argv = bash
                     ? new String[] {loader, "--root", root.getAbsolutePath(), "/bin/bash", "--rcfile", "/.lampara/bashrc", "-i"}
                     : new String[] {loader, "--root", root.getAbsolutePath(), "/bin/sh", "-l"};
-            String[] env = {
+            String[] env = linuxEnv(root);
+            session.start(loader, argv, env, new File(root, "root").getAbsolutePath());
+            keepRunning(true);
+            showStatus();
+        } catch (Throwable e) { // UnsatisfiedLinkError too: the terminal library is missing
+            system("Cannot start the terminal: " + e);
+        }
+    }
+
+    /**
+     * The environment every Linux program here starts with (the shell, first-time setup).
+     * Nothing of Android's leaks in: its PATH names /system/bin and /apex, which do not exist
+     * inside the distribution ("apk: not found").
+     */
+    private static String[] linuxEnv(File root) {
+        return new String[] {
                 // Nothing of Android's environment leaks into Linux. ~/.local/bin first, as
                 // Ubuntu's ~/.profile does: user installers (pipx, uv, Claude Code) put
                 // programs there, and they should work without editing PATH.
@@ -523,12 +561,6 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
                 // the scans that work (TCP connect) instead of quitting on a SYN scan.
                 "NMAP_UNPRIVILEGED=1",
             };
-            session.start(loader, argv, env, new File(root, "root").getAbsolutePath());
-            keepRunning(true);
-            showStatus();
-        } catch (Throwable e) { // UnsatisfiedLinkError too: the terminal library is missing
-            system("Cannot start the terminal: " + e);
-        }
     }
 
     /**
@@ -577,8 +609,9 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
     }
 
     private void restartShell() {
-        if (session != null) session.close();
+        TerminalSession old = session;
         session = newSession();
+        if (old != null) old.close(); // after the swap: its exit is then not reported
         term.attach(session, this);
         system("Restarting the shell");
         startShell();
@@ -708,6 +741,17 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
             Files.deleteIfExists(id.toPath());
             write(id, hex + "\n");
         }
+        // The phone's time zone as the system's own, as an installed system has it: tzdata (and
+        // others) then keeps it instead of stopping apt to ask "Geographic area:".
+        String zone = java.util.TimeZone.getDefault().getID();
+        if (new File(root, "usr/share/zoneinfo/" + zone).isFile() || zone.contains("/")) {
+            File localtime = new File(root, "etc/localtime");
+            if (!Files.exists(localtime.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                Files.createSymbolicLink(localtime.toPath(), new File("/usr/share/zoneinfo/" + zone).toPath());
+            }
+            File tz = new File(root, "etc/timezone");
+            if (!tz.exists()) write(tz, zone + "\n");
+        }
         if (d == Distro.ARCH) {
             // pacman downloads in a sandbox that needs Landlock, which Android gives apps no
             // access to: its documented switch for kernels and containers without it.
@@ -752,10 +796,16 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
 
     /** Runs a shell command inside `root` as its root user, its output in the terminal. */
     private int runInside(File root, String command) throws Exception {
-        Process p = new ProcessBuilder(loader().getAbsolutePath(), "--root", root.getAbsolutePath(), "/bin/sh", "-c", command)
-                .directory(root)
-                .redirectErrorStream(true)
-                .start();
+        ProcessBuilder pb = new ProcessBuilder(loader().getAbsolutePath(), "--root", root.getAbsolutePath(), "/bin/sh", "-c", command)
+                .directory(new File(root, "root").isDirectory() ? new File(root, "root") : root)
+                .redirectErrorStream(true);
+        java.util.Map<String, String> env = pb.environment();
+        env.clear();
+        for (String kv : linuxEnv(root)) {
+            int eq = kv.indexOf('=');
+            env.put(kv.substring(0, eq), kv.substring(eq + 1));
+        }
+        Process p = pb.start();
         p.getOutputStream().close();
         byte[] buf = new byte[4096];
         int n;
@@ -793,8 +843,9 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
 
     private void chooseDistro(Distro d) {
         if (!installed(d)) {
-            if (session != null) session.close();
+            TerminalSession old = session;
             session = newSession();
+            if (old != null) old.close(); // after the swap: its exit is then not reported
             term.attach(session, this);
             new Thread(() -> install(d), "install").start();
             return;
@@ -817,8 +868,9 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
     private void switchTo(Distro d) {
         distro = d;
         getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(DISTRO_KEY, d.id).apply();
-        if (session != null) session.close();
+        TerminalSession old = session;
         session = newSession();
+        if (old != null) old.close(); // after the swap: its exit is then not reported
         term.attach(session, this);
         system("Switched to " + d.name);
         startShell();

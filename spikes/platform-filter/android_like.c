@@ -37,6 +37,18 @@ int main(int argc, char **argv) {
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ARCH, 1, 0),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+#ifdef __x86_64__
+        // x86_64's older calls that bionic does not use, refused on Android x86_64 (found on an
+        // Android 15 emulator: busybox tar's dup2). Each jumps to the TRAP after the list.
+#define OLD(n, k) BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, n, (12 - (k)) + 1, 0)
+        OLD(__NR_dup2, 0), OLD(__NR_pipe, 1), OLD(__NR_poll, 2), OLD(__NR_select, 3),
+        OLD(__NR_epoll_wait, 4), OLD(__NR_epoll_create, 5), OLD(__NR_inotify_init, 6),
+        OLD(__NR_eventfd, 7), OLD(__NR_signalfd, 8), OLD(__NR_alarm, 9), OLD(__NR_getpgrp, 10),
+        OLD(__NR_time, 11), OLD(__NR_pause, 12),
+        BPF_JUMP(BPF_JMP | BPF_JA, 1, 0, 0),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
+#undef OLD
+#endif
 #ifdef __NR_link
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_link, 7, 0),
 #else
