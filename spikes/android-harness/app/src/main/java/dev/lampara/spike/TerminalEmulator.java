@@ -34,6 +34,20 @@ final class TerminalEmulator {
 
         /** OSC 133;C: a command started (its output follows). */
         default void onCommandStart() {}
+
+        /**
+         * OSC 7701;open;TOKEN;TARGET from lampara-open (xdg-open, $BROWSER): open a URL or a
+         * guest file in an Android app. Delivered only with the session's token (see
+         * {@link #setOpenToken}): text a program merely prints cannot open anything.
+         */
+        default void onOpenRequest(String target) {}
+    }
+
+    /** The secret lampara-open must present (LAMPARA_TOKEN in the session's environment). */
+    private String openToken;
+
+    void setOpenToken(String token) {
+        openToken = token;
     }
 
     // ---------------------------------------------------------------- cells and styles
@@ -234,6 +248,43 @@ final class TerminalEmulator {
             b.setLength(end);
         }
         if (abs < l1 && !r.wrapped) b.append('\n');
+    }
+
+    private static final java.util.regex.Pattern URL = java.util.regex.Pattern.compile(
+            "(?:https?|ftp|file)://[^\\s<>\"'`]+|www\\.[^\\s<>\"'`]+");
+
+    /**
+     * The URL under cell (abs, col), joining lines the terminal wrapped (a long URL spans
+     * several), or null. Trailing sentence punctuation and an unmatched closing bracket are
+     * not part of it.
+     */
+    String urlAt(long abs, int col) {
+        long first = abs, last = abs;
+        Row r;
+        while ((r = lineAt(first - 1)) != null && r.wrapped) first--;
+        while ((r = lineAt(last)) != null && r.wrapped && lineAt(last + 1) != null) last++;
+        StringBuilder text = new StringBuilder();
+        int at = -1;
+        for (long l = first; l <= last; l++) {
+            Row row = lineAt(l);
+            if (row == null) break;
+            for (int c = 0; c < row.cp.length; c++) {
+                if (l == abs && c == col) at = text.length();
+                int cp = row.cp[c];
+                if (cp == WIDE_TAIL) continue;
+                text.appendCodePoint(cp == 0 ? ' ' : cp);
+            }
+        }
+        if (at < 0) return null;
+        java.util.regex.Matcher m = URL.matcher(text);
+        while (m.find()) {
+            int start = m.start(), end = m.end();
+            while (end > start && ".,;:!?".indexOf(text.charAt(end - 1)) >= 0) end--;
+            String url = text.substring(start, end);
+            if (url.endsWith(")") && url.indexOf('(') < 0) url = url.substring(0, url.length() - 1);
+            if (at >= start && at < start + url.length()) return url.startsWith("www.") ? "https://" + url : url;
+        }
+        return null;
     }
 
     /** Characters that belong to a word for long-press selection: paths, URLs, flags, hashes. */
@@ -680,6 +731,13 @@ final class TerminalEmulator {
             }
             case "10": if (arg.equals("?")) reply("\033]10;rgb:f2f2/f2f2/f2f2\033\\"); break;
             case "11": if (arg.equals("?")) reply("\033]11;rgb:0909/0909/0909\033\\"); break;
+            case "7701": { // open;TOKEN;TARGET
+                String[] f = arg.split(";", 3);
+                if (f.length == 3 && f[0].equals("open") && openToken != null && openToken.equals(f[1]) && !f[2].isEmpty()) {
+                    client.onOpenRequest(f[2]);
+                }
+                break;
+            }
             case "133":
                 if (arg.startsWith("C")) client.onCommandStart();
                 else if (arg.startsWith("D")) {

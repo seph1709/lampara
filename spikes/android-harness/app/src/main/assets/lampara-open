@@ -1,0 +1,25 @@
+#!/bin/sh
+# Opens a URL or a file in the phone's apps: lampara-open <url or file>
+# Also installed as xdg-open, and named by $BROWSER, so programs that open links (login
+# flows, `npm` and Node's `open`, Python's webbrowser) reach the phone's browser.
+# It asks the Lampara terminal through an escape sequence with the session's token
+# ($LAMPARA_TOKEN): text that programs merely print cannot open anything.
+if [ $# -lt 1 ]; then
+    echo "usage: lampara-open <url or file>" >&2
+    exit 2
+fi
+target="$1"
+case "$target" in
+    *://*|mailto:*|tel:*|geo:*) ;;
+    *)
+        if [ ! -e "$target" ]; then
+            echo "lampara-open: $target: no such file" >&2
+            exit 1
+        fi
+        target="$(readlink -f -- "$target")"
+        ;;
+esac
+if [ -z "$LAMPARA_TOKEN" ] || ! printf '\033]7701;open;%s;%s\007' "$LAMPARA_TOKEN" "$target" > /dev/tty 2>/dev/null; then
+    echo "lampara-open: not inside a Lampara terminal session" >&2
+    exit 1
+fi

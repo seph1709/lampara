@@ -13,12 +13,16 @@
     <!-- the phone's shared storage inside Linux (~/storage, /sdcard): asked for from the menu -->
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
         tools:ignore="ScopedStorage" />
+    <!-- Android 10 has no "all files access": its storage permission, with legacy storage -->
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
 
     <application
         android:label="Lampara"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher"
         android:networkSecurityConfig="@xml/network_security"
+        android:requestLegacyExternalStorage="true"
         android:extractNativeLibs="true"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
         <activity
@@ -30,6 +34,12 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- lampara-open: files handed to other apps, read-only, one grant per open -->
+        <provider
+            android:name=".LinuxFiles"
+            android:authorities="dev.lampara.spike.files"
+            android:exported="false"
+            android:grantUriPermissions="true" />
         <service
             android:name=".SessionService"
             android:exported="false"

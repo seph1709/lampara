@@ -52,6 +52,9 @@ final class TerminalView extends View {
 
         /** The view's grid size changed. */
         void onGridChanged(int rows, int cols);
+
+        /** A tap on a link (a URL in the output). */
+        default void onLinkTapped(String url) {}
     }
 
     private TerminalSession session;
@@ -113,6 +116,13 @@ final class TerminalView extends View {
                 // the tap as a click where the finger was, as a mouse click in a desktop terminal.
                 if (session != null && session.emulator.mouseMode() != 0) {
                     click(e.getX(), e.getY());
+                } else if (session != null && listener != null && cellW > 0) {
+                    // A link under the finger opens; anywhere else the tap brings the keyboard.
+                    String url = session.emulator.urlAt(lineAtY(e.getY()), colAt(e.getX()));
+                    if (url != null) {
+                        listener.onLinkTapped(url);
+                        return true;
+                    }
                 }
                 performClick();
                 return true;

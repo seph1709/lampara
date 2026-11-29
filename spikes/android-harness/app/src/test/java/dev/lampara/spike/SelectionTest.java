@@ -77,4 +77,37 @@ public class SelectionTest {
         assertEquals("\033[M" + (char) 32 + (char) 37 + (char) 35 + "\033[M" + (char) 35 + (char) 37 + (char) 35,
                 TerminalEmulator.mouseClick(false, 5, 3));
     }
+
+    @Test
+    public void aTapFindsTheLinkUnderIt() {
+        TerminalEmulator t = term(4, 30, "see https://claude.ai/login?code=ab12, then\r\n");
+        long l = t.scrolledTotal();
+        assertEquals("https://claude.ai/login?code=ab12", t.urlAt(l, 10));
+        assertNull("not on a link", t.urlAt(l, 1));
+    }
+
+    @Test
+    public void aWrappedLinkIsFoundWhole() {
+        TerminalEmulator t = term(4, 20, "go https://example.com/a/very/long/path ok\r\n");
+        long l = t.scrolledTotal();
+        String expected = "https://example.com/a/very/long/path";
+        assertEquals(expected, t.urlAt(l, 5));
+        assertEquals("from its second line", expected, t.urlAt(l + 1, 3));
+    }
+
+    @Test
+    public void openRequestsNeedTheSessionToken() {
+        String[] opened = {null};
+        TerminalEmulator t = new TerminalEmulator(4, 40, 10, new TerminalEmulator.Client() {
+            @Override public void reply(byte[] b) { }
+            @Override public void onOpenRequest(String target) { opened[0] = target; }
+        });
+        t.setOpenToken("s3cret");
+        byte[] forged = "\033]7701;open;guess;https://evil.example\007".getBytes(StandardCharsets.UTF_8);
+        t.append(forged, 0, forged.length);
+        assertNull("a request without the token is ignored", opened[0]);
+        byte[] real = "\033]7701;open;s3cret;https://claude.ai\007".getBytes(StandardCharsets.UTF_8);
+        t.append(real, 0, real.length);
+        assertEquals("https://claude.ai", opened[0]);
+    }
 }

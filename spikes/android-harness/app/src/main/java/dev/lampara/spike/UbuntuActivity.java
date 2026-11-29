@@ -162,12 +162,54 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
             @Override public void onDirectory(String path) { setDirectory(path); }
             @Override public void onCommandStart() { commandStarted(); }
             @Override public void onCommandDone(int code) { commandDone(code); }
+            @Override public void onOpenRequest(String target) { openTarget(target); }
         }, new TerminalSession.Listener() {
             @Override public void onScreenChanged() { term.onScreenChanged(); }
             // A session closed on purpose (switching distribution, restarting) is not news.
             @Override public void onExit(int code) { if (self[0] == session) shellExited(code); }
         });
+        self[0].emulator.setOpenToken(openToken);
         return self[0];
+    }
+
+    /** A tap on a link in the terminal. */
+    @Override
+    public void onLinkTapped(String url) {
+        openTarget(url);
+    }
+
+    /**
+     * Opens a URL, or a Linux file (a guest path), in the app Android picks for it. Files are
+     * served read-only through LinuxFiles; /storage and /sdcard are the phone's own.
+     */
+    void openTarget(String target) {
+        try {
+            Intent i;
+            if (target.contains("://") || target.matches("(mailto|tel|geo):.*")) {
+                i = new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(target));
+            } else {
+                File f = target.startsWith("/storage/") || target.startsWith("/sdcard/")
+                        ? new File(target) : new File(rootfs(), target.replaceFirst("^/+", ""));
+                if (!f.isFile()) {
+                    toast("Cannot open " + target + ": not a file");
+                    return;
+                }
+                i = new Intent(Intent.ACTION_VIEW);
+                i.setDataAndType(LinuxFiles.uriFor(f), LinuxFiles.mimeOf(f.getName()));
+                i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                i = Intent.createChooser(i, "Open " + f.getName());
+            }
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+        } catch (android.content.ActivityNotFoundException e) {
+            toast("No app can open " + target);
+        } catch (RuntimeException e) {
+            toast("Cannot open " + target);
+        }
+    }
+
+    private void toast(String text) {
+        runOnUiThread(() -> android.widget.Toast.makeText(this, text, android.widget.Toast.LENGTH_SHORT).show());
     }
 
     // ------------------------------------------------------------------ layout
@@ -634,12 +676,28 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
      * Nothing of Android's leaks in: its PATH names /system/bin and /apex, which do not exist
      * inside the distribution ("apk: not found").
      */
-    private static String[] linuxEnv(File root) {
+    /**
+     * The secret lampara-open presents to the terminal (TerminalEmulator.onOpenRequest), new
+     * each launch: only programs started in these sessions know it.
+     */
+    private final String openToken = randomHex(16);
+
+    private static String randomHex(int bytes) {
+        byte[] r = new byte[bytes];
+        new java.security.SecureRandom().nextBytes(r);
+        StringBuilder b = new StringBuilder();
+        for (byte x : r) b.append(String.format(java.util.Locale.ROOT, "%02x", x));
+        return b.toString();
+    }
+
+    private String[] linuxEnv(File root) {
         return new String[] {
                 // Nothing of Android's environment leaks into Linux. ~/.local/bin first, as
                 // Ubuntu's ~/.profile does: user installers (pipx, uv, Claude Code) put
                 // programs there, and they should work without editing PATH.
-                "PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                // /.lampara/bin last: lampara-open and a fallback xdg-open, after the distro's own.
+                "PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/.lampara/bin",
+                "BROWSER=/.lampara/bin/lampara-open", "LAMPARA_TOKEN=" + openToken,
                 "HOME=/root", "USER=root", "LOGNAME=root", "SHELL=/bin/bash",
                 "TERM=xterm-256color", "COLORTERM=truecolor", "LANG=C.UTF-8",
                 "TMPDIR=/tmp", "TZ=" + timeZone(root),
@@ -907,9 +965,11 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
     // ------------------------------------------------------------------ phone storage
 
     /** Whether Linux can reach the phone's shared storage (Android's "All files access"). */
-    private static boolean storageAllowed() {
+    private boolean storageAllowed() {
         try {
-            return android.os.Environment.isExternalStorageManager();
+            if (Build.VERSION.SDK_INT >= 30) return android.os.Environment.isExternalStorageManager();
+            // Android 10: the storage permission, with legacy storage (manifest).
+            return checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) == android.content.pm.PackageManager.PERMISSION_GRANTED;
         } catch (RuntimeException e) {
             return false; // no shared storage on this device (or in a test): treated as not allowed
         }
@@ -929,7 +989,11 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         new android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                 .setTitle("Let Linux use your files?")
                 .setMessage("Programs in Linux will be able to read and change the files in your phone's storage (Download, DCIM, Documents and the rest), at ~/storage and /sdcard.\n\nAndroid asks this with its own switch: turn on \"Allow access to manage all files\" for Lampara, then come back.")
-                .setPositiveButton("Open setting", (d, w) -> {
+                .setPositiveButton(Build.VERSION.SDK_INT >= 30 ? "Open setting" : "Allow", (d, w) -> {
+                    if (Build.VERSION.SDK_INT < 30) {
+                        requestPermissions(new String[] {android.Manifest.permission.WRITE_EXTERNAL_STORAGE}, 2);
+                        return;
+                    }
                     try {
                         startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
                                 android.net.Uri.parse("package:" + getPackageName())));
@@ -1158,6 +1222,13 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         }
         copyAsset("diagnose.sh", new File(tools, "diagnose.sh"));
         copyAsset("bashrc", new File(tools, "bashrc"));
+        File bin = new File(tools, "bin");
+        if (!bin.isDirectory() && !bin.mkdirs()) throw new IOException("cannot create " + bin);
+        for (String name : new String[] {"lampara-open", "xdg-open"}) {
+            File f = new File(bin, name);
+            copyAsset("lampara-open", f);
+            f.setExecutable(true, false);
+        }
     }
 
     private File loader() {
