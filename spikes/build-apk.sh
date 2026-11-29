@@ -24,9 +24,17 @@ for abi in "${!TARGET[@]}"; do
   cc="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/${t}29-clang"
   # The console's pseudo-terminal (JNI; src/main/cpp/pty.c).
   "$cc" -shared -fPIC -O2 -Wall -Werror -o "$MAIN/jniLibs/$abi/liblampara_pty.so" "$HARNESS/app/src/main/cpp/pty.c"
+  # One multi-call binary (spikes/regress/lampara_tests.c): each test's main renamed, linked
+  # with one C library instead of nine.
+  objs=()
+  tmp="$(mktemp -d)"
   for prog in path_coverage renameat_garbage dontneed_image sigmask spawn_stack io_uring_refused small_stack altstack_nested; do
-    "$cc" -O2 -static -o "$MAIN/assets/guest/$abi/$prog" "$ROOT/spikes/regress/$prog.c"
+    "$cc" -O2 -c -Dmain=lt_$prog -o "$tmp/$prog.o" "$ROOT/spikes/regress/$prog.c"
+    objs+=("$tmp/$prog.o")
+    rm -f "$MAIN/assets/guest/$abi/$prog"
   done
+  "$cc" -O2 -static -s -o "$MAIN/assets/guest/$abi/lampara-tests" "$ROOT/spikes/regress/lampara_tests.c" "${objs[@]}"
+  rm -rf "$tmp"
 done
 
 echo "==> APK"
@@ -35,10 +43,12 @@ printf 'sdk.dir=%s\n' "${ANDROID_HOME:?}" > "$HARNESS/local.properties"
 #  - lint: errors such as an API newer than minSdk (Android 12 crashed on readAllBytes, API 33);
 #  - unit tests: Robolectric launch tests on the real Android UI framework (the console crashed
 #    at launch on a null editable buffer).
-(cd "$HARNESS" && ./gradlew --quiet lintDebug testDebugUnitTest assembleDebug) || {
+(cd "$HARNESS" && ./gradlew --quiet lintDebug testDebugUnitTest assembleDebug assembleRelease) || {
   echo "lint, tests or build failed; reports under $HARNESS/app/build/reports/" >&2
   exit 1
 }
 mkdir -p "$ROOT/out"
-cp "$HARNESS/app/build/outputs/apk/debug/app-debug.apk" "$ROOT/out/lampara-spike.apk"
+# The APK to install (release: shrunk), and the debuggable one for emulator testing (run-as).
+cp "$HARNESS/app/build/outputs/apk/release/app-release.apk" "$ROOT/out/lampara-spike.apk"
+cp "$HARNESS/app/build/outputs/apk/debug/app-debug.apk" "$ROOT/out/lampara-debug.apk"
 (cd "$ROOT/out" && sha256sum lampara-spike.apk | tee lampara-spike.apk.sha256)

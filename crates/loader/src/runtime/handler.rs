@@ -557,7 +557,16 @@ unsafe fn openat2_guest(a: [usize; 6]) -> isize {
                 mode: g.mode,
                 resolve: g.resolve | RESOLVE_IN_ROOT,
             };
-            match sys::openat2(config().root_fd, p.as_cstr(), &how) {
+            // The RESOLVE_IN_ROOT added here can meet a rename race (EAGAIN): retried, as the
+            // guest did not ask for it. RESOLVE_CACHED's own EAGAIN ("not cached") is its answer.
+            const RESOLVE_CACHED: u64 = 0x20;
+            let mut r = sys::openat2(config().root_fd, p.as_cstr(), &how);
+            let mut tries = 0;
+            while r == Err(Errno::EAGAIN) && g.resolve & RESOLVE_CACHED == 0 && tries < 8 {
+                r = sys::openat2(config().root_fd, p.as_cstr(), &how);
+                tries += 1;
+            }
+            match r {
                 Ok(fd) => fd as isize,
                 Err(e) => err(e),
             }
@@ -2058,6 +2067,7 @@ struct ExecScratch {
     tmp: PathBuf,
     hex: [u8; 19],
     ids: [u8; 72],
+    feat: [u8; 6],
 }
 
 /// Mappings of execs that may have succeeded in a CLONE_VM child (posix_spawn, vfork): the
@@ -2170,7 +2180,7 @@ fn fd_program(fd: i32, tmp: &mut PathBuf, out: &mut PathBuf) -> Result<i32, Errn
 }
 
 /// Re-enters the loader for the named program:
-/// `loader --root <root> --tramp <hex> --ids <ids> <program> [interp] [interp-arg] [script] argv[1..]`.
+/// `loader --root <root> --tramp <hex> --ids <ids> --feat <digits> <program> [interp] [interp-arg] [script] argv[1..]`.
 #[inline(never)]
 unsafe fn exec(path_ptr: usize, how: Named, argv_ptr: usize, envp: usize, ctx: *mut u8) -> isize {
     let c = config();
@@ -2186,7 +2196,7 @@ unsafe fn exec(path_ptr: usize, how: Named, argv_ptr: usize, envp: usize, ctx: *
         }
     }
     let scratch = (core::mem::size_of::<ExecScratch>() + 15) & !15;
-    let slots = 7 + 3 + argc.saturating_sub(1) + 1;
+    let slots = 9 + 3 + argc.saturating_sub(1) + 1;
     let bytes = (scratch + slots * 8 + 4095) & !4095;
     // SAFETY: a fresh private mapping, zeroed by the kernel.
     let block = match unsafe { sys::mmap(0, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) } {
@@ -2310,6 +2320,8 @@ unsafe fn exec(path_ptr: usize, how: Named, argv_ptr: usize, envp: usize, ctx: *
     put(hex);
     put(c"--ids".as_ptr() as usize);
     put(ids);
+    put(c"--feat".as_ptr() as usize);
+    put(super::path::features_text(&mut s.feat).as_ptr() as usize);
     if script {
         put(s.interp.as_ptr());
         if !s.interp_arg.bytes().is_empty() {

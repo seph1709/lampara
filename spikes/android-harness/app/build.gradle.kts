@@ -27,6 +27,18 @@ android {
         }
     }
 
+    buildTypes {
+        // The APK to install: R8 shrinks and optimizes the app's code (the debug build carries
+        // it all unshrunk), signed with the debug key for sideloading. JNI entry points
+        // (native methods) are kept by the default rules.
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
+            signingConfig = signingConfigs.getByName("debug")
+        }
+    }
+
     testOptions {
         // Robolectric runs the real Android UI framework on the JVM; it needs the app's
         // resources and manifest merged into the unit-test classpath.

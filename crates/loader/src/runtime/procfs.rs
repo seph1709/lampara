@@ -77,7 +77,7 @@ fn cmdline_of(path: &[u8]) -> Option<u32> {
 }
 
 /// A process's real command line minus the loader's: argv[0] (the loader) and its options
-/// (`--root X`, `--tramp X`, `--ids X`), when argv[0] is the loader. Others are unchanged.
+/// (`--root X`, `--tramp X`, `--ids X`, `--feat X`), when argv[0] is the loader. Others are unchanged.
 fn cmdline(pid: u32, out: &mut Text) {
     let mut path = Text::new();
     path.s(b"/proc/");
@@ -111,7 +111,7 @@ fn cmdline(pid: u32, out: &mut Text) {
     }
     let mut rest = args.peekable();
     while let Some(a) = rest.peek() {
-        if matches!(*a, b"--root" | b"--tramp" | b"--ids") {
+        if matches!(*a, b"--root" | b"--tramp" | b"--ids" | b"--feat") {
             rest.next();
             rest.next();
         } else {

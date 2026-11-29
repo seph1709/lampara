@@ -76,8 +76,6 @@ pub const TRAPPED: &[usize] = &[
     nr::EXECVE,
     nr::CHDIR,
     nr::GETCWD,
-    nr::RT_SIGACTION,
-    nr::RT_SIGPROCMASK,
     nr::MKDIR,
     nr::RMDIR,
     nr::UNLINK,
@@ -118,8 +116,6 @@ pub const TRAPPED: &[usize] = &[
     nr::EXECVE,
     nr::CHDIR,
     nr::GETCWD,
-    nr::RT_SIGACTION,
-    nr::RT_SIGPROCMASK,
     nr::TRUNCATE,
     nr::MKDIRAT,
     nr::MKNODAT,
@@ -209,16 +205,12 @@ enum Cond {
     Eq(u32, u32),
     /// The argument is in [lo, hi).
     Range(u32, u32, u32),
+    /// Trapped when argument `a` equals `v`, or pointer argument `p` is not NULL.
+    TrapIfEqOrSet(u32, u32, u32),
+    /// Allowed when argument `a` equals `v`, or pointer argument `p` is NULL; else trapped.
+    AllowIfEqOrNull(u32, u32, u32),
 }
 
-impl Cond {
-    fn len(self) -> usize {
-        match self {
-            Cond::Range(..) => 4,
-            _ => 3,
-        }
-    }
-}
 
 /// Descriptors of emulated netlink route sockets (netlink.rs): their sends and receives trap.
 pub const NETLINK_FD_LO: u32 = 800;
@@ -251,6 +243,12 @@ const CONDITIONAL: &[(usize, Cond)] = &[
     (nr::READ, Cond::Range(0, NETLINK_FD_LO, NETLINK_FD_HI)),
     // Listing /proc/self/fd: the runtime's own descriptors are hidden.
     (nr::GETDENTS64, Cond::Range(0, FD_DIR_LO, FD_DIR_HI)),
+    // Signal handlers and masks: only what could take SIGSYS from the runtime, or a handler's
+    // mask that would block it (handler.rs), traps. Queries and the other signals' defaults go
+    // straight to the kernel: glibc's posix_spawn resets all 64 signals in every child, and
+    // trapping each made starting a program ~130 us slower.
+    (nr::RT_SIGACTION, Cond::TrapIfEqOrSet(0, 31 /* SIGSYS */, 1)),
+    (nr::RT_SIGPROCMASK, Cond::AllowIfEqOrNull(0, 1 /* SIG_UNBLOCK */, 1)),
 ];
 #[cfg(target_arch = "aarch64")]
 const CONDITIONAL: &[(usize, Cond)] = &[
@@ -266,15 +264,153 @@ const CONDITIONAL: &[(usize, Cond)] = &[
     (nr::READ, Cond::Range(0, NETLINK_FD_LO, NETLINK_FD_HI)),
     // Listing /proc/self/fd: the runtime's own descriptors are hidden.
     (nr::GETDENTS64, Cond::Range(0, FD_DIR_LO, FD_DIR_HI)),
+    // Signal handlers and masks: see the x86_64 list.
+    (nr::RT_SIGACTION, Cond::TrapIfEqOrSet(0, 31 /* SIGSYS */, 1)),
+    (nr::RT_SIGPROCMASK, Cond::AllowIfEqOrNull(0, 1 /* SIG_UNBLOCK */, 1)),
 ];
 
 const MAX_TRAPPED: usize = 160;
-const PROG_LEN: usize = 4 + MAX_TRAPPED + 4 * MAX_CONDITIONAL + 1 + 7;
+/// The tree: per entry a compare and its body (at most 9), plus about two instructions per
+/// inner node, the leaves' fall-through jumps, and the two endings.
+const PROG_LEN: usize = 4 + 12 * (MAX_TRAPPED + MAX_CONDITIONAL) + 8;
 const JGE_K: u16 = 0x35;
 
 // struct seccomp_data: args[i] at 16 + 8 * i; the low 32 bits first (little endian).
 const fn arg_lo(i: u32) -> u32 {
     16 + 8 * i
+}
+
+/// One decided number in the filter's search tree.
+#[derive(Clone, Copy)]
+struct Entry {
+    nr: u32,
+    /// None: always trapped (unless from the trampoline). Some: trapped when the condition says.
+    cond: Option<Cond>,
+}
+
+const JGE_K_OP: u16 = JGE_K;
+/// `BPF_JMP | BPF_JA`: an unconditional jump by `k` (32 bits), for the long hops to the two
+/// endings that 8-bit conditional offsets cannot reach.
+const JA: u16 = 0x05;
+const MAX_FIXUPS: usize = 2 * (MAX_TRAPPED + MAX_CONDITIONAL) + 64;
+/// Numbers compared one after another at a leaf of the search tree.
+const LEAF: usize = 3;
+
+/// The filter under construction: instructions, and the jumps to patch once the two endings
+/// (IP check, ALLOW) are placed.
+struct Asm {
+    p: [Insn; PROG_LEN],
+    i: usize,
+    to_ip: [usize; MAX_FIXUPS],
+    n_ip: usize,
+    to_allow: [usize; MAX_FIXUPS],
+    n_allow: usize,
+}
+
+impl Asm {
+    fn push(&mut self, insn: Insn) -> Result<(), Errno> {
+        if self.i == PROG_LEN {
+            return Err(Errno::E2BIG);
+        }
+        self.p[self.i] = insn;
+        self.i += 1;
+        Ok(())
+    }
+
+    fn ja_ip(&mut self) -> Result<(), Errno> {
+        if self.n_ip == MAX_FIXUPS {
+            return Err(Errno::E2BIG);
+        }
+        self.to_ip[self.n_ip] = self.i;
+        self.n_ip += 1;
+        self.push(stmt(JA, 0))
+    }
+
+    fn ja_allow(&mut self) -> Result<(), Errno> {
+        if self.n_allow == MAX_FIXUPS {
+            return Err(Errno::E2BIG);
+        }
+        self.to_allow[self.n_allow] = self.i;
+        self.n_allow += 1;
+        self.push(stmt(JA, 0))
+    }
+
+    /// A binary search on the syscall number (in the accumulator): about log2(n) compares to
+    /// reach any number, where a linear list made `read` pass ~70 instructions on every call.
+    fn tree(&mut self, entries: &[Entry], root_fd: u32) -> Result<(), Errno> {
+        if entries.len() <= LEAF {
+            for e in entries {
+                let body = match e.cond {
+                    None => 1,
+                    Some(c) => c.body_len(),
+                };
+                // Not this number: past its body to the next compare.
+                self.push(jump(JEQ_K, e.nr, 0, body as u8))?;
+                match e.cond {
+                    None => self.ja_ip()?,
+                    Some(c) => self.cond(c, root_fd)?,
+                }
+            }
+            return self.ja_allow(); // none of these numbers
+        }
+        let mid = entries.len() / 2;
+        // nr >= entries[mid]: the right half (its start patched below); else the left half,
+        // which follows directly.
+        self.push(jump(JGE_K_OP, entries[mid].nr, 0, 1))?;
+        let to_right = self.i;
+        self.push(stmt(JA, 0))?;
+        self.tree(&entries[..mid], root_fd)?;
+        self.p[to_right].k = (self.i - to_right - 1) as u32;
+        // The accumulator still holds the number: the left half only compares and jumps.
+        self.tree(&entries[mid..], root_fd)
+    }
+
+    /// A conditional rule's tests, ending in its own two exits: [JA IP] [JA ALLOW]. Every test
+    /// reloads what it reads; the left halves of the tree never change the accumulator, but a
+    /// rule does, so a rule is always the last thing before an exit.
+    fn cond(&mut self, c: Cond, root_fd: u32) -> Result<(), Errno> {
+        match c {
+            Cond::IsRootFd(arg) | Cond::Eq(arg, _) => {
+                let v = if let Cond::Eq(_, v) = c { v } else { root_fd };
+                self.push(stmt(LD_W_ABS, arg_lo(arg)))?;
+                self.push(jump(JEQ_K, v, 0, 1))?; // equal: IP; else ALLOW
+            }
+            Cond::Range(arg, lo, hi) => {
+                self.push(stmt(LD_W_ABS, arg_lo(arg)))?;
+                self.push(jump(JGE_K, lo, 0, 2))?; // below lo: ALLOW
+                self.push(jump(JGE_K, hi, 1, 0))?; // at or above hi: ALLOW; else IP
+            }
+            Cond::TrapIfEqOrSet(a, v, p) => {
+                self.push(stmt(LD_W_ABS, arg_lo(a)))?;
+                self.push(jump(JEQ_K, v, 4, 0))?; // a == v: IP
+                self.push(stmt(LD_W_ABS, arg_lo(p)))?;
+                self.push(jump(JEQ_K, 0, 0, 2))?; // low word set: IP
+                self.push(stmt(LD_W_ABS, arg_lo(p) + 4))?;
+                self.push(jump(JEQ_K, 0, 1, 0))?; // NULL: ALLOW; else IP
+            }
+            Cond::AllowIfEqOrNull(a, v, p) => {
+                self.push(stmt(LD_W_ABS, arg_lo(a)))?;
+                self.push(jump(JEQ_K, v, 5, 0))?; // a == v: ALLOW
+                self.push(stmt(LD_W_ABS, arg_lo(p)))?;
+                self.push(jump(JEQ_K, 0, 0, 2))?; // low word set: IP
+                self.push(stmt(LD_W_ABS, arg_lo(p) + 4))?;
+                self.push(jump(JEQ_K, 0, 1, 0))?; // NULL: ALLOW; else IP
+            }
+        }
+        self.ja_ip()?;
+        self.ja_allow()
+    }
+}
+
+impl Cond {
+    /// Instructions of a rule after its number compare: its tests and its two exits.
+    fn body_len(self) -> usize {
+        match self {
+            Cond::IsRootFd(_) | Cond::Eq(..) => 2 + 2,
+            Cond::Range(..) => 3 + 2,
+            Cond::TrapIfEqOrSet(..) | Cond::AllowIfEqOrNull(..) => 6 + 2,
+        }
+    }
 }
 
 /// Installs the filter for this process and every descendant.
@@ -287,60 +423,60 @@ pub fn install(trampoline: usize, root_fd: usize) -> Result<(), Errno> {
     if n > MAX_TRAPPED || c > MAX_CONDITIONAL {
         return Err(Errno::E2BIG);
     }
-    let mut p = [stmt(0, 0); PROG_LEN];
-    let mut i = 0;
-    let mut push = |insn: Insn| {
-        p[i] = insn;
-        i += 1;
-    };
+    // Every trapped or conditional number, sorted, each with what decides it.
+    let mut entries = [Entry { nr: 0, cond: None }; MAX_TRAPPED + MAX_CONDITIONAL];
+    let mut len = 0;
+    for &number in TRAPPED.iter().chain(TRAPPED_COMMON) {
+        entries[len] = Entry { nr: number as u32, cond: None };
+        len += 1;
+    }
+    for &(number, cond) in CONDITIONAL {
+        entries[len] = Entry { nr: number as u32, cond: Some(cond) };
+        len += 1;
+    }
+    let entries = &mut entries[..len];
+    // Insertion sort (no allocator, ~100 entries, once per session).
+    for a in 1..entries.len() {
+        let mut b = a;
+        while b > 0 && entries[b - 1].nr > entries[b].nr {
+            entries.swap(b - 1, b);
+            b -= 1;
+        }
+    }
+    for w in entries.windows(2) {
+        if w[0].nr == w[1].nr {
+            return Err(Errno::EINVAL); // a number listed twice would shadow its rule
+        }
+    }
 
-    push(stmt(LD_W_ABS, OFF_ARCH));
-    push(jump(JEQ_K, AUDIT_ARCH, 1, 0));
-    push(stmt(RET_K, RET_KILL_PROCESS));
-    push(stmt(LD_W_ABS, OFF_NR));
-    // Layout after the number is loaded:
-    //   n unconditional compares   (match: jump to IP)
-    //   c conditional rules:  JEQ nr; LD arg; test(s) -> IP / ALLOW   (3 or 4 instructions)
-    //   ALLOW
-    //   IP check
-    let cond_len: usize = CONDITIONAL.iter().map(|&(_, c)| c.len()).sum();
-    for (j, &number) in TRAPPED.iter().chain(TRAPPED_COMMON).enumerate() {
-        // A match jumps over the remaining compares, the conditional rules and the ALLOW.
-        let to_ip = (n - j - 1) + cond_len + 1;
-        if to_ip > 255 {
-            return Err(Errno::E2BIG);
-        }
-        push(jump(JEQ_K, number as u32, to_ip as u8, 0));
-    }
-    for (k, &(number, cond)) in CONDITIONAL.iter().enumerate() {
-        // Instructions in the later rules (a match skips them; rules have distinct numbers).
-        let after: usize = CONDITIONAL[k + 1..].iter().map(|&(_, c)| c.len()).sum();
-        // Not this number: skip the rest of this rule.
-        push(jump(JEQ_K, number as u32, 0, (cond.len() - 1) as u8));
-        match cond {
-            Cond::IsRootFd(arg) | Cond::Eq(arg, _) => {
-                let value = if let Cond::Eq(_, v) = cond { v } else { root_fd as u32 };
-                push(stmt(LD_W_ABS, arg_lo(arg)));
-                push(jump(JEQ_K, value, (after + 1) as u8, after as u8));
-            }
-            Cond::Range(arg, lo, hi) => {
-                push(stmt(LD_W_ABS, arg_lo(arg)));
-                // Below lo: ALLOW (past the next instruction and the later rules).
-                push(jump(JGE_K, lo, 0, (after + 1) as u8));
-                // At or above hi: ALLOW; else the IP check.
-                push(jump(JGE_K, hi, after as u8, (after + 1) as u8));
-            }
-        }
-    }
-    push(stmt(RET_K, RET_ALLOW));
+    let mut asm = Asm { p: [stmt(0, 0); PROG_LEN], i: 0, to_ip: [0; MAX_FIXUPS], n_ip: 0, to_allow: [0; MAX_FIXUPS], n_allow: 0 };
+    asm.push(stmt(LD_W_ABS, OFF_ARCH))?;
+    asm.push(jump(JEQ_K, AUDIT_ARCH, 1, 0))?;
+    asm.push(stmt(RET_K, RET_KILL_PROCESS))?;
+    asm.push(stmt(LD_W_ABS, OFF_NR))?;
+    asm.tree(entries, root_fd as u32)?;
+
+    // The two endings every decision jumps to.
+    let allow = asm.i;
+    asm.push(stmt(RET_K, RET_ALLOW))?;
+    let ip = asm.i;
     // IP check: allowed only when the call comes from the trampoline page.
-    push(stmt(LD_W_ABS, OFF_IP_HI));
-    push(jump(JEQ_K, (trampoline >> 32) as u32, 0, 4));
-    push(stmt(LD_W_ABS, OFF_IP_LO));
-    push(stmt(AND_K, 0xffff_f000));
-    push(jump(JEQ_K, (trampoline as u32) & 0xffff_f000, 0, 1));
-    push(stmt(RET_K, RET_ALLOW));
-    push(stmt(RET_K, RET_TRAP | TRAP_MARK));
+    asm.push(stmt(LD_W_ABS, OFF_IP_HI))?;
+    asm.push(jump(JEQ_K, (trampoline >> 32) as u32, 0, 4))?;
+    asm.push(stmt(LD_W_ABS, OFF_IP_LO))?;
+    asm.push(stmt(AND_K, 0xffff_f000))?;
+    asm.push(jump(JEQ_K, (trampoline as u32) & 0xffff_f000, 0, 1))?;
+    asm.push(stmt(RET_K, RET_ALLOW))?;
+    asm.push(stmt(RET_K, RET_TRAP | TRAP_MARK))?;
+    for k in 0..asm.n_ip {
+        let at = asm.to_ip[k];
+        asm.p[at].k = (ip - at - 1) as u32;
+    }
+    for k in 0..asm.n_allow {
+        let at = asm.to_allow[k];
+        asm.p[at].k = (allow - at - 1) as u32;
+    }
+    let (p, i) = (asm.p, asm.i);
 
     let prog = Prog {
         len: i as u16,
