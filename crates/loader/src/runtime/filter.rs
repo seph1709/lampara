@@ -141,6 +141,7 @@ pub const TRAPPED_COMMON: &[usize] = &[
     // io_uring's file operations bypass system calls, so no path in them is translated:
     // refused as by a kernel without it (handler), and its users fall back to syscalls.
     unified::IO_URING_SETUP,
+    unified::CLONE3,
     // Ownership as the guest's identity sees it (identity::view_owner); the path forms
     // (newfstatat, statx) are trapped above.
     nr::FSTAT,
@@ -223,6 +224,11 @@ impl Cond {
 pub const NETLINK_FD_LO: u32 = 800;
 pub const NETLINK_FD_HI: u32 = 816;
 
+/// Descriptors of a process's own fd directory (/proc/self/fd): their getdents64 traps, so the
+/// runtime's descriptors are left out of the listing (handler.rs, fd_dir).
+pub const FD_DIR_LO: u32 = 816;
+pub const FD_DIR_HI: u32 = 824;
+
 const AF_NETLINK: u32 = 16;
 const SO_PEERCRED: u32 = 17;
 const MAX_CONDITIONAL: usize = 16;
@@ -243,6 +249,8 @@ const CONDITIONAL: &[(usize, Cond)] = &[
     (nr::RECVMSG, Cond::Range(0, NETLINK_FD_LO, NETLINK_FD_HI)),
     (nr::WRITE, Cond::Range(0, NETLINK_FD_LO, NETLINK_FD_HI)),
     (nr::READ, Cond::Range(0, NETLINK_FD_LO, NETLINK_FD_HI)),
+    // Listing /proc/self/fd: the runtime's own descriptors are hidden.
+    (nr::GETDENTS64, Cond::Range(0, FD_DIR_LO, FD_DIR_HI)),
 ];
 #[cfg(target_arch = "aarch64")]
 const CONDITIONAL: &[(usize, Cond)] = &[
@@ -256,6 +264,8 @@ const CONDITIONAL: &[(usize, Cond)] = &[
     (nr::RECVMSG, Cond::Range(0, NETLINK_FD_LO, NETLINK_FD_HI)),
     (nr::WRITE, Cond::Range(0, NETLINK_FD_LO, NETLINK_FD_HI)),
     (nr::READ, Cond::Range(0, NETLINK_FD_LO, NETLINK_FD_HI)),
+    // Listing /proc/self/fd: the runtime's own descriptors are hidden.
+    (nr::GETDENTS64, Cond::Range(0, FD_DIR_LO, FD_DIR_HI)),
 ];
 
 const MAX_TRAPPED: usize = 160;

@@ -294,8 +294,14 @@ unsafe fn dispatch(number: usize, a: [usize; 6], ctx: *mut u8) -> isize {
             // translate their paths: Node's fs.promises wrote to the host's /tmp. Answered as
             // by a kernel without io_uring; libuv, liburing users and others fall back.
             unified::IO_URING_SETUP => err(Errno::ENOSYS),
+            // clone3 can clear the child's signal handlers (CLONE_CLEAR_SIGHAND, glibc 2.40+
+            // posix_spawn): the runtime's SIGSYS handler with them, so the child's first
+            // trapped call (its execve) killed it. Answered as a kernel before 5.3, as Android
+            // 12's app filter already does: every libc and runtime falls back to clone.
+            unified::CLONE3 => err(Errno::ENOSYS),
             nr::GETSOCKOPT => peer_credentials(a),
             nr::SENDTO | nr::SENDMSG | nr::WRITE => super::netlink::send(number, a).unwrap_or_else(|| pass(number, a)),
+            nr::GETDENTS64 => fd_dir_entries(a),
             nr::RECVFROM | nr::RECVMSG | nr::READ => super::netlink::recv(number, a).unwrap_or_else(|| pass(number, a)),
             nr::FSTAT => {
                 let r = pass(nr::FSTAT, a);
@@ -502,6 +508,9 @@ unsafe fn open_at(dirfd: usize, ptr: usize, flags: usize, mode: usize) -> isize 
     }
     // SAFETY: the guest's own openat, with its own arguments.
     let r = unsafe { syscall6(nr::OPENAT, dirfd, ptr, flags, mode, 0, 0) };
+    if r >= 0 && own_fd_dir(q.bytes()) {
+        return fd_dir(r, flags);
+    }
     match shim {
         // Android refused a /proc file Linux tools read: stand in for it (procfs.rs).
         Some(shim) if r == err(Errno::EACCES) || r == err(Errno::EPERM) => {
@@ -743,9 +752,9 @@ unsafe fn statx_at(a: [usize; 6]) -> isize {
 unsafe fn access_at(ptr: usize, mode: usize, flags: usize, number: usize, a: [usize; 6]) -> isize {
     let nofollow = flags & AT_SYMLINK_NOFOLLOW as usize != 0;
     let rest = flags & !((AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) as usize);
-    // SAFETY: the guest passed these pointers as arguments of the trapped call.
-    unsafe {
-        with_opath(a[0], ptr, nofollow, number, a, |fd| {
+    let check = |fd: i32| -> isize {
+        // SAFETY: syscalls on our descriptor or the guest's, with our own buffers.
+        unsafe {
             let r = if have_faccessat2() {
                 syscall6(
                     nr::FACCESSAT2,
@@ -778,8 +787,21 @@ unsafe fn access_at(ptr: usize, mode: usize, flags: usize, number: usize, a: [us
             } else {
                 r
             }
-        })
+        }
+    };
+    // faccessat2(fd, "", mode, AT_EMPTY_PATH): the descriptor's own file. Answered here, not
+    // passed through: where Android refuses faccessat2, the /proc-link check above stands in.
+    if flags & AT_EMPTY_PATH as usize != 0 && empty_path(ptr) && a[0] as i32 != AT_FDCWD {
+        return check(a[0] as i32);
     }
+    // SAFETY: the guest passed these pointers as arguments of the trapped call.
+    unsafe { with_opath(a[0], ptr, nofollow, number, a, check) }
+}
+
+/// Whether the guest's path argument is the empty string.
+fn empty_path(ptr: usize) -> bool {
+    // SAFETY: the guest passed a NUL-terminated path; its first byte is readable.
+    ptr != 0 && unsafe { *(ptr as *const u8) } == 0
 }
 
 /// `access` as root answers it for a file the app owns: reading and writing are always
@@ -820,6 +842,69 @@ unsafe fn readlink_at(ptr: usize, buf: usize, size: usize, _number: usize, a: [u
 /// paths inside the rootfs lose the rootfs prefix, and a process running under the loader
 /// names its guest program as `exe` (so `pidof`, `lsof` and `realpath /proc/self/fd/N`
 /// see Ubuntu's paths, not `/data/data/...`).
+/// `/proc/self/fd`, `/proc/thread-self/fd` or `/proc/<this process>/fd` (a trailing `/` too).
+fn own_fd_dir(p: &[u8]) -> bool {
+    let p = p.strip_suffix(b"/").unwrap_or(p);
+    if p == b"/proc/self/fd" || p == b"/proc/thread-self/fd" {
+        return true;
+    }
+    let Some(d) = p.strip_prefix(b"/proc/").and_then(|r| r.strip_suffix(b"/fd")) else {
+        return false;
+    };
+    !d.is_empty() && d.len() <= 9 && d.iter().all(u8::is_ascii_digit)
+        && d.iter().fold(0usize, |v, &c| v * 10 + (c - b'0') as usize) as isize == sys6(nr::GETPID, [0; 6])
+}
+
+/// A just-opened listing of the process's own descriptors, moved where its getdents64 traps
+/// (filter::FD_DIR_*). Programs that close every descriptor they list, until none is left,
+/// spun forever on the runtime's root descriptor, which cannot be closed (pacman did).
+fn fd_dir(fd: isize, flags: usize) -> isize {
+    const F_DUPFD: usize = 0;
+    const F_DUPFD_CLOEXEC: usize = 1030;
+    let cmd = if flags & O_CLOEXEC as usize != 0 { F_DUPFD_CLOEXEC } else { F_DUPFD };
+    let moved = sys6(nr::FCNTL, [fd as usize, cmd, super::filter::FD_DIR_LO as usize, 0, 0, 0]);
+    if moved < 0 || moved as u32 >= super::filter::FD_DIR_HI {
+        if moved >= 0 {
+            let _ = sys::close(moved as i32);
+        }
+        return fd; // range full: unfiltered
+    }
+    let _ = sys::close(fd as i32);
+    moved
+}
+
+/// getdents64 on an own-fd listing: the entries without the runtime's descriptors.
+fn fd_dir_entries(a: [usize; 6]) -> isize {
+    let hidden = super::ROOT_FD_NAME;
+    loop {
+        let n = sys6(nr::GETDENTS64, a);
+        if n <= 0 {
+            return n;
+        }
+        // struct linux_dirent64: d_ino u64, d_off i64, d_reclen u16, d_type u8, d_name.
+        // SAFETY: the kernel just wrote n bytes of entries into the guest's buffer.
+        let buf = unsafe { core::slice::from_raw_parts_mut(a[1] as *mut u8, n as usize) };
+        let (mut read, mut write) = (0usize, 0usize);
+        while read + 19 <= buf.len() {
+            let len = u16::from_ne_bytes([buf[read + 16], buf[read + 17]]) as usize;
+            if len < 19 || read + len > buf.len() {
+                break;
+            }
+            let name = &buf[read + 19..read + len];
+            let name = &name[..name.iter().position(|&b| b == 0).unwrap_or(name.len())];
+            if name != hidden {
+                buf.copy_within(read..read + len, write);
+                write += len;
+            }
+            read += len;
+        }
+        if write > 0 || read == 0 {
+            return write as isize;
+        }
+        // Only hidden entries in this batch: read on, so 0 still means the end.
+    }
+}
+
 /// `/proc/self/exe`, `/proc/thread-self/exe` or `/proc/<this process>/exe`.
 fn own_exe(p: &[u8]) -> bool {
     if p == b"/proc/self/exe" || p == b"/proc/thread-self/exe" {
@@ -1238,6 +1323,11 @@ unsafe fn unlinkat(a: [usize; 6]) -> isize {
 /// refuse. Linux cannot change a symlink's mode: `AT_SYMLINK_NOFOLLOW` on one is EOPNOTSUPP.
 unsafe fn fchmodat(a: [usize; 6], with_flags: bool) -> isize {
     let nofollow = with_flags && a[3] & AT_SYMLINK_NOFOLLOW as usize != 0;
+    // fchmodat2(fd, "", mode, AT_EMPTY_PATH): the descriptor's own file (systemd changes
+    // modes this way). Reissued as fchmodat it lost the flag: "No such file or directory".
+    if with_flags && a[3] & AT_EMPTY_PATH as usize != 0 && empty_path(a[1]) && a[0] as i32 != AT_FDCWD {
+        return chmod_fd(a[0] as i32, a[2] as u32);
+    }
     // SAFETY: the guest passed these pointers as arguments of the trapped call; `one`/`two`
     // resolve them and pass our own descriptor and name to the kernel.
     unsafe {

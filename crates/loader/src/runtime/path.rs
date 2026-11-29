@@ -139,9 +139,9 @@ pub fn place(path: &[u8]) -> Place {
     if path.first() != Some(&b'/') {
         return Place::Relative;
     }
-    // /dev/shm is Ubuntu's own (rootfs/dev/shm): Android has no /dev/shm, and POSIX shared
+    // /dev/shm is the distro's own (rootfs/dev/shm): Android has no /dev/shm, and POSIX shared
     // memory and semaphores (Python's multiprocessing locks, Chromium) live there.
-    if path.starts_with(b"/dev/shm") && matches!(path.get(8), None | Some(b'/')) {
+    if is_shm(path) {
         return Place::Root;
     }
     for tree in HOST_TREES {
@@ -150,6 +150,28 @@ pub fn place(path: &[u8]) -> Place {
         }
     }
     Place::Root
+}
+
+fn is_shm(path: &[u8]) -> bool {
+    path.starts_with(b"/dev/shm") && matches!(path.get(8), None | Some(b'/'))
+}
+
+/// Whether the walk, standing in the rootfs's own root, has reached one of the host's trees:
+/// `proc`, `sys`, or `dev` other than `dev/shm` (the distro's own). Reached by a link inside
+/// the distro (/etc/mtab -> ../proc/self/mounts, a link to /dev/null) or by `..`; the rest of
+/// the path is the host's to resolve (ADR-0020). The rootfs keeps empty, read-only `dev`,
+/// `proc` and `sys` directories, as a container's image does, so tools that resolve paths
+/// themselves (systemd) see ordinary directories.
+fn host_tree_at_root(comp: &[u8], rest: &[u8]) -> bool {
+    match comp {
+        b"proc" | b"sys" => true,
+        b"dev" => {
+            let skip = rest.iter().position(|&b| b != b'/').unwrap_or(rest.len());
+            let next = &rest[skip..];
+            !(next.starts_with(b"shm") && matches!(next.get(3), None | Some(b'/')))
+        }
+        _ => false,
+    }
 }
 
 /// Whether `openat2` with `RESOLVE_IN_ROOT` works here: 0 unknown, 1 yes, 2 no.
@@ -247,6 +269,27 @@ fn openat_flags(flags: u32) -> u32 {
     }
 }
 
+/// Opens a host path reached through a link in the rootfs, with the /proc stand-ins a spelled
+/// /proc path gets (procfs.rs): /etc/mtab reads the distro's mount table, not Android's.
+fn open_host(root_fd: i32, at: &At, flags: u32, mode: u32) -> Result<i32, Errno> {
+    let name = &at.name[..at.name.iter().position(|&b| b == 0).unwrap_or(at.name.len())];
+    let shim = super::procfs::shim_for(name);
+    if let Some(shim) = shim {
+        if super::procfs::forced() || shim.always() {
+            return super::procfs::open(root_fd, shim, flags);
+        }
+    }
+    // SAFETY: openat with a NUL-terminated host path in `at`.
+    let r = sys::check(unsafe {
+        syscall6(nr::OPENAT, AT_FDCWD as isize as usize, at.name_ptr(), flags as usize, mode as usize, 0, 0)
+    })
+    .map(|fd| fd as i32);
+    match (r, shim) {
+        (Err(Errno::EACCES) | Err(Errno::EPERM), Some(shim)) => super::procfs::open(root_fd, shim, flags),
+        (r, _) => r,
+    }
+}
+
 /// Opens `path` inside the rootfs, with `..` and absolute symlinks confined to it: one
 /// `openat2(RESOLVE_IN_ROOT)` where the kernel has it, else the component walk in [`resolve`].
 pub fn open_in_root(root_fd: i32, path: &CStr, flags: u32, mode: u32) -> Result<i32, Errno> {
@@ -270,10 +313,19 @@ pub fn open_in_root(root_fd: i32, path: &CStr, flags: u32, mode: u32) -> Result<
             mode: mode as u64,
             resolve: RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS,
         };
-        return sys::openat2(root_fd, path, &how);
+        match sys::openat2(root_fd, path, &how) {
+            // A path that the kernel resolved into the rootfs's empty, read-only dev/proc/sys
+            // (a link into the host's trees) fails there: the walk below sends it to the host.
+            // Other failures come out of the walk the same.
+            Err(Errno::ENOENT) | Err(Errno::EACCES) => {}
+            r => return r,
+        }
     }
     let follow = flags & O_NOFOLLOW == 0;
     let at = resolve(root_fd, path.to_bytes(), follow)?;
+    if at.is_host() {
+        return open_host(root_fd, &at, flags, mode);
+    }
     // The walk already followed every symlink it should; O_NOFOLLOW stops the kernel from
     // following one that appeared since (it would resolve against the host root).
     let flags = flags | O_NOFOLLOW;
@@ -362,6 +414,17 @@ pub fn resolve(root_fd: i32, path: &[u8], follow_last: bool) -> Result<At, Errno
             // Path was "/" (or ended in "/." / "/.."): the current directory itself.
             return Ok(At::keep(&stack, depth, b"."));
         }
+        if depth == 0 && host_tree_at_root(comp, &bytes[pos..]) {
+            // The host's own tree from here: "/" + this component + the rest.
+            let rest = &bytes[start..];
+            if rest.len() + 1 > NAME_MAX {
+                return Err(Errno::ENAMETOOLONG);
+            }
+            let mut host = [0u8; NAME_MAX + 1];
+            host[0] = b'/';
+            host[1..1 + rest.len()].copy_from_slice(rest);
+            return At::host(&host[..1 + rest.len()]);
+        }
         if comp == b"." {
             if is_last {
                 return Ok(At::keep(&stack, depth, b"."));
@@ -426,6 +489,7 @@ pub fn resolve(root_fd: i32, path: &[u8], follow_last: bool) -> Result<At, Errno
                 buf[..target.len()].copy_from_slice(target);
                 todo.set_len(target.len() + rest_len);
                 pos = 0;
+
             }
             // Not a symlink (EINVAL), or does not exist (ENOENT): a final component is
             // returned as it is; an inner one must be a directory to go on.
@@ -476,6 +540,18 @@ impl At {
             let _ = sys::close(fd);
         }
         At::here(stack[depth], depth > 0, name)
+    }
+
+    /// A host path (`dir` is AT_FDCWD): where a link in the rootfs led into /proc, /dev, /sys.
+    fn host(path: &[u8]) -> Result<At, Errno> {
+        if path.len() > NAME_MAX {
+            return Err(Errno::ENAMETOOLONG);
+        }
+        Ok(At::here(AT_FDCWD, false, path))
+    }
+
+    pub fn is_host(&self) -> bool {
+        self.dir == AT_FDCWD
     }
 
     fn here(dir: i32, owned: bool, name: &[u8]) -> At {

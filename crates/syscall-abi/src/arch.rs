@@ -34,6 +34,7 @@ pub mod nr {
     pub const RECVMSG: usize = 47;
     pub const IOCTL: usize = 16;
     pub const GETSOCKNAME: usize = 51;
+    pub const GETDENTS64: usize = 217;
     pub const GETSOCKOPT: usize = 55;
     pub const DUP3: usize = 292;
     pub const PRLIMIT64: usize = 302;
@@ -177,6 +178,7 @@ pub mod nr {
     pub const RECVMSG: usize = 212;
     pub const IOCTL: usize = 29;
     pub const GETSOCKNAME: usize = 204;
+    pub const GETDENTS64: usize = 61;
     pub const GETSOCKOPT: usize = 209;
     pub const PRLIMIT64: usize = 261;
     pub const PPOLL: usize = 73;
@@ -260,6 +262,7 @@ pub mod nr {
 /// Syscalls numbered in the unified table (Linux 5.1+): the same number on every architecture.
 pub mod unified {
     pub const IO_URING_SETUP: usize = 425;
+    pub const CLONE3: usize = 435;
     pub const CLOSE_RANGE: usize = 436;
     pub const EPOLL_PWAIT2: usize = 441;
     pub const OPEN_TREE: usize = 428;
