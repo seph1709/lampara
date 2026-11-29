@@ -250,6 +250,17 @@ fn openat_flags(flags: u32) -> u32 {
 /// Opens `path` inside the rootfs, with `..` and absolute symlinks confined to it: one
 /// `openat2(RESOLVE_IN_ROOT)` where the kernel has it, else the component walk in [`resolve`].
 pub fn open_in_root(root_fd: i32, path: &CStr, flags: u32, mode: u32) -> Result<i32, Errno> {
+    // An open descriptor's file (a program with no name in the rootfs, handler.rs fd_program):
+    // reopened through the host's /proc, not looked up in the rootfs.
+    if let Some(d) = path.to_bytes().strip_prefix(b"/proc/self/fd/") {
+        if !d.is_empty() && d.len() < 10 && d.iter().all(u8::is_ascii_digit) {
+            // SAFETY: openat on a NUL-terminated path.
+            return sys::check(unsafe {
+                syscall6(nr::OPENAT, AT_FDCWD as isize as usize, path.as_ptr() as usize, (flags & !O_CREAT) as usize, 0, 0, 0)
+            })
+            .map(|fd| fd as i32);
+        }
+    }
     let creates = flags & O_CREAT != 0 || flags & O_TMPFILE_BASE != 0;
     let mode = if creates { mode & 0o7777 } else { 0 };
     if OPENAT2.load(Ordering::Relaxed) == 1 {
