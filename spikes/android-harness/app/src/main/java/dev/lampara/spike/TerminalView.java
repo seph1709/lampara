@@ -55,6 +55,9 @@ final class TerminalView extends View {
 
         /** A tap on a link (a URL in the output). */
         default void onLinkTapped(String url) {}
+
+        /** The user pinched the text to a new size (sp), to be remembered. */
+        default void onTextSizeChosen(float sp) {}
     }
 
     private TerminalSession session;
@@ -151,6 +154,11 @@ final class TerminalView extends View {
         });
         scaler = new ScaleGestureDetector(c, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
             @Override
+            public void onScaleEnd(ScaleGestureDetector d) {
+                if (listener != null) listener.onTextSizeChosen(textSizeSp());
+            }
+
+            @Override
             public boolean onScale(ScaleGestureDetector d) {
                 float sp = textSizePx / getResources().getDisplayMetrics().scaledDensity * d.getScaleFactor();
                 setTextSize(Math.max(8, Math.min(32, sp)));
@@ -165,6 +173,10 @@ final class TerminalView extends View {
         back = 0;
         resizeGrid();
         invalidate();
+    }
+
+    float textSizeSp() {
+        return textSizePx / getResources().getDisplayMetrics().scaledDensity;
     }
 
     void setTextSize(float sp) {

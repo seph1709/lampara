@@ -105,6 +105,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         super.onCreate(state);
         installCrashReporter();
         buildUi();
+        applySettings();
         session = newSession();
         term.attach(session, this);
         // After the first layout: text printed before the terminal knows its width went into
@@ -406,7 +407,8 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         root.addView(stage, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
 
         root.addView(hairline());
-        root.addView(extraKeys(), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        keysRow = extraKeys();
+        root.addView(keysRow, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         setContentView(root);
         term.requestFocus();
@@ -451,7 +453,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
     }
 
     /** The menu everyone sees. */
-    private static final String[] ACTIONS = {"New session", "Paste", "Clear screen", "Update packages", "Switch distribution…", "Phone storage…", "Restart shell"};
+    private static final String[] ACTIONS = {"New session", "Paste", "Clear screen", "Update packages", "Switch distribution…", "Phone storage…", "Settings…", "Restart shell"};
 
     /**
      * Development and debugging, hidden until developer options are on (tap LAMPARA seven
@@ -508,6 +510,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
                     case "Update packages": runCommand(distro.update); break;
                     case "Switch distribution…": showDistros(false); break;
                     case "Phone storage…": showStorage(); break;
+                    case "Settings…": showSettings(); break;
                     default: restartShell();
                 }
             }
@@ -584,7 +587,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         key.setOnTouchListener((v, e) -> {
             switch (e.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
-                    v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                    if (setting(KEY_HAPTICS, true)) v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
                     if (repeats) {
                         action.run();
                         firedOnTouch[0] = true;
@@ -1122,6 +1125,89 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
             }
         }
         return p.waitFor();
+    }
+
+    // ------------------------------------------------------------------ settings
+
+    static final String KEY_TEXT_SIZE = "text_size", KEY_HAPTICS = "haptics", KEY_EXTRA_KEYS = "extra_keys",
+            KEY_SCREEN_ON = "screen_on", KEY_NOTIFY = "notify_finished";
+    private View keysRow;
+
+    boolean setting(String key, boolean dflt) {
+        return getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(key, dflt);
+    }
+
+    private void put(String key, boolean v) {
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(key, v).apply();
+    }
+
+    /** The saved settings, applied at launch and after each change. */
+    void applySettings() {
+        float sp = getSharedPreferences(PREFS, MODE_PRIVATE).getFloat(KEY_TEXT_SIZE, 13f);
+        if (Math.abs(term.textSizeSp() - sp) > 0.05f) term.setTextSize(sp);
+        if (keysRow != null) keysRow.setVisibility(setting(KEY_EXTRA_KEYS, true) ? View.VISIBLE : View.GONE);
+        if (setting(KEY_SCREEN_ON, false)) getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        else getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+    }
+
+    /** Pinch-zoom picked a size: remembered for the next launch. */
+    @Override
+    public void onTextSizeChosen(float sp) {
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putFloat(KEY_TEXT_SIZE, sp).apply();
+    }
+
+    /** Text size, key vibration, the extra keys, keeping the screen on, finished-command alerts. */
+    void showSettings() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(24), dp(8), dp(24), 0);
+
+        TextView sizeLabel = new TextView(this);
+        sizeLabel.setTextColor(Theme.INK);
+        sizeLabel.setTextSize(15);
+        box.addView(sizeLabel);
+        android.widget.SeekBar size = new android.widget.SeekBar(this);
+        size.setMax(32 - 8); // 8..32 sp
+        float now = term.textSizeSp();
+        size.setProgress(Math.round(now) - 8);
+        sizeLabel.setText("Text size  " + Math.round(now));
+        size.setContentDescription("Text size");
+        size.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(android.widget.SeekBar b, int p, boolean user) {
+                if (!user) return;
+                term.setTextSize(8 + p); // the terminal behind the dialog shows the size live
+                sizeLabel.setText("Text size  " + (8 + p));
+                onTextSizeChosen(8 + p);
+            }
+            @Override public void onStartTrackingTouch(android.widget.SeekBar b) { }
+            @Override public void onStopTrackingTouch(android.widget.SeekBar b) { }
+        });
+        box.addView(size, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
+
+        String[][] switches = {
+            {KEY_HAPTICS, "Vibrate on key press", "true"},
+            {KEY_EXTRA_KEYS, "Show extra keys (ESC, CTRL, arrows…)", "true"},
+            {KEY_SCREEN_ON, "Keep the screen on while Lampara is open", "false"},
+            {KEY_NOTIFY, "Notify when a long command finishes", "true"},
+        };
+        for (String[] sw : switches) {
+            android.widget.Switch toggle = new android.widget.Switch(this);
+            toggle.setText(sw[1]);
+            toggle.setTextColor(Theme.INK);
+            toggle.setTextSize(15);
+            toggle.setChecked(setting(sw[0], Boolean.parseBoolean(sw[2])));
+            toggle.setMinHeight(dp(48));
+            toggle.setOnCheckedChangeListener((b, on) -> {
+                put(sw[0], on);
+                applySettings();
+            });
+            box.addView(toggle, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+        new android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Settings")
+                .setView(box)
+                .setPositiveButton(android.R.string.ok, null)
+                .show();
     }
 
     // ------------------------------------------------------------------ phone storage

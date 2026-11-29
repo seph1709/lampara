@@ -243,6 +243,18 @@ public class ConsoleTest {
     }
 
     @Test
+    public void settingsComeBackAfterARelaunch() throws Exception {
+        UbuntuActivity a = launch();
+        a.onTextSizeChosen(18f); // as a pinch or the slider would
+        a.getSharedPreferences("lampara", android.content.Context.MODE_PRIVATE).edit()
+                .putBoolean(UbuntuActivity.KEY_EXTRA_KEYS, false).apply();
+        UbuntuActivity b = launch(); // a new launch of the app
+        assertEquals(18f, b.terminalView().textSizeSp(), 0.1f);
+        View esc = findByDescription(b.getWindow().getDecorView(), "Escape");
+        assertTrue("extra keys hidden", esc == null || !esc.isShown());
+    }
+
+    @Test
     public void rendersRealPrograms() throws Exception {
         UbuntuActivity a = launch();
         a.clear();
