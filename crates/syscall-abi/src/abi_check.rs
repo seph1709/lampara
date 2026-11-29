@@ -19,6 +19,7 @@ same! { DUP2 = SYS_dup2 }
 
 const _: () = assert!(crate::unified::CLOSE_RANGE == libc::SYS_close_range as usize);
 const _: () = assert!(crate::unified::IO_URING_SETUP == libc::SYS_io_uring_setup as usize);
+const _: () = assert!(crate::unified::CLONE3 == libc::SYS_clone3 as usize);
 const _: () = assert!(crate::unified::EPOLL_PWAIT2 == libc::SYS_epoll_pwait2 as usize);
 
 #[cfg(target_arch = "x86_64")]
@@ -71,6 +72,7 @@ same! {
     RECVMSG = SYS_recvmsg,
     IOCTL = SYS_ioctl,
     GETSOCKNAME = SYS_getsockname,
+    GETDENTS64 = SYS_getdents64,
     GETSOCKOPT = SYS_getsockopt,
     FSTAT = SYS_fstat,
     PRLIMIT64 = SYS_prlimit64,
@@ -205,6 +207,7 @@ same! {
     RECVMSG = SYS_recvmsg,
     IOCTL = SYS_ioctl,
     GETSOCKNAME = SYS_getsockname,
+    GETDENTS64 = SYS_getdents64,
     GETSOCKOPT = SYS_getsockopt,
     PRLIMIT64 = SYS_prlimit64,
     PPOLL = SYS_ppoll,

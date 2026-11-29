@@ -35,6 +35,8 @@ const SIGSYS: usize = 31;
 /// The rootfs directory's descriptor number in every guest process, out of the guest's way.
 /// Fixed, so the filter can guard it (ADR-0011).
 const ROOT_FD: usize = 900;
+/// ROOT_FD as it appears in /proc/self/fd, left out of a guest's listing (handler.rs).
+pub(crate) const ROOT_FD_NAME: &[u8] = b"900";
 
 /// Session-wide settings, written once before the handler is installed, then only read.
 pub struct Config {

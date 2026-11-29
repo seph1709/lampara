@@ -34,6 +34,7 @@ if [ ! -e "$RFS/.campaign-base" ]; then
   rm -rf "$RFS" && cp -a "$ROOT/spikes/fixtures/rootfs-amd64" "$RFS" || exit 1
   printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > "$RFS/etc/resolv.conf"
   printf '127.0.0.1 localhost\n::1 localhost ip6-localhost\n' > "$RFS/etc/hosts"   # as the app writes it
+  sh "$ROOT/spikes/rootfs-layout.sh" "$RFS" || exit 1   # dev/proc/sys links, run/shm (ADR-0020)
   touch "$RFS/.campaign-base"
 fi
 
