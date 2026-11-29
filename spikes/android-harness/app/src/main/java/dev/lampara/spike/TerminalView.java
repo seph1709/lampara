@@ -56,6 +56,9 @@ final class TerminalView extends View {
         /** A tap on a link (a URL in the output). */
         default void onLinkTapped(String url) {}
 
+        /** A hardware-keyboard shortcut for the app: "new", "next" or "prev" session. */
+        default void onShortcut(String what) {}
+
         /** The user pinched the text to a new size (sp), to be remembered. */
         default void onTextSizeChosen(float sp) {}
     }
@@ -492,6 +495,28 @@ final class TerminalView extends View {
     public boolean onKeyDown(int code, KeyEvent e) {
         if (session == null) return super.onKeyDown(code, e);
         if (code == KeyEvent.KEYCODE_BACK) return super.onKeyDown(code, e);
+        // Hardware keyboard shortcuts, as desktop terminals have them: Ctrl+Shift+C/V/T,
+        // Ctrl+PgUp/PgDn between sessions. Everything else goes to the program.
+        if (e != null && e.isCtrlPressed() && e.isShiftPressed()) {
+            ClipboardManager cm = getContext().getSystemService(ClipboardManager.class);
+            if (code == KeyEvent.KEYCODE_C) {
+                if (cm != null && selecting) cm.setPrimaryClip(ClipData.newPlainText("terminal", selectedText()));
+                endSelection();
+                return true;
+            }
+            if (code == KeyEvent.KEYCODE_V) {
+                pasteClipboard();
+                return true;
+            }
+            if (code == KeyEvent.KEYCODE_T) {
+                if (listener != null) listener.onShortcut("new");
+                return true;
+            }
+        }
+        if (e != null && e.isCtrlPressed() && (code == KeyEvent.KEYCODE_PAGE_UP || code == KeyEvent.KEYCODE_PAGE_DOWN)) {
+            if (listener != null) listener.onShortcut(code == KeyEvent.KEYCODE_PAGE_UP ? "prev" : "next");
+            return true;
+        }
         String seq = sequence(code, e);
         if (seq != null) {
             if (altArmed || (e != null && e.isAltPressed())) { seq = "\033" + seq; altArmed = false; }
@@ -872,6 +897,30 @@ final class TerminalView extends View {
             out.set(l, top, r, bottom);
         }
     };
+
+    private void pasteClipboard() {
+        ClipboardManager cm = getContext().getSystemService(ClipboardManager.class);
+        if (cm == null || cm.getPrimaryClip() == null || cm.getPrimaryClip().getItemCount() == 0) return;
+        CharSequence text = cm.getPrimaryClip().getItemAt(0).coerceToText(getContext());
+        if (text != null) paste(text.toString());
+    }
+
+    /** A mouse: the wheel scrolls (or reaches programs that asked for it), a right click pastes. */
+    @Override
+    public boolean onGenericMotionEvent(MotionEvent e) {
+        if (session != null && e.isFromSource(android.view.InputDevice.SOURCE_CLASS_POINTER)) {
+            if (e.getActionMasked() == MotionEvent.ACTION_SCROLL) {
+                float v = e.getAxisValue(MotionEvent.AXIS_VSCROLL);
+                scrollLines(-v * 3 * cellH);
+                return true;
+            }
+            if (e.getActionMasked() == MotionEvent.ACTION_BUTTON_PRESS && e.getActionButton() == MotionEvent.BUTTON_SECONDARY) {
+                pasteClipboard();
+                return true;
+            }
+        }
+        return super.onGenericMotionEvent(e);
+    }
 
     void paste(String text) {
         if (session == null) return;

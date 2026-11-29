@@ -409,6 +409,19 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
                 .show();
     }
 
+    /** Hardware-keyboard shortcuts: a new session, or the next or previous one. */
+    @Override
+    public void onShortcut(String what) {
+        if (what.equals("new")) {
+            newTab();
+            return;
+        }
+        if (tabs.size() < 2) return;
+        int i = tabs.indexOf(current);
+        int n = tabs.size();
+        showTab(tabs.get(what.equals("next") ? (i + 1) % n : (i - 1 + n) % n));
+    }
+
     /** A tap on a link in the terminal. */
     @Override
     public void onLinkTapped(String url) {
