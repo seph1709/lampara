@@ -173,6 +173,84 @@ final class TerminalEmulator {
     int scrollbackSize() { return onAlt ? 0 : scrollback.size(); }
     long scrolledTotal() { return scrolledTotal; }
 
+    // ---------------------------------------------------------------- selection
+
+    /**
+     * Absolute line numbers, for a selection that stays on its text while output scrolls:
+     * {@code scrolledTotal() + i} for {@link #line(int) line(i)}. The oldest line still held is
+     * {@link #firstLine()}, the screen's last {@link #lastLine()}.
+     */
+    long firstLine() { return scrolledTotal - scrollbackSize(); }
+
+    long lastLine() { return scrolledTotal + rows - 1; }
+
+    /** The row at absolute line {@code abs}, or null once it has left the scrollback. */
+    Row lineAt(long abs) {
+        long i = abs - scrolledTotal;
+        if (i < -scrollbackSize() || i >= rows) return null;
+        return line((int) i);
+    }
+
+    /**
+     * The text from (l0, c0) to (l1, c1) inclusive, in absolute lines: trailing blanks of each
+     * line dropped, a newline between lines except where a line wrapped onto the next (so a long
+     * command or URL copies as one line). One pass over the scrollback, so selecting all of it
+     * stays fast.
+     */
+    String textBetween(long l0, int c0, long l1, int c1) {
+        StringBuilder b = new StringBuilder();
+        long abs = firstLine();
+        if (!onAlt) {
+            for (Row r : scrollback) appendSelected(b, r, abs++, l0, c0, l1, c1);
+        }
+        for (Row r : screen) appendSelected(b, r, abs++, l0, c0, l1, c1);
+        return b.toString();
+    }
+
+    private void appendSelected(StringBuilder b, Row r, long abs, long l0, int c0, long l1, int c1) {
+        if (abs < l0 || abs > l1) return;
+        int from = abs == l0 ? Math.max(0, c0) : 0;
+        int to = abs == l1 ? Math.min(r.cp.length - 1, c1) : r.cp.length - 1;
+        int start = b.length();
+        for (int c = from; c <= to; c++) {
+            int cp = r.cp[c];
+            if (cp == WIDE_TAIL) continue;
+            b.appendCodePoint(cp == 0 ? ' ' : cp);
+        }
+        boolean toEnd = to == r.cp.length - 1;
+        // Blanks after the text are padding, not content (unless the line wrapped through them).
+        if (!(toEnd && r.wrapped)) {
+            int end = b.length();
+            while (end > start && b.charAt(end - 1) == ' ') end--;
+            b.setLength(end);
+        }
+        if (abs < l1 && !r.wrapped) b.append('\n');
+    }
+
+    /** Characters that belong to a word for long-press selection: paths, URLs, flags, hashes. */
+    static boolean wordChar(int cp) {
+        if (cp == 0 || cp == ' ' || cp == WIDE_TAIL) return false;
+        if (Character.isLetterOrDigit(cp)) return true;
+        return "-_./~:@%+=#?&*$!,".indexOf(cp) >= 0 || cp > 0x7f;
+    }
+
+    /** The [start, end] columns of the word at {@code col} on {@code r} (the cell alone if blank). */
+    static int[] wordAt(Row r, int col) {
+        int n = r.cp.length;
+        col = Math.max(0, Math.min(n - 1, col));
+        if (r.cp[col] == WIDE_TAIL && col > 0) col--;
+        if (!wordChar(r.cp[col])) {
+            int end = col + 1 < n && r.cp[col + 1] == WIDE_TAIL ? col + 1 : col;
+            return new int[] {col, end};
+        }
+        int s = col, e = col;
+        while (s > 0 && (wordChar(r.cp[s - 1]) || r.cp[s - 1] == WIDE_TAIL)) s--;
+        while (e + 1 < n && (wordChar(r.cp[e + 1]) || r.cp[e + 1] == WIDE_TAIL)) e++;
+        // A trailing sentence mark is not part of a path or URL.
+        while (e > s && ".,:!?".indexOf(r.cp[e]) >= 0) e--;
+        return new int[] {s, e};
+    }
+
     /**
      * Line {@code i} of the combined view: negative values reach into scrollback (-1 is the
      * newest scrolled-off line), 0..rows-1 the screen.
