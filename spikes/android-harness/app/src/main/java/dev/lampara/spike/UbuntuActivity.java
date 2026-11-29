@@ -182,6 +182,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         mark.setText("Lampara");
         mark.setTextColor(Theme.INK);
         Theme.caps(mark, this, 13);
+        mark.setOnClickListener(v -> tapTitle());
         bar.addView(mark);
         status = new TextView(this);
         status.setTextColor(Theme.DIM);
@@ -196,27 +197,64 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         return bar;
     }
 
-    private static final String[][] ACTIONS = {
+    /** The menu everyone sees. */
+    private static final String[] ACTIONS = {"Paste", "Clear screen", "Update packages", "Restart shell"};
+
+    /**
+     * Development and debugging, hidden until developer options are on (tap LAMPARA seven
+     * times, as Android's own build number).
+     */
+    private static final String[][] DEVELOPER = {
         {"Health check", "sh /.lampara/diagnose.sh"},
         {"System info", "head -2 /etc/os-release; uname -srm; id"},
-        {"Update packages", "apt-get update && apt-get upgrade -y"},
-        {"Try: install hello", "apt-get install -y hello && hello"},
-        {"Try: compile C", "apt-get install -y gcc libc6-dev && printf '#include <stdio.h>\\nint main(){puts(\"C compiled on Android\");}' > /tmp/t.c && gcc /tmp/t.c -o /tmp/t && /tmp/t"},
         {"Benchmark: 100 processes", "time (for i in $(seq 100); do /bin/true; done)"},
-        {"Paste", null},
-        {"Clear screen", null},
-        {"Restart shell", null},
     };
+
+    private static final String PREFS = "lampara", DEV_KEY = "developer";
+    private int titleTaps;
+    private long lastTitleTap;
+
+    boolean developerMode() {
+        return getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(DEV_KEY, false);
+    }
+
+    void setDeveloperMode(boolean on) {
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(DEV_KEY, on).apply();
+    }
+
+    private void tapTitle() {
+        long now = android.os.SystemClock.uptimeMillis();
+        titleTaps = now - lastTitleTap < 600 ? titleTaps + 1 : 1;
+        lastTitleTap = now;
+        if (titleTaps < 7 || developerMode()) return;
+        titleTaps = 0;
+        setDeveloperMode(true);
+        android.widget.Toast.makeText(this, "Developer options are on (in the menu)", android.widget.Toast.LENGTH_SHORT).show();
+    }
 
     private void showMenu(View anchor) {
         PopupMenu menu = new PopupMenu(this, anchor);
-        for (int i = 0; i < ACTIONS.length; i++) menu.getMenu().add(0, i, i, ACTIONS[i][0]);
+        for (int i = 0; i < ACTIONS.length; i++) menu.getMenu().add(0, i, i, ACTIONS[i]);
+        if (developerMode()) {
+            android.view.SubMenu dev = menu.getMenu().addSubMenu(1, 100, 100, "Developer");
+            for (int i = 0; i < DEVELOPER.length; i++) dev.add(1, 200 + i, i, DEVELOPER[i][0]);
+            dev.add(1, 299, DEVELOPER.length, "Hide developer options");
+        }
         menu.setOnMenuItemClickListener(item -> {
-            String[] a = ACTIONS[item.getItemId()];
-            if (a[1] != null) runCommand(a[1]);
-            else if (a[0].equals("Paste")) pasteClipboard();
-            else if (a[0].startsWith("Clear")) clear();
-            else restartShell();
+            int id = item.getItemId();
+            if (id == 100) return false; // opens the submenu
+            if (id == 299) {
+                setDeveloperMode(false);
+            } else if (id >= 200) {
+                runCommand(DEVELOPER[id - 200][1]);
+            } else {
+                switch (ACTIONS[id]) {
+                    case "Paste": pasteClipboard(); break;
+                    case "Clear screen": clear(); break;
+                    case "Update packages": runCommand("apt-get update && apt-get upgrade -y"); break;
+                    default: restartShell();
+                }
+            }
             return true;
         });
         menu.show();

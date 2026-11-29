@@ -175,6 +175,41 @@ public class ConsoleTest {
     }
 
     @Test
+    public void developerOptionsAreHiddenUntilTheTitleIsTappedSevenTimes() throws Exception {
+        UbuntuActivity a = launch();
+        assertFalse(a.developerMode());
+        TextView title = find(a.getWindow().getDecorView(), "Lampara");
+        assertTrue("title shown", title != null);
+        android.widget.PopupMenu shown = openMenu(a);
+        assertTrue("no developer entries for users", shown.getMenu().findItem(100) == null);
+        assertTrue(shown.getMenu().getItem(0).getTitle().toString().equals("Paste"));
+        for (int i = 0; i < 7; i++) title.performClick();
+        assertTrue("seven taps turn developer options on", a.developerMode());
+        shown = openMenu(a);
+        assertTrue("developer submenu", shown.getMenu().findItem(100) != null);
+    }
+
+    private static android.widget.PopupMenu openMenu(UbuntuActivity a) {
+        View b = findByDescription(a.getWindow().getDecorView(), "Menu");
+        assertTrue("menu button", b != null);
+        b.performClick();
+        idle();
+        return org.robolectric.shadows.ShadowPopupMenu.getLatestPopupMenu();
+    }
+
+    private static View findByDescription(View v, String d) {
+        if (d.contentEquals(v.getContentDescription() == null ? "" : v.getContentDescription())) return v;
+        if (v instanceof android.view.ViewGroup) {
+            android.view.ViewGroup g = (android.view.ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                View f = findByDescription(g.getChildAt(i), d);
+                if (f != null) return f;
+            }
+        }
+        return null;
+    }
+
+    @Test
     public void rendersRealPrograms() throws Exception {
         UbuntuActivity a = launch();
         a.clear();
