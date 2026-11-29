@@ -1,7 +1,7 @@
 //! The minimum runtime a freestanding binary needs: a panic handler and the C memory and
-//! string functions the compiler and `core` may call. Byte-wise volatile accesses stop LLVM
-//! from recognising the loops and turning them back into calls to themselves. These run only
-//! on small buffers in the loader (segment data is copied by the kernel through `pread`).
+//! string functions the compiler and `core` may call. The copy and fill functions are
+//! assembly (see below); the rest are byte-wise volatile loops, which LLVM cannot turn back
+//! into calls to themselves, used only on short strings.
 
 use core::ffi::{c_char, c_int, c_void};
 use core::panic::PanicInfo;
@@ -17,15 +17,18 @@ fn panic(_: &PanicInfo) -> ! {
 #[no_mangle]
 pub extern "C" fn rust_eh_personality() {}
 
+// memcpy, memmove and memset run on every trapped path call: the runtime builds paths in
+// 4 KiB buffers (zeroed, copied, moved). Byte-wise loops made that the dominant cost of a
+// trap (~5 µs of a 7.8 µs stat). They are written in assembly, so LLVM cannot recognise them
+// as copy loops and turn them back into calls to themselves: x86_64 uses the string
+// instructions (fast on every CPU since Ivy Bridge, ERMS); arm64 moves 16 bytes per step.
+
 /// # Safety
 /// Standard `memcpy` contract: valid, non-overlapping ranges of `n` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn memcpy(dst: *mut c_void, src: *const c_void, n: usize) -> *mut c_void {
-    let (d, s) = (dst as *mut u8, src as *const u8);
-    for i in 0..n {
-        // SAFETY: caller guarantees both ranges are valid for n bytes.
-        unsafe { d.add(i).write_volatile(s.add(i).read_volatile()) };
-    }
+    // SAFETY: caller guarantees both ranges are valid for n bytes and do not overlap.
+    unsafe { copy_forward(dst as *mut u8, src as *const u8, n) };
     dst
 }
 
@@ -34,16 +37,13 @@ pub unsafe extern "C" fn memcpy(dst: *mut c_void, src: *const c_void, n: usize) 
 #[no_mangle]
 pub unsafe extern "C" fn memmove(dst: *mut c_void, src: *const c_void, n: usize) -> *mut c_void {
     let (d, s) = (dst as *mut u8, src as *const u8);
-    if (d as usize) <= (s as usize) {
-        for i in 0..n {
-            // SAFETY: a forward copy is correct when dst precedes src.
-            unsafe { d.add(i).write_volatile(s.add(i).read_volatile()) };
-        }
+    // A forward copy is correct unless dst starts inside src's range.
+    if (d as usize).wrapping_sub(s as usize) >= n {
+        // SAFETY: caller guarantees both ranges are valid; no harmful overlap.
+        unsafe { copy_forward(d, s, n) };
     } else {
-        for i in (0..n).rev() {
-            // SAFETY: a backward copy is correct when dst follows src.
-            unsafe { d.add(i).write_volatile(s.add(i).read_volatile()) };
-        }
+        // SAFETY: as above, copied from the end.
+        unsafe { copy_backward(d, s, n) };
     }
     dst
 }
@@ -52,12 +52,111 @@ pub unsafe extern "C" fn memmove(dst: *mut c_void, src: *const c_void, n: usize)
 /// Standard `memset` contract: `dst` valid for `n` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn memset(dst: *mut c_void, c: c_int, n: usize) -> *mut c_void {
-    let d = dst as *mut u8;
-    for i in 0..n {
-        // SAFETY: caller guarantees dst is valid for n bytes.
-        unsafe { d.add(i).write_volatile(c as u8) };
-    }
+    // SAFETY: caller guarantees dst is valid for n bytes.
+    unsafe { fill(dst as *mut u8, c as u8, n) };
     dst
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn copy_forward(d: *mut u8, s: *const u8, n: usize) {
+    // SAFETY: rep movsb copies rcx bytes from rsi to rdi; the direction flag is clear (ABI).
+    unsafe {
+        core::arch::asm!("rep movsb", inout("rcx") n => _, inout("rdi") d => _, inout("rsi") s => _,
+            options(nostack, preserves_flags));
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn copy_backward(d: *mut u8, s: *const u8, n: usize) {
+    if n == 0 {
+        return;
+    }
+    // SAFETY: with the direction flag set, rep movsb walks down from the last byte; it is
+    // cleared again, as the ABI requires.
+    unsafe {
+        core::arch::asm!("std", "rep movsb", "cld", inout("rcx") n => _,
+            inout("rdi") d.add(n - 1) => _, inout("rsi") s.add(n - 1) => _, options(nostack));
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn fill(d: *mut u8, c: u8, n: usize) {
+    // SAFETY: rep stosb stores al into rcx bytes at rdi.
+    unsafe {
+        core::arch::asm!("rep stosb", inout("rcx") n => _, inout("rdi") d => _, in("al") c,
+            options(nostack, preserves_flags));
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn copy_forward(d: *mut u8, s: *const u8, n: usize) {
+    // SAFETY: 16 bytes per ldp/stp pair, then single bytes; post-indexed addressing walks
+    // both ranges, which the caller guarantees are valid for n bytes.
+    unsafe {
+        core::arch::asm!(
+            "2:",
+            "cmp {n}, #16",
+            "b.lo 3f",
+            "ldp {a}, {b}, [{s}], #16",
+            "stp {a}, {b}, [{d}], #16",
+            "sub {n}, {n}, #16",
+            "b 2b",
+            "3:",
+            "cbz {n}, 4f",
+            "ldrb {a:w}, [{s}], #1",
+            "strb {a:w}, [{d}], #1",
+            "sub {n}, {n}, #1",
+            "b 3b",
+            "4:",
+            d = inout(reg) d => _, s = inout(reg) s => _, n = inout(reg) n => _,
+            a = out(reg) _, b = out(reg) _, options(nostack));
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn copy_backward(d: *mut u8, s: *const u8, n: usize) {
+    // SAFETY: as copy_forward, walking down from the ends with pre-indexed addressing.
+    unsafe {
+        core::arch::asm!(
+            "2:",
+            "cmp {n}, #16",
+            "b.lo 3f",
+            "ldp {a}, {b}, [{s}, #-16]!",
+            "stp {a}, {b}, [{d}, #-16]!",
+            "sub {n}, {n}, #16",
+            "b 2b",
+            "3:",
+            "cbz {n}, 4f",
+            "ldrb {a:w}, [{s}, #-1]!",
+            "strb {a:w}, [{d}, #-1]!",
+            "sub {n}, {n}, #1",
+            "b 3b",
+            "4:",
+            d = inout(reg) d.add(n) => _, s = inout(reg) s.add(n) => _, n = inout(reg) n => _,
+            a = out(reg) _, b = out(reg) _, options(nostack));
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn fill(d: *mut u8, c: u8, n: usize) {
+    let v = (c as u64) * 0x0101_0101_0101_0101;
+    // SAFETY: 16 bytes per stp, then single bytes, within the caller's n bytes.
+    unsafe {
+        core::arch::asm!(
+            "2:",
+            "cmp {n}, #16",
+            "b.lo 3f",
+            "stp {v}, {v}, [{d}], #16",
+            "sub {n}, {n}, #16",
+            "b 2b",
+            "3:",
+            "cbz {n}, 4f",
+            "strb {v:w}, [{d}], #1",
+            "sub {n}, {n}, #1",
+            "b 3b",
+            "4:",
+            d = inout(reg) d => _, n = inout(reg) n => _, v = in(reg) v, options(nostack));
+    }
 }
 
 /// # Safety
