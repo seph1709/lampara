@@ -38,3 +38,16 @@ The handler ran on whatever stack the trapping thread was using. Go broke in two
   passes in all three modes. It segfaults on the previous runtime.
 - The handler's stack use no longer depends on the program's stack. The exec-path trimming in
   ADR-0015 still keeps CLONE_VM children cheap.
+
+## Addendum (same day): nested traps and the alternate stack
+
+With SA_ONSTACK the kernel puts the trap's frame on the thread's alternate stack. A nested trap
+inside the handler (a call Android refuses, such as close_range on kernel 5.4) found the
+thread off that stack, since it was on the handler's own, and put its frame at the top of the
+alternate stack again, over the first. Returning then looped forever: Claude Code hung under the
+phone profile.
+
+While on its own stack, the handler now disables the thread's alternate stack, and restores it
+before returning. That costs one `sigaltstack` call per trap, or three when the thread has an
+alternate stack. `spikes/regress/altstack_nested.c` runs in all three modes and in diagnose; the
+previous runtime hangs in device mode.

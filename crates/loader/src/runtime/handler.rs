@@ -110,12 +110,42 @@ extern "C" fn on_sigsys(_sig: i32, info: *mut u8, ctx: *mut u8) {
                 return;
             }
             // SAFETY: the leased stack is this thread's alone while it is busy.
-            unsafe { arch::on_stack(handle, 0, info as usize, ctx as usize, lease.top) };
+            unsafe { arch::on_stack(handle_on_own_stack, 0, info as usize, ctx as usize, lease.top) };
             lease.release();
             return;
         }
     }
     handle(0, info as usize, ctx as usize);
+}
+
+/// `handle` on the handler's own stack, with the thread's alternate signal stack disabled
+/// meanwhile. The kernel frame of this trap may be on that alternate stack (SA_ONSTACK). A
+/// nested trap (a call refused by Android inside the handler) would be put at its top again,
+/// over this one, because the thread is not on it: returning then looped forever (Claude
+/// Code under the phone profile, on a refused close_range).
+extern "C" fn handle_on_own_stack(sig: usize, info: usize, ctx: usize) {
+    #[repr(C)]
+    struct StackT {
+        sp: usize,
+        flags: i32,
+        size: usize,
+    }
+    const SS_DISABLE: i32 = 2;
+    let mut old = StackT { sp: 0, flags: 0, size: 0 };
+    // SAFETY: sigaltstack reads/writes our own struct.
+    let have = unsafe { syscall6(nr::SIGALTSTACK, 0, &mut old as *mut StackT as usize, 0, 0, 0, 0) } == 0
+        && old.flags & SS_DISABLE == 0;
+    if have {
+        let off = StackT { sp: 0, flags: SS_DISABLE, size: 0 };
+        // SAFETY: as above; not on the alternate stack now, so the kernel allows the change.
+        unsafe { syscall6(nr::SIGALTSTACK, &off as *const StackT as usize, 0, 0, 0, 0, 0) };
+    }
+    handle(sig, info, ctx);
+    if have {
+        old.flags = 0;
+        // SAFETY: restores the guest's alternate stack as it was.
+        unsafe { syscall6(nr::SIGALTSTACK, &old as *const StackT as usize, 0, 0, 0, 0, 0) };
+    }
 }
 
 extern "C" fn handle(_sig: usize, info: usize, ctx: usize) {

@@ -27,6 +27,7 @@ pub mod nr {
     pub const FSTAT: usize = 5;
     pub const SOCKET: usize = 41;
     pub const GETTID: usize = 186;
+    pub const SIGALTSTACK: usize = 131;
     pub const GETSOCKOPT: usize = 55;
     pub const DUP3: usize = 292;
     pub const PRLIMIT64: usize = 302;
@@ -163,6 +164,7 @@ pub mod nr {
     pub const FSTAT: usize = 80;
     pub const SOCKET: usize = 198;
     pub const GETTID: usize = 178;
+    pub const SIGALTSTACK: usize = 132;
     pub const GETSOCKOPT: usize = 209;
     pub const PRLIMIT64: usize = 261;
     pub const PPOLL: usize = 73;
