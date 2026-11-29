@@ -627,7 +627,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         File tools = new File(root, ".lampara");
         if (!tools.isDirectory() && !tools.mkdirs()) throw new IOException("cannot create " + tools);
         String abi = Build.SUPPORTED_ABIS[0];
-        for (String prog : new String[] {"busybox", "path_coverage", "renameat_garbage", "dontneed_image", "sigmask", "spawn_stack", "io_uring_refused", "small_stack"}) {
+        for (String prog : new String[] {"busybox", "path_coverage", "renameat_garbage", "dontneed_image", "sigmask", "spawn_stack", "io_uring_refused", "small_stack", "altstack_nested"}) {
             File f = new File(tools, prog);
             copyAsset("guest/" + abi + "/" + prog, f);
             f.setExecutable(true, false);

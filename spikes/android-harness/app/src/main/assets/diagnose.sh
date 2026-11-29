@@ -46,6 +46,7 @@ try "low file limit, then run a program" sh -c 'ulimit -n 256; /bin/true'
 try "program data survives memory release (Bun programs, Claude Code)" /.lampara/dontneed_image
 try "blocked signals stay blocked (terminal jobs, bash)" /.lampara/sigmask
 try "system calls from small stacks (Go, coroutines)" /.lampara/small_stack
+try "refused calls under an alternate signal stack (Bun, Claude Code)" /.lampara/altstack_nested
 try "programs start from small spawn stacks (make, build tools)" /.lampara/spawn_stack 32 /bin/true
 try "io_uring refused (its file operations would bypass Ubuntu's folder)" /.lampara/io_uring_refused
 try "root writes read-only files and folders (dpkg, installers)" sh -c 'cd /tmp && rm -rf .diag-ro && mkdir .diag-ro && echo x > .diag-ro/f && chmod 400 .diag-ro/f && chmod 555 .diag-ro && echo y >> .diag-ro/f && mkdir .diag-ro/s && rmdir .diag-ro/s; r=$?; chmod 755 .diag-ro; rm -rf .diag-ro; exit $r'
