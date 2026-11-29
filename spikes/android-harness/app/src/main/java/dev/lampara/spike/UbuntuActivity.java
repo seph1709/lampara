@@ -1,6 +1,7 @@
 package dev.lampara.spike;
 
 import android.app.Activity;
+import android.content.Intent;
 import android.content.res.ColorStateList;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
@@ -93,6 +94,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
     @Override
     protected void onDestroy() {
         if (session != null) session.close();
+        keepRunning(false);
         status.removeCallbacks(pulse);
         super.onDestroy();
     }
@@ -450,6 +452,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
                 "TMPDIR=/tmp", "TZ=" + timeZone(root),
             };
             session.start(loader, argv, env, new File(root, "root").getAbsolutePath());
+            keepRunning(true);
             showStatus();
         } catch (Throwable e) { // UnsatisfiedLinkError too: the terminal library is missing
             system("Cannot start the terminal: " + e);
@@ -473,7 +476,29 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         return "<" + name + ">" + posix;
     }
 
+    /**
+     * The foreground service that keeps Ubuntu running in the background (SessionService);
+     * notifications need the user's permission on Android 13+ (asked once).
+     */
+    private void keepRunning(boolean on) {
+        Intent i = new Intent(this, SessionService.class);
+        if (!on) {
+            stopService(i);
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[] {android.Manifest.permission.POST_NOTIFICATIONS}, 1);
+        }
+        try {
+            startForegroundService(i);
+        } catch (RuntimeException e) { // e.g. not allowed while in the background
+            system("Could not keep running in the background: " + e.getMessage());
+        }
+    }
+
     private void shellExited(int code) {
+        keepRunning(false);
         commandRunning = false;
         status.removeCallbacks(pulse);
         system("The shell exited (status " + code + "). Open the menu and choose Restart shell.");
