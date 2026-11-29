@@ -11,12 +11,13 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <application
-        android:label="Lampara spike"
+        android:label="Lampara"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher"
         android:extractNativeLibs="true"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
         <activity
             android:name=".UbuntuActivity"
-            android:label="Lampara Ubuntu"
             android:exported="true"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
@@ -36,9 +37,9 @@
             android:name=".SpikeActivity"
             android:label="Lampara self-test"
             android:exported="true">
+            <!-- Developer self-test: started with adb (am start), not shown in the launcher -->
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
     </application>

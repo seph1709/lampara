@@ -37,7 +37,7 @@ public final class SessionService extends Service {
         PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, UbuntuActivity.class),
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         Notification n = new Notification.Builder(this, CHANNEL)
-                .setSmallIcon(android.R.drawable.ic_menu_manage)
+                .setSmallIcon(R.drawable.ic_notification)
                 .setContentTitle("Lampara is running")
                 .setContentText("Ubuntu keeps running in the background")
                 .setContentIntent(open)
