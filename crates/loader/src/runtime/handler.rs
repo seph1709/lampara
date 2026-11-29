@@ -656,7 +656,7 @@ fn kernel_name(ptr: usize) -> bool {
         name,
         b"" | b"." | b".."
             // The rootfs's placeholders for the host trees (ADR-0020).
-            | b"dev" | b"proc" | b"sys"
+            | b"dev" | b"proc" | b"sys" | b"storage" | b"sdcard"
             // Names under /proc the runtime stands in for (procfs.rs, proc links).
             | b"cmdline" | b"mounts" | b"mountinfo" | b"uptime" | b"loadavg" | b"stat"
             | b"version" | b"exe" | b"fd" | b"root" | b"cwd"

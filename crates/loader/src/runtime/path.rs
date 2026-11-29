@@ -133,7 +133,9 @@ pub enum Place {
 }
 
 /// Host virtual filesystems that a guest sees directly.
-const HOST_TREES: [&[u8]; 3] = [b"/proc", b"/dev", b"/sys"];
+/// `/storage` and `/sdcard` are the phone's shared storage (Downloads, DCIM, Documents): used
+/// as they are, like Android's own apps see them, once the app has storage access.
+const HOST_TREES: [&[u8]; 5] = [b"/proc", b"/dev", b"/sys", b"/storage", b"/sdcard"];
 
 pub fn place(path: &[u8]) -> Place {
     if path.first() != Some(&b'/') {
@@ -164,7 +166,7 @@ fn is_shm(path: &[u8]) -> bool {
 /// themselves (systemd) see ordinary directories.
 fn host_tree_at_root(comp: &[u8], rest: &[u8]) -> bool {
     match comp {
-        b"proc" | b"sys" => true,
+        b"proc" | b"sys" | b"storage" | b"sdcard" => true,
         b"dev" => {
             let skip = rest.iter().position(|&b| b != b'/').unwrap_or(rest.len());
             let next = &rest[skip..];
