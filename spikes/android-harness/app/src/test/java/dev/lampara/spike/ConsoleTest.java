@@ -185,21 +185,47 @@ public class ConsoleTest {
         assertFalse(a.developerMode());
         TextView title = find(a.getWindow().getDecorView(), "Lampara");
         assertTrue("title shown", title != null);
-        android.widget.PopupMenu shown = openMenu(a);
-        assertTrue("no developer entries for users", shown.getMenu().findItem(100) == null);
-        assertEquals("New session", shown.getMenu().getItem(0).getTitle().toString());
+        openMenu(a);
+        assertTrue("no developer entries for users", textView(a, "Health check") == null);
+        assertTrue("the menu's first group", textView(a, "New session") != null);
+        a.onBackPressed(); // Back closes the sheet
+        idle();
         for (int i = 0; i < 7; i++) title.performClick();
         assertTrue("seven taps turn developer options on", a.developerMode());
-        shown = openMenu(a);
-        assertTrue("developer submenu", shown.getMenu().findItem(100) != null);
+        openMenu(a);
+        assertTrue("developer group", textView(a, "Health check") != null);
     }
 
-    private static android.widget.PopupMenu openMenu(UbuntuActivity a) {
+    private static void openMenu(UbuntuActivity a) {
         View b = findByDescription(a.getWindow().getDecorView(), "Menu");
         assertTrue("menu button", b != null);
         b.performClick();
         idle();
-        return org.robolectric.shadows.ShadowPopupMenu.getLatestPopupMenu();
+    }
+
+    /** A sheet's text with exactly this text (or starting with it), or null. */
+    private static TextView textView(UbuntuActivity a, String text) {
+        return findText(a.getWindow().getDecorView(), text);
+    }
+
+    private static TextView findText(View v, String text) {
+        if (v instanceof TextView && v.isShown() && ((TextView) v).getText().toString().startsWith(text)) return (TextView) v;
+        if (v instanceof android.view.ViewGroup) {
+            android.view.ViewGroup g = (android.view.ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                TextView f = findText(g.getChildAt(i), text);
+                if (f != null) return f;
+            }
+        }
+        return null;
+    }
+
+    /** Taps the sheet row whose label starts with `text`. */
+    private static void tapRow(UbuntuActivity a, String text) {
+        TextView t = textView(a, text);
+        assertTrue("row " + text, t != null);
+        ((View) t.getParent()).performClick();
+        idle();
     }
 
     private static View findByDescription(View v, String d) {
@@ -227,10 +253,8 @@ public class ConsoleTest {
         assertTrue("count shown", count != null && count.getVisibility() == View.VISIBLE);
         count.performClick();
         idle();
-        android.app.AlertDialog list = (android.app.AlertDialog) org.robolectric.shadows.ShadowDialog.getLatestDialog();
-        assertEquals("two sessions and New session", 3, list.getListView().getAdapter().getCount());
-        list.getListView().performItemClick(null, 0, 0);
-        idle();
+        assertTrue("a sheet lists the sessions", textView(a, "Sessions") != null);
+        tapRow(a, "Ubuntu 24.04 LTS"); // the first session's row
         assertTrue("the first session is shown again", a.session() == first);
     }
 
@@ -312,6 +336,28 @@ public class ConsoleTest {
         UbuntuActivity b = again.get();
         assertTrue("the same session, not a new one", b.session() == running);
         assertTrue(b.session().emulator.screenText(), b.session().emulator.screenText().contains("downloading packages"));
+    }
+
+    @Test
+    public void sheetsLookRight() throws Exception {
+        UbuntuActivity a = launch();
+        layout(a);
+        feed(a, "root@localhost:~# ls\r\nbin  etc  home  usr\r\nroot@localhost:~# ");
+        openMenu(a);
+        layout(a);
+        shot(a, "4-menu");
+        a.onBackPressed();
+        idle();
+        a.showSettings();
+        idle();
+        layout(a);
+        shot(a, "5-settings");
+        a.onBackPressed();
+        idle();
+        a.showDistros(false);
+        idle();
+        layout(a);
+        shot(a, "6-distributions");
     }
 
     @Test
