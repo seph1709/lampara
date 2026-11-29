@@ -52,7 +52,8 @@ final class TerminalSession {
             @Override public void onBell() { client.onBell(); }
             @Override public void onDirectory(String p) { client.onDirectory(p); }
             @Override public void onCommandDone(int s) { client.onCommandDone(s); }
-            @Override public void onCommandStart() { client.onCommandStart(); }
+            @Override public void onCommandStart(String c) { client.onCommandStart(c); }
+            @Override public void onOpenRequest(String target) { client.onOpenRequest(target); }
         });
     }
 

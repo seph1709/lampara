@@ -32,8 +32,8 @@ final class TerminalEmulator {
         /** OSC 133;D: a command finished with this exit status. */
         default void onCommandDone(int status) {}
 
-        /** OSC 133;C: a command started (its output follows). */
-        default void onCommandStart() {}
+        /** OSC 133;C[;command]: a command started (its output follows); its text if the shell said. */
+        default void onCommandStart(String command) {}
 
         /**
          * OSC 7701;open;TOKEN;TARGET from lampara-open (xdg-open, $BROWSER): open a URL or a
@@ -739,7 +739,7 @@ final class TerminalEmulator {
                 break;
             }
             case "133":
-                if (arg.startsWith("C")) client.onCommandStart();
+                if (arg.startsWith("C")) client.onCommandStart(arg.length() > 2 ? arg.substring(2).trim() : "");
                 else if (arg.startsWith("D")) {
                     int code2 = 0;
                     int s2 = arg.indexOf(';');
