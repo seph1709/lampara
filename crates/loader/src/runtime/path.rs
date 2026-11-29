@@ -223,6 +223,38 @@ pub fn probe(root_fd: i32, force_fallback: bool) {
     FEATURES[Feature::Fchmodat2 as usize].store(if fchmodat2 { 1 } else { 2 }, Ordering::Relaxed);
 }
 
+/// The probe's answers as five digits (1 usable, 2 not): openat2, faccessat2, statx,
+/// renameat2, fchmodat2. Passed to every program the session starts (`--feat`), which then
+/// skips probing: on Android each refused probe was itself a platform trap, on every start.
+pub fn features_text(out: &mut [u8; 6]) -> &[u8] {
+    let all = [
+        OPENAT2.load(Ordering::Relaxed),
+        FACCESSAT2.load(Ordering::Relaxed),
+        FEATURES[Feature::Statx as usize].load(Ordering::Relaxed),
+        FEATURES[Feature::Renameat2 as usize].load(Ordering::Relaxed),
+        FEATURES[Feature::Fchmodat2 as usize].load(Ordering::Relaxed),
+    ];
+    for (o, v) in out.iter_mut().zip(all) {
+        *o = b'0' + v;
+    }
+    out[5] = 0;
+    &out[..6]
+}
+
+/// Restores what `features_text` wrote; false (and nothing changed) if it is not five 1s/2s.
+pub fn restore_features(text: &[u8]) -> bool {
+    if text.len() != 5 || !text.iter().all(|&b| b == b'1' || b == b'2') {
+        return false;
+    }
+    let v = |i: usize| text[i] - b'0';
+    OPENAT2.store(v(0), Ordering::Relaxed);
+    FACCESSAT2.store(v(1), Ordering::Relaxed);
+    FEATURES[Feature::Statx as usize].store(v(2), Ordering::Relaxed);
+    FEATURES[Feature::Renameat2 as usize].store(v(3), Ordering::Relaxed);
+    FEATURES[Feature::Fchmodat2 as usize].store(v(4), Ordering::Relaxed);
+    true
+}
+
 /// Syscalls the handler may need that older kernels or Android's filter may lack.
 #[derive(Clone, Copy, Debug)]
 pub enum Feature {
@@ -313,7 +345,17 @@ pub fn open_in_root(root_fd: i32, path: &CStr, flags: u32, mode: u32) -> Result<
             mode: mode as u64,
             resolve: RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS,
         };
-        match sys::openat2(root_fd, path, &how) {
+        // EAGAIN: the kernel saw a rename or mount race during a RESOLVE_IN_ROOT lookup and
+        // asks the caller to retry (apt renames files all the time; a program start failed
+        // with "cannot open ld-linux (errno 11)" while another install ran).
+        let mut r = sys::openat2(root_fd, path, &how);
+        for _ in 0..8 {
+            if r != Err(Errno::EAGAIN) {
+                break;
+            }
+            r = sys::openat2(root_fd, path, &how);
+        }
+        match r {
             // A path that the kernel resolved into the rootfs's empty, read-only dev/proc/sys
             // (a link into the host's trees) fails there: the walk below sends it to the host.
             // Other failures come out of the walk the same.

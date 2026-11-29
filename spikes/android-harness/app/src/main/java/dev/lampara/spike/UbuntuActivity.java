@@ -1069,10 +1069,16 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         File tools = new File(root, ".lampara");
         if (!tools.isDirectory() && !tools.mkdirs()) throw new IOException("cannot create " + tools);
         String abi = Build.SUPPORTED_ABIS[0];
-        for (String prog : new String[] {"busybox", "path_coverage", "renameat_garbage", "dontneed_image", "sigmask", "spawn_stack", "io_uring_refused", "small_stack", "altstack_nested"}) {
+        for (String prog : new String[] {"busybox", "lampara-tests"}) {
             File f = new File(tools, prog);
             copyAsset("guest/" + abi + "/" + prog, f);
             f.setExecutable(true, false);
+        }
+        // The health check's tests: names for the one multi-call binary (lampara_tests.c).
+        for (String test : new String[] {"path_coverage", "renameat_garbage", "dontneed_image", "sigmask", "spawn_stack", "io_uring_refused", "small_stack", "altstack_nested"}) {
+            Path link = new File(tools, test).toPath();
+            Files.deleteIfExists(link); // a separate program in older installs
+            Files.createSymbolicLink(link, java.nio.file.Paths.get("lampara-tests"));
         }
         copyAsset("diagnose.sh", new File(tools, "diagnose.sh"));
         copyAsset("bashrc", new File(tools, "bashrc"));

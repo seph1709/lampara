@@ -6,6 +6,7 @@
 //! from the app's data folder run, and it makes segment alignment irrelevant, so binaries
 //! linked for 4 KB pages load correctly on 16 KB-page devices.
 
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::ffi::CStr;
 
 use syscall_abi::consts::*;
@@ -216,10 +217,13 @@ fn reserve(kind: u16, lo: usize, hi: usize) -> Result<usize, LoadError> {
 
 /// Fills each segment's file bytes into the reserved span.
 ///
-/// Code segments are copied: Android refuses to execute files from app data (ADR-0002).
-/// Every other segment's whole pages are mapped from the file (`MAP_PRIVATE`), as the kernel
-/// does; only its partial first and last pages are copied. Mapped pages behave as they would
-/// natively:
+/// Each segment's whole pages are mapped from the file (`MAP_PRIVATE`), as the kernel does;
+/// only its partial first and last pages are copied. Code included: Android refuses apps
+/// `execve` of their files, not executable mappings of them (ld.so has always mapped libc this
+/// way on the phones). Copying code instead cost every program start a private copy of the
+/// program and ld.so (~200 KB, faulted in page by page) and kept those pages out of the page
+/// cache, so no two processes shared them. Where a device does refuse an executable mapping,
+/// that segment is copied as before. Mapped pages behave as they would natively:
 /// - they load on demand, so a 400 MB Bun binary is not made resident at start;
 /// - after `madvise(MADV_DONTNEED)` they come back from the file. In a copy they came back
 ///   as zeros: Claude Code drops 73 MB of its embedded app this way, then later read zeros
@@ -234,26 +238,34 @@ fn copy_segments(fd: i32, phdrs: &[Phdr], base: usize, page: usize) -> Result<()
     {
         let dst = base + p.vaddr as usize;
         let len = p.filesz as usize;
-        let mappable = p.flags & elf::PF_X == 0 && (p.offset as usize) % page == dst % page;
+        let code = p.flags & elf::PF_X != 0;
+        let mappable = (p.offset as usize) % page == dst % page && (!code || code_mappable());
         let (head_end, tail_start) = if mappable {
             let first = align_up(dst, page).unwrap_or(usize::MAX);
             let last = align_down(dst + len, page);
             if first < last {
                 let off = p.offset as usize + (first - dst);
+                // Code is mapped executable from the start, never writable: making written file
+                // pages executable later needs `execmod`, which Android refuses apps.
+                let prot = if code { PROT_READ | PROT_EXEC } else { PROT_READ | PROT_WRITE };
                 // SAFETY: [first, last) lies inside the span reserved above and belongs to this
                 // segment alone (whole pages strictly inside it); MAP_FIXED replaces only that.
-                unsafe {
-                    sys::mmap(
-                        first,
-                        last - first,
-                        PROT_READ | PROT_WRITE,
-                        MAP_PRIVATE | MAP_FIXED,
-                        fd,
-                        off as u64,
-                    )
+                let mapped = unsafe { sys::mmap(first, last - first, prot, MAP_PRIVATE | MAP_FIXED, fd, off as u64) };
+                match mapped {
+                    Ok(_) => (first, last),
+                    Err(e) if code && (e == Errno::EACCES || e == Errno::EPERM) => {
+                        // This device refuses executable file mappings: copy code from now on.
+                        CODE_MAPPABLE.store(false, Ordering::Relaxed);
+                        // SAFETY: the failed MAP_FIXED may have unmapped the range; give it back
+                        // as writable anonymous memory for the copy below.
+                        unsafe {
+                            sys::mmap(first, last - first, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0)
+                        }
+                        .map_err(|e| LoadError::Sys("cannot map a segment", e))?;
+                        (dst + len, dst + len)
+                    }
+                    Err(e) => return Err(LoadError::Sys("cannot map a segment", e)),
                 }
-                .map_err(|e| LoadError::Sys("cannot map a segment", e))?;
-                (first, last)
             } else {
                 (dst + len, dst + len) // no whole page inside: copy it all below
             }
@@ -272,6 +284,13 @@ fn copy_segments(fd: i32, phdrs: &[Phdr], base: usize, page: usize) -> Result<()
         }
     }
     Ok(())
+}
+
+/// Whether executable file mappings work here (cleared at the first refusal).
+static CODE_MAPPABLE: AtomicBool = AtomicBool::new(true);
+
+fn code_mappable() -> bool {
+    CODE_MAPPABLE.load(Ordering::Relaxed)
 }
 
 fn prot_of(flags: u32) -> u32 {

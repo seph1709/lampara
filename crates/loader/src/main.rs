@@ -4,7 +4,7 @@
 //! executables from the APK's native library folder. This loader is that executable:
 //!
 //! ```text
-//! libgloader.so [--root <dir> [--tramp <hex>] [--ids <r:e:s:r:e:s>]] <program> [args...]
+//! libgloader.so [--root <dir> [--tramp <hex>] [--ids <r:e:s:r:e:s>] [--feat <digits>]] <program> [args...]
 //! ```
 //!
 //! It reads the program (and, for a dynamic program, its interpreter `ld.so`) with ordinary
@@ -58,6 +58,7 @@ unsafe extern "C" fn loader_main(sp: *const usize) -> ! {
     let mut first = 1;
     let mut root = None;
     let mut tramp = None;
+    let mut features = false;
     loop {
         match initial.arg(first).map(CStr::to_bytes) {
             Some(b"--root") => {
@@ -71,6 +72,12 @@ unsafe extern "C" fn loader_main(sp: *const usize) -> ! {
                 let parsed = initial.arg(first + 1).and_then(|h| parse_hex(h.to_bytes()));
                 let Some(addr) = parsed else { diag::usage() };
                 tramp = Some(addr);
+                first += 2;
+            }
+            Some(b"--feat") => {
+                // Probe results from the program that started this one (see path::probe).
+                let Some(text) = initial.arg(first + 1) else { diag::usage() };
+                features = runtime::restore_features(text.to_bytes());
                 first += 2;
             }
             Some(b"--ids") => {
@@ -116,7 +123,9 @@ unsafe extern "C" fn loader_main(sp: *const usize) -> ! {
         };
         // Which path-resolution features this kernel (and Android's filter) allow; decided
         // here, outside the signal handler (ADR-0007).
-        runtime::probe(fd, initial.env_is(b"LAMPARA_NO_OPENAT2", b"1"));
+        if !features {
+            runtime::probe(fd, initial.env_is(b"LAMPARA_NO_OPENAT2", b"1"));
+        }
         fd
     });
     let opener = root_fd.map_or(Opener::Host, Opener::InRoot);
