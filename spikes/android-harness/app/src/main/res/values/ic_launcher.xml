@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Theme.GROUND: the terminal's own background -->
+    <color name="ic_launcher_background">#090909</color>
+</resources>

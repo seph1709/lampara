@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Lampara: a shell prompt and its block cursor. 108dp adaptive canvas; the art stays inside
+     the 66dp safe circle so every launcher mask (circle, squircle, teardrop) keeps it whole. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- The prompt: Theme.INK -->
+    <path
+        android:pathData="M35,39 L51,54 L35,69"
+        android:strokeColor="#F2F2F2"
+        android:strokeWidth="7"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:fillColor="#00000000" />
+    <!-- The cursor (an underscore, so it never reads as a media 'skip' bar), the lamp's light: Theme.CODE_RUNNING -->
+    <path
+        android:pathData="M59,63 L77,63 L77,70 L59,70 Z"
+        android:fillColor="#E8C21B" />
+</vector>
