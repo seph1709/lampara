@@ -29,6 +29,8 @@ ln -sfn /tmp/.t-selfexe "$RFS/tmp/.t-selfexe-link"
 mkdir -p "$RFS/dev/shm" && chmod 1777 "$RFS/dev/shm"   # as the app creates it
 cc -O2 -static -o "$RFS/tmp/.t-euid" "$ROOT/spikes/regress/euid.c" || exit 1
 cc -O2 -static -o "$RFS/tmp/.t-alt" "$ROOT/spikes/regress/altstack_nested.c" || exit 1
+cc -O2 -static -o "$RFS/tmp/.t-memfd" "$ROOT/spikes/regress/memfd_exec.c" || exit 1
+cc -O2 -static -o "$RFS/tmp/.t-tmplink" "$ROOT/spikes/regress/tmpfile_link.c" || exit 1
 cc -O2 -static -o "$RFS/tmp/.t-ifa" "$ROOT/spikes/regress/ifaddrs.c" 2>/dev/null || exit 1
 IFA_NATIVE="$("$RFS/tmp/.t-ifa")"
 cp "$RFS/tmp/.t-euid" "$RFS/tmp/.t-euid-suid" && chmod 4755 "$RFS/tmp/.t-euid-suid"
@@ -101,6 +103,9 @@ runtime_checks() {
   check "[$mode] exec from a posix_spawn child's 32 KiB stack, as glibc gives (make, build tools)" 0 "spawned" "${G[@]}" /bin/sh -c '/tmp/.t-spawn 32 /bin/echo spawned'
   check "[$mode] exec of a #! script through a symlinked interpreter path" 0 "script-ok" "${G[@]}" /bin/bash -c 'printf "#!/usr/bin/env sh\necho script-ok\n" > /tmp/.t-sh && chmod +x /tmp/.t-sh && /tmp/.t-spawn 32 /tmp/.t-sh; rm -f /tmp/.t-sh'
   check "[$mode] interfaces listed when netlink is restricted as on Android 11+" 0 "$IFA_NATIVE" env LAMPARA_NETLINK_LIKE_ANDROID=1 "${G[@]}" /tmp/.t-ifa
+  check "[$mode] programs with no name on disk run (memfd script, fexecve; apk's package scripts)" 0 "rc 0 0" "${G[@]}" /tmp/.t-memfd
+  check "[$mode] opening /proc/self/exe reads the program, not the loader (bun/deno compile, AppImage)" 0 "" "${G[@]}" /usr/bin/cmp /proc/self/exe /usr/bin/cmp
+  check "[$mode] an O_TMPFILE file named through /proc/self/fd (apk, systemd)" 0 "tmpfile-linked" "${G[@]}" /tmp/.t-tmplink
   check "[$mode] /proc/net/dev built from the interfaces where Android refuses it" 0 "    lo:       0" env LAMPARA_SHIM_PROC=1 "${G[@]}" /bin/cat /proc/net/dev
   check "[$mode] interfaces listed through unrestricted netlink" 0 "$IFA_NATIVE" "${G[@]}" /tmp/.t-ifa
   check "[$mode] io_uring refused (its file operations would bypass path translation)" 0 "io_uring-refused" "${G[@]}" /tmp/.t-uring

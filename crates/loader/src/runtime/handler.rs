@@ -478,6 +478,12 @@ unsafe fn open_at(dirfd: usize, ptr: usize, flags: usize, mode: usize) -> isize 
     // dirfd (procps: `ps`, `pidof`, `top`): match the shims on the full path.
     // SAFETY: the guest passed this pointer as a path argument of the trapped call.
     let q = unsafe { PathBuf::from_guest(ptr) }.unwrap_or_else(|_| PathBuf::new());
+    // The running program's own file (Bun and Deno compiled executables, Node SEA, AppImage
+    // and self-extracting installers read themselves): the guest program, not the loader the
+    // kernel would open.
+    if own_exe(q.bytes()) {
+        return open_in_root(config().root_fd, config().exe.as_cstr(), flags as u32, 0).map_or_else(err, |fd| fd as isize);
+    }
     let mut full = PathBuf::new();
     let shim = match place(q.bytes()) {
         Place::Relative if host_base(dirfd as isize as i32, &mut full).is_ok()
@@ -814,6 +820,21 @@ unsafe fn readlink_at(ptr: usize, buf: usize, size: usize, _number: usize, a: [u
 /// paths inside the rootfs lose the rootfs prefix, and a process running under the loader
 /// names its guest program as `exe` (so `pidof`, `lsof` and `realpath /proc/self/fd/N`
 /// see Ubuntu's paths, not `/data/data/...`).
+/// `/proc/self/exe`, `/proc/thread-self/exe` or `/proc/<this process>/exe`.
+fn own_exe(p: &[u8]) -> bool {
+    if p == b"/proc/self/exe" || p == b"/proc/thread-self/exe" {
+        return true;
+    }
+    let Some(d) = p.strip_prefix(b"/proc/").and_then(|r| r.strip_suffix(b"/exe")) else {
+        return false;
+    };
+    if d.is_empty() || d.len() > 9 || !d.iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    let pid = d.iter().fold(0usize, |v, &c| v * 10 + (c - b'0') as usize);
+    pid as isize == sys6(nr::GETPID, [0; 6])
+}
+
 fn proc_link(host_path: usize, guest_path: &[u8], buf: usize, size: usize) -> isize {
     let mut target = [0u8; 4096];
     let n = sys6(nr::READLINKAT, [AT_FDCWD as usize, host_path, target.as_mut_ptr() as usize, target.len(), 0, 0]);
@@ -1576,11 +1597,16 @@ unsafe fn linkat(a: [usize; 6]) -> isize {
     // resolves them and passes our own descriptor and name to the kernel.
     unsafe {
         two(a[0], a[1], follow, a[2], a[3], |d1, n1, d2, n2| {
-            let r = sys6(nr::LINKAT, [d1, n1, d2, n2, 0, 0]);
+            // The guest's flags go to the kernel too. A rootfs source is already resolved, but a
+            // host one is not: naming an O_TMPFILE file (Alpine's apk, systemd, glib) links
+            // "/proc/self/fd/N" with AT_SYMLINK_FOLLOW; without the flag the kernel links the
+            // magic symlink itself and fails with EXDEV.
+            let flags = a[4] & (AT_SYMLINK_FOLLOW | AT_EMPTY_PATH) as usize;
+            let r = sys6(nr::LINKAT, [d1, n1, d2, n2, flags, 0]);
             if r == err(Errno::EPERM) || r == err(Errno::EACCES) {
                 // Android's SELinux policy forbids hard links in app data (ADR-0009): give the
-                // new name its own copy instead.
-                copy_as_link(d1, n1, d2, n2)
+                // new name its own copy instead (of the file the link leads to, when followed).
+                copy_as_link(d1, n1, d2, n2, flags)
             } else {
                 r
             }
@@ -1590,7 +1616,9 @@ unsafe fn linkat(a: [usize; 6]) -> isize {
 
 /// Makes `d2/n2` a copy of `d1/n1` (contents and mode), or a copy of the symlink when the
 /// source is one: what a hard link would show, except that later writes are not shared.
-fn copy_as_link(d1: usize, n1: usize, d2: usize, n2: usize) -> isize {
+fn copy_as_link(d1: usize, n1: usize, d2: usize, n2: usize, flags: usize) -> isize {
+    let follow = flags & AT_SYMLINK_FOLLOW as usize != 0;
+    let stat_flags = if follow { 0 } else { AT_SYMLINK_NOFOLLOW as usize } | (flags & AT_EMPTY_PATH as usize);
     let mut st = [0u8; 256];
     let r = sys6(
         nr::NEWFSTATAT,
@@ -1598,7 +1626,7 @@ fn copy_as_link(d1: usize, n1: usize, d2: usize, n2: usize) -> isize {
             d1,
             n1,
             st.as_mut_ptr() as usize,
-            AT_SYMLINK_NOFOLLOW as usize,
+            stat_flags,
             0,
             0,
         ],
@@ -1621,17 +1649,21 @@ fn copy_as_link(d1: usize, n1: usize, d2: usize, n2: usize) -> isize {
             sys6(nr::SYMLINKAT, [target.as_ptr() as usize, d2, n2, 0, 0, 0])
         }
         0o100000 => {
-            let src = sys6(
-                nr::OPENAT,
-                [
-                    d1,
-                    n1,
-                    (O_RDONLY | O_CLOEXEC | O_NOFOLLOW) as usize,
-                    0,
-                    0,
-                    0,
-                ],
-            );
+            let nofollow = if follow { 0 } else { O_NOFOLLOW };
+            // SAFETY: n1 is a NUL-terminated name (ours or the guest's).
+            let empty = unsafe { *(n1 as *const u8) } == 0;
+            let src = if empty && flags & AT_EMPTY_PATH as usize != 0 {
+                // linkat(fd, "", ..., AT_EMPTY_PATH): the descriptor's own file, reopened.
+                let mut path = [0u8; 32];
+                let prefix = b"/proc/self/fd/";
+                path[..prefix.len()].copy_from_slice(prefix);
+                let digits = u16_dec(d1 as u16, &mut [0u8; 5]).len();
+                let mut tmp = [0u8; 5];
+                path[prefix.len()..prefix.len() + digits].copy_from_slice(u16_dec(d1 as u16, &mut tmp));
+                sys6(nr::OPENAT, [AT_FDCWD as isize as usize, path.as_ptr() as usize, (O_RDONLY | O_CLOEXEC) as usize, 0, 0, 0])
+            } else {
+                sys6(nr::OPENAT, [d1, n1, (O_RDONLY | O_CLOEXEC | nofollow) as usize, 0, 0, 0])
+            };
             if src < 0 {
                 return src;
             }
@@ -1922,6 +1954,28 @@ fn fd_guest_path(fd: i32, tmp: &mut PathBuf, out: &mut PathBuf) -> Result<(), Er
     out.push(guest)
 }
 
+/// Descriptors kept open across an exec of a file with no name in the rootfs.
+const EXEC_FD_LO: usize = 880;
+
+/// The program an exec of descriptor `fd` runs (fexecve, /proc/self/fd/N): its rootfs path, or
+/// for a file with none (a memfd, a deleted or O_TMPFILE file) `/proc/self/fd/M`, where M is a
+/// copy of `fd` that survives the exec (the guest's may be close-on-exec). The loader opens
+/// such a path directly (path.rs, open_in_root); a script's interpreter gets it as the script,
+/// as the kernel passes /dev/fd/N. Alpine's apk runs every package script from a memfd.
+/// Returns M (to close if the exec fails), or -1.
+fn fd_program(fd: i32, tmp: &mut PathBuf, out: &mut PathBuf) -> Result<i32, Errno> {
+    match fd_guest_path(fd, tmp, out) {
+        Err(Errno::EACCES) => {}
+        other => return other.map(|_| -1),
+    }
+    const F_DUPFD: usize = 0;
+    let m = sys::check(sys6(nr::FCNTL, [fd as usize, F_DUPFD, EXEC_FD_LO, 0, 0, 0]))? as i32;
+    out.clear();
+    out.push(b"/proc/self/fd/")?;
+    out.push(u16_dec(m as u16, &mut [0u8; 5]))?;
+    Ok(m)
+}
+
 /// Re-enters the loader for the named program:
 /// `loader --root <root> --tramp <hex> --ids <ids> <program> [interp] [interp-arg] [script] argv[1..]`.
 #[inline(never)]
@@ -1946,7 +2000,12 @@ unsafe fn exec(path_ptr: usize, how: Named, argv_ptr: usize, envp: usize, ctx: *
         Ok(b) => b,
         Err(e) => return err(e),
     };
+    // A descriptor kept open for the new program (fd_program), closed if the exec fails.
+    let kept = core::cell::Cell::new(-1i32);
     let unmap = || {
+        if kept.get() >= 0 {
+            let _ = sys::close(kept.get());
+        }
         // SAFETY: the mapping above, ours alone.
         unsafe { syscall6(nr::MUNMAP, block, bytes, 0, 0, 0, 0) };
     };
@@ -1963,7 +2022,7 @@ unsafe fn exec(path_ptr: usize, how: Named, argv_ptr: usize, envp: usize, ctx: *
     let resolved: Result<bool, Errno> = (|| {
         if let Named::UnderFd(dirfd, empty) = how {
             if s.name.bytes().is_empty() && empty {
-                fd_guest_path(dirfd, &mut s.tmp, &mut s.program)?; // fexecve: the descriptor
+                kept.set(fd_program(dirfd, &mut s.tmp, &mut s.program)?); // fexecve: the descriptor
                 return Ok(true);
             }
             if place(s.name.bytes()) == Place::Relative && dirfd != AT_FDCWD {
@@ -1985,7 +2044,7 @@ unsafe fn exec(path_ptr: usize, how: Named, argv_ptr: usize, envp: usize, ctx: *
         if let Some(d) = b.strip_prefix(b"/proc/self/fd/") {
             if !d.is_empty() && d.len() < 10 && d.iter().all(u8::is_ascii_digit) {
                 let fd = d.iter().fold(0i32, |n, x| n * 10 + (x - b'0') as i32);
-                fd_guest_path(fd, &mut s.tmp, &mut s.program)?;
+                kept.set(fd_program(fd, &mut s.tmp, &mut s.program)?);
                 return Ok(true);
             }
         }
