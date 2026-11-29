@@ -25,7 +25,6 @@ import android.view.WindowInsets;
 import android.widget.FrameLayout;
 import android.widget.ImageButton;
 import android.widget.LinearLayout;
-import android.widget.PopupMenu;
 import android.widget.TextView;
 
 import java.io.File;
@@ -107,6 +106,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         buildUi();
         applySettings();
         owner = this;
+        Sheet.clear(); // sheets of an earlier screen are gone with it
         if (current != null && tabs.contains(current)) {
             // Shells from before this screen existed (a notification, a recreated activity):
             // shown again as they are, not restarted.
@@ -223,6 +223,14 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         owner = null;
     }
     private TextView tabCount;
+    private ProgressLine progress;
+
+    /** The line under the top bar: f 0..1, negative for unknown length, NaN for idle. */
+    private void progress(float f) {
+        runOnUiThread(() -> {
+            if (progress != null) progress.set(f);
+        });
+    }
 
     /** A new session for `tab` (or a new tab when null), not started. */
     private TerminalSession newSession() {
@@ -437,34 +445,35 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
     /** The sessions, each with its distribution, folder and whether a command runs. */
     void showTabs() {
         saveCurrent();
-        CharSequence[] items = new CharSequence[tabs.size() + 1];
+        Sheet sheet = new Sheet(this, "Sessions");
         for (int i = 0; i < tabs.size(); i++) {
             Tab t = tabs.get(i);
             String dir = t.cwd.equals("/root") || t.cwd.isEmpty() ? "~" : t.cwd.startsWith("/root/") ? "~" + t.cwd.substring(5) : t.cwd;
-            String state = t.running ? "running" : t.session.running() ? "" : "ended";
-            android.text.SpannableStringBuilder b = new android.text.SpannableStringBuilder();
-            b.append((i + 1) + "  ");
-            b.append(t.distro.id, new android.text.style.StyleSpan(android.graphics.Typeface.BOLD), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            b.append("  " + dir);
-            if (!state.isEmpty()) {
-                b.append("   ");
-                b.append(state, new android.text.style.ForegroundColorSpan(t.running ? Theme.CODE_RUNNING : Theme.DIM), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            android.text.SpannableStringBuilder label = new android.text.SpannableStringBuilder();
+            label.append(t.distro.name);
+            label.append("   " + dir, new android.text.style.ForegroundColorSpan(Theme.DIM), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            android.text.SpannableStringBuilder detail = new android.text.SpannableStringBuilder();
+            if (t.running) {
+                detail.append("Running", new android.text.style.ForegroundColorSpan(Theme.CODE_RUNNING), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                if (!t.command.isEmpty()) detail.append("  " + t.command);
+            } else if (!t.session.running()) {
+                detail.append("Ended");
+            } else {
+                detail.append("Idle");
             }
-            if (t == current) {
-                b.append("   ");
-                b.append("shown", new android.text.style.ForegroundColorSpan(Theme.CODE_SYSTEM_LIGHT), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            }
-            items[i] = b;
+            if (t == current) detail.append("  \u00b7  ").append("Shown", new android.text.style.ForegroundColorSpan(Theme.CODE_SYSTEM_LIGHT), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            sheet.row(label, detail, () -> showTab(t));
         }
-        items[tabs.size()] = "+  New session";
-        new android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle("Sessions")
-                .setItems(items, (d, which) -> {
-                    if (which == tabs.size()) newTab();
-                    else showTab(tabs.get(which));
-                })
-                .setNegativeButton(android.R.string.cancel, null)
-                .show();
+        sheet.section(" ").row("New session", "Another shell in " + distro.name, this::newTab).show();
+    }
+
+    /** Back closes the open sheet first (Android 10-12; 13+ reaches the sheet's own callback). */
+    @Override
+    @SuppressWarnings("deprecation")
+    @android.annotation.SuppressLint("GestureBackNavigation")
+    public void onBackPressed() {
+        if (Sheet.back()) return;
+        super.onBackPressed();
     }
 
     /** Hardware-keyboard shortcuts: a new session, or the next or previous one. */
@@ -546,7 +555,8 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         });
 
         root.addView(topBar(), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56)));
-        root.addView(hairline());
+        progress = new ProgressLine(this);
+        root.addView(progress, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(2)));
 
         term = new TerminalView(this);
         term.setPadding(dp(8), dp(6), dp(8), dp(6));
@@ -612,9 +622,6 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         return bar;
     }
 
-    /** The menu everyone sees. */
-    private static final String[] ACTIONS = {"New session", "Paste", "Clear screen", "Update packages", "Switch distribution…", "Phone storage…", "Settings…", "Restart shell", "Exit"};
-
     /**
      * Development and debugging, hidden until developer options are on (tap LAMPARA seven
      * times, as Android's own build number).
@@ -647,37 +654,32 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         android.widget.Toast.makeText(this, "Developer options are on (in the menu)", android.widget.Toast.LENGTH_SHORT).show();
     }
 
-    private void showMenu(View anchor) {
-        PopupMenu menu = new PopupMenu(this, anchor);
-        for (int i = 0; i < ACTIONS.length; i++) menu.getMenu().add(0, i, i, ACTIONS[i]);
+    /**
+     * The menu: one sheet in three groups (this session, the Linux system, the app), with
+     * developer tools as a fourth only when turned on. Each row says what it does or shows.
+     */
+    void showMenu(View anchor) {
+        int n = tabs.size();
+        Sheet m = new Sheet(this, null)
+                .section("Session")
+                .row("New session", "Another shell in " + distro.name, this::newTab);
+        if (n > 1) m.row("Sessions", n + " open", this::showTabs);
+        m.row("Paste", null, this::pasteClipboard)
+                .row("Clear screen", null, this::clear)
+                .row("Restart shell", "Ends what runs in this session", this::restartShell)
+                .section("Linux")
+                .row("Distributions", distro.name + (sizeText(distro).isEmpty() ? "" : " \u00b7 " + sizeText(distro)), () -> showDistros(false))
+                .row("Update packages", distro.update.split(" ")[0] + " update and upgrade", () -> runCommand(distro.update))
+                .row("Phone storage", storageAllowed() ? "~/storage \u00b7 allowed" : "Let Linux use your files", this::showStorage)
+                .section("App")
+                .row("Settings", null, this::showSettings)
+                .row("Exit", "Ends every session", this::exitApp);
         if (developerMode()) {
-            android.view.SubMenu dev = menu.getMenu().addSubMenu(1, 100, 100, "Developer");
-            for (int i = 0; i < DEVELOPER.length; i++) dev.add(1, 200 + i, i, DEVELOPER[i][0]);
-            dev.add(1, 299, DEVELOPER.length, "Hide developer options");
+            m.section("Developer");
+            for (String[] d : DEVELOPER) m.row(d[0], null, () -> runCommand(d[1]));
+            m.row("Hide developer options", null, () -> setDeveloperMode(false));
         }
-        menu.setOnMenuItemClickListener(item -> {
-            int id = item.getItemId();
-            if (id == 100) return false; // opens the submenu
-            if (id == 299) {
-                setDeveloperMode(false);
-            } else if (id >= 200) {
-                runCommand(DEVELOPER[id - 200][1]);
-            } else {
-                switch (ACTIONS[id]) {
-                    case "New session": newTab(); break;
-                    case "Paste": pasteClipboard(); break;
-                    case "Clear screen": clear(); break;
-                    case "Update packages": runCommand(distro.update); break;
-                    case "Switch distribution…": showDistros(false); break;
-                    case "Phone storage…": showStorage(); break;
-                    case "Settings…": showSettings(); break;
-                    case "Exit": exitApp(); break;
-                    default: restartShell();
-                }
-            }
-            return true;
-        });
-        menu.show();
+        m.show();
     }
 
     /**
@@ -1121,6 +1123,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
                 throw new IOException(signed != null ? "the signature does not match: not the genuine image" : "checksum mismatch: got " + got);
             }
             append(signed != null ? "Signature verified.\n" : "Checksum verified.\n");
+            progress(-1f); // unpacking and setup: length unknown
 
             setStatus("Unpacking…");
             deleteTree(root.toPath());
@@ -1157,6 +1160,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
             }
             write(new File(root, MARKER), image.name + "\n");
             getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(DISTRO_KEY, d.id).apply();
+            progress(Float.NaN);
             system(d.name + " is installed. Type a command below, or open the menu for shortcuts.");
             runOnUiThread(() -> {
                 distro = d;
@@ -1164,7 +1168,8 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
             });
         } catch (Throwable e) {
             archive.delete();
-            system("Install failed. Open the menu and choose Switch distribution… to try again.");
+            progress(Float.NaN);
+            system("Install failed. Open the menu and choose Distributions to try again.");
             append(e + "\n");
             setStatus("Install failed");
         }
@@ -1324,56 +1329,23 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
 
     /** Text size, key vibration, the extra keys, keeping the screen on, finished-command alerts. */
     void showSettings() {
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(24), dp(8), dp(24), 0);
-
-        TextView sizeLabel = new TextView(this);
-        sizeLabel.setTextColor(Theme.INK);
-        sizeLabel.setTextSize(15);
-        box.addView(sizeLabel);
-        android.widget.SeekBar size = new android.widget.SeekBar(this);
-        size.setMax(32 - 8); // 8..32 sp
-        float now = term.textSizeSp();
-        size.setProgress(Math.round(now) - 8);
-        sizeLabel.setText("Text size  " + Math.round(now));
-        size.setContentDescription("Text size");
-        size.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
-            @Override public void onProgressChanged(android.widget.SeekBar b, int p, boolean user) {
-                if (!user) return;
-                term.setTextSize(8 + p); // the terminal behind the dialog shows the size live
-                sizeLabel.setText("Text size  " + (8 + p));
-                onTextSizeChosen(8 + p);
-            }
-            @Override public void onStartTrackingTouch(android.widget.SeekBar b) { }
-            @Override public void onStopTrackingTouch(android.widget.SeekBar b) { }
-        });
-        box.addView(size, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
-
-        String[][] switches = {
-            {KEY_HAPTICS, "Vibrate on key press", "true"},
-            {KEY_EXTRA_KEYS, "Show extra keys (ESC, CTRL, arrows…)", "true"},
-            {KEY_SCREEN_ON, "Keep the screen on while Lampara is open", "false"},
-            {KEY_NOTIFY, "Notify when a long command finishes", "true"},
-        };
-        for (String[] sw : switches) {
-            android.widget.Switch toggle = new android.widget.Switch(this);
-            toggle.setText(sw[1]);
-            toggle.setTextColor(Theme.INK);
-            toggle.setTextSize(15);
-            toggle.setChecked(setting(sw[0], Boolean.parseBoolean(sw[2])));
-            toggle.setMinHeight(dp(48));
-            toggle.setOnCheckedChangeListener((b, on) -> {
-                put(sw[0], on);
-                applySettings();
-            });
-            box.addView(toggle, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        }
-        new android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle("Settings")
-                .setView(box)
-                .setPositiveButton(android.R.string.ok, null)
+        new Sheet(this, "Settings")
+                .section("Terminal")
+                .slider("Text size", 8, 32, Math.round(term.textSizeSp()), sp -> {
+                    term.setTextSize(sp); // the terminal behind the sheet shows it live
+                    onTextSizeChosen(sp);
+                })
+                .toggle("Show extra keys", setting(KEY_EXTRA_KEYS, true), on -> set(KEY_EXTRA_KEYS, on))
+                .toggle("Vibrate on key press", setting(KEY_HAPTICS, true), on -> set(KEY_HAPTICS, on))
+                .section("While you work")
+                .toggle("Keep the screen on", setting(KEY_SCREEN_ON, false), on -> set(KEY_SCREEN_ON, on))
+                .toggle("Notify when a long command ends", setting(KEY_NOTIFY, true), on -> set(KEY_NOTIFY, on))
                 .show();
+    }
+
+    private void set(String key, boolean on) {
+        put(key, on);
+        applySettings();
     }
 
     // ------------------------------------------------------------------ phone storage
@@ -1393,17 +1365,18 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
     private void showStorage() {
         if (storageAllowed()) {
             storageLinks(rootfs());
-            new android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                    .setTitle("Phone storage")
-                    .setMessage("Linux can use the phone's files.\n\n~/storage/shared   the whole storage (/sdcard)\n~/storage/downloads   Download\n~/storage/dcim   camera photos\n~/storage/documents   Documents")
-                    .setPositiveButton(android.R.string.ok, null)
+            new Sheet(this, "Phone storage")
+                    .text("Linux can use the phone's files, in ~/storage:")
+                    .row("~/storage/shared", "The whole storage (also /sdcard)", null)
+                    .row("~/storage/downloads", "Download", null)
+                    .row("~/storage/dcim", "Camera photos", null)
+                    .row("~/storage/documents", "Documents", null)
                     .show();
             return;
         }
-        new android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle("Let Linux use your files?")
-                .setMessage("Programs in Linux will be able to read and change the files in your phone's storage (Download, DCIM, Documents and the rest), at ~/storage and /sdcard.\n\nAndroid asks this with its own switch: turn on \"Allow access to manage all files\" for Lampara, then come back.")
-                .setPositiveButton(Build.VERSION.SDK_INT >= 30 ? "Open setting" : "Allow", (d, w) -> {
+        new Sheet(this, "Let Linux use your files?")
+                .text("Programs in Linux can then read and change the files in your phone's storage (Download, DCIM, Documents and the rest), at ~/storage and /sdcard.\n\nAndroid asks with its own switch: turn on \"Allow access to manage all files\" for Lampara, then come back.")
+                .row(Build.VERSION.SDK_INT >= 30 ? "Open the setting" : "Allow", null, () -> {
                     if (Build.VERSION.SDK_INT < 30) {
                         requestPermissions(new String[] {android.Manifest.permission.WRITE_EXTERNAL_STORAGE}, 2);
                         return;
@@ -1415,7 +1388,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
                         startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
                     }
                 })
-                .setNegativeButton("Not now", null)
+                .row("Not now", null, null)
                 .show();
     }
 
@@ -1460,44 +1433,40 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
     // ------------------------------------------------------------------ distributions
 
     /** The list of distributions: switch to an installed one, install another, or remove one. */
+    /**
+     * The distributions: installed ones first (the one in use marked), then those to install,
+     * each with what it is and its size; restoring a backup at the end. On first launch it is
+     * a required choice.
+     */
     void showDistros(boolean firstRun) {
         String arch = Distro.deviceArch(Build.SUPPORTED_ABIS[0]);
         java.util.List<Distro> list = Distro.available(arch);
-        CharSequence[] items = new CharSequence[list.size() + (firstRun ? 0 : 1)];
         refreshSizes(list);
-        for (int i = 0; i < list.size(); i++) {
-            Distro d = list.get(i);
-            boolean inUse = d == distro && installed(d) && session != null && session.running();
-            String size = sizeText(d);
-            String state = (inUse ? "In use" : installed(d) ? "Installed" : d.size + " download")
-                    + (installed(d) && !size.isEmpty() ? " \u00b7 " + size : "");
-            int stateColor = inUse ? Theme.CODE_SYSTEM_LIGHT : installed(d) ? Theme.INK : Theme.DIM;
-            // Name first and strongest; its state in its own colour; what it is, smaller.
-            android.text.SpannableStringBuilder b = new android.text.SpannableStringBuilder();
-            b.append(d.name, new android.text.style.StyleSpan(android.graphics.Typeface.BOLD), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            b.append("   ");
-            b.append(state, new android.text.style.ForegroundColorSpan(stateColor), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            b.append("\n");
-            int from = b.length();
-            b.append(d.about);
-            b.setSpan(new android.text.style.ForegroundColorSpan(Theme.DIM), from, b.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            b.setSpan(new android.text.style.RelativeSizeSpan(0.85f), from, b.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            items[i] = b;
+        Sheet sheet = new Sheet(this, firstRun ? "Choose a Linux distribution" : "Distributions");
+        if (firstRun) sheet.required();
+        boolean anyInstalled = false;
+        for (Distro d : list) {
+            if (!installed(d)) continue;
+            if (!anyInstalled) sheet.section("Installed");
+            anyInstalled = true;
+            boolean inUse = d == distro && session != null && session.running();
+            android.text.SpannableStringBuilder detail = new android.text.SpannableStringBuilder();
+            if (inUse) detail.append("In use", new android.text.style.ForegroundColorSpan(Theme.CODE_SYSTEM_LIGHT), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE).append("  \u00b7  ");
+            detail.append(sizeText(d).isEmpty() ? d.about : sizeText(d) + "  \u00b7  " + d.about);
+            sheet.row(d.name, detail, () -> chooseDistro(d));
         }
-        if (!firstRun) items[list.size()] = "Restore from a backup\u2026";
-        android.app.AlertDialog.Builder b = new android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle(firstRun ? "Choose a Linux distribution" : "Distributions")
-                .setItems(items, (dlg, which) -> {
-                    if (which == list.size()) pickBackup();
-                    else chooseDistro(list.get(which));
-                });
-        if (!firstRun) b.setNegativeButton(android.R.string.cancel, null);
-        android.app.AlertDialog dialog = b.create();
-        dialog.setCancelable(!firstRun);
-        dialog.setCanceledOnTouchOutside(!firstRun);
-        dialog.show();
+        boolean anyMore = false;
+        for (Distro d : list) {
+            if (installed(d)) continue;
+            if (!anyMore) sheet.section(anyInstalled ? "Install" : "Available");
+            anyMore = true;
+            sheet.row(d.name, d.about + "  \u00b7  " + d.size + " download", () -> chooseDistro(d));
+        }
+        if (!firstRun) sheet.section("Backup").row("Restore from a backup", "A .tar.gz made by Back up", this::pickBackup);
+        sheet.show();
     }
 
+    /** An installed distribution's actions: switch, back up, remove (behind a confirmation). */
     private void chooseDistro(Distro d) {
         if (!installed(d)) {
             TerminalSession old = session;
@@ -1507,20 +1476,11 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
             new Thread(() -> install(d), "install").start();
             return;
         }
-        boolean shown = d == distro;
-        String[] options = shown
-                ? new String[] {"Back up to Downloads"}
-                : new String[] {"Switch to " + d.name, "Back up to Downloads", "Remove " + d.name + " and all its files"};
-        new android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle(d.name + (sizeText(d).isEmpty() ? "" : "  \u00b7  " + sizeText(d)))
-                .setItems(options, (dlg, which) -> {
-                    String o = options[which];
-                    if (o.startsWith("Switch")) switchTo(d);
-                    else if (o.startsWith("Back up")) new Thread(() -> backup(d), "backup").start();
-                    else confirmRemove(d);
-                })
-                .setNegativeButton(android.R.string.cancel, null)
-                .show();
+        Sheet sheet = new Sheet(this, d.name + (sizeText(d).isEmpty() ? "" : "  \u00b7  " + sizeText(d)));
+        if (d != distro) sheet.row("Switch to " + d.name, "This session continues in it", () -> switchTo(d));
+        sheet.row("Back up to Downloads", "Download/Lampara, as .tar.gz", () -> new Thread(() -> backup(d), "backup").start());
+        if (d != distro) sheet.danger("Remove " + d.name, "Deletes it and every file in it", () -> confirmRemove(d));
+        sheet.show();
     }
 
     // ------------------------------------------------------------------ sizes, backup, restore
@@ -1593,6 +1553,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         android.net.Uri uri = null;
         try {
             system("Backing up " + d.name + " to Download/Lampara/" + name);
+            progress(-1f);
             write(new File(root, BACKUP_MARK), d.id + "\n");
             installTools(root);
             java.util.List<String> argv = new java.util.ArrayList<>(java.util.Arrays.asList(
@@ -1641,6 +1602,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
             system("Backup failed: " + e.getMessage());
         } finally {
             new File(root, BACKUP_MARK).delete();
+            progress(Float.NaN);
             runOnUiThread(this::showStatus);
         }
     }
@@ -1671,6 +1633,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         File tmp = new File(getFilesDir(), "restore-tmp");
         try {
             system("Restoring a backup\u2026");
+            progress(-1f);
             deleteTree(tmp.toPath());
             File tools = new File(tmp, ".lampara");
             if (!tools.mkdirs()) throw new IOException("cannot create " + tools);
@@ -1708,25 +1671,34 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
             if (d == null || !new File(tmp, MARKER).isFile()) throw new IOException("not a Lampara backup");
             mark.delete();
             chmod(tmp, 0755); // the archive holds the tree's contents, not its top folder's mode
+            progress(Float.NaN);
             runOnUiThread(() -> {
                 if (!installed(d)) {
                     finishRestore(d, tmp);
                     return;
                 }
-                new android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                        .setTitle("Replace " + d.name + "?")
-                        .setMessage("The installed " + d.name + " and everything in it is replaced by the backup.")
-                        .setPositiveButton("Replace", (x, y) -> finishRestore(d, tmp))
-                        .setNegativeButton(android.R.string.cancel, (x, y) -> new Thread(() -> {
-                            try {
-                                deleteTree(tmp.toPath());
-                            } catch (IOException ignored) {
-                                // left for the next restore to clear
-                            }
-                        }).start())
+                Runnable discard = () -> new Thread(() -> {
+                    try {
+                        deleteTree(tmp.toPath());
+                    } catch (IOException ignored) {
+                        // left for the next restore to clear
+                    }
+                }).start();
+                boolean[] chose = {false};
+                new Sheet(this, "Replace " + d.name + "?")
+                        .text("The installed " + d.name + " and everything in it is replaced by the backup.")
+                        .danger("Replace with the backup", null, () -> {
+                            chose[0] = true;
+                            finishRestore(d, tmp);
+                        })
+                        .row("Keep the installed one", null, null)
+                        .onDismiss(() -> {
+                            if (!chose[0]) discard.run();
+                        })
                         .show();
             });
         } catch (Exception e) {
+            progress(Float.NaN);
             system("Restore failed: " + e.getMessage());
             try {
                 deleteTree(tmp.toPath());
@@ -1762,6 +1734,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
                 }
             }, "restore-cleanup").start();
             layout(target);
+            progress(Float.NaN);
             system(d.name + " restored from the backup.");
             switchTo(d);
         } catch (IOException e) {
@@ -1782,10 +1755,9 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
     }
 
     private void confirmRemove(Distro d) {
-        new android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle("Remove " + d.name + "?")
-                .setMessage("Everything inside it is deleted: installed programs, and the files in its home folders. This cannot be undone.")
-                .setPositiveButton("Remove", (dlg, w) -> new Thread(() -> {
+        new Sheet(this, "Remove " + d.name + "?")
+                .text("Everything inside it is deleted: installed programs, and the files in its home folders. This cannot be undone.")
+                .danger("Remove " + d.name, null, () -> new Thread(() -> {
                     try {
                         // Deleting a removed distribution's marker first: a half-deleted one is
                         // never offered as installed.
@@ -1796,7 +1768,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
                         system("Could not remove " + d.name + ": " + e.getMessage());
                     }
                 }, "remove").start())
-                .setNegativeButton(android.R.string.cancel, null)
+                .row("Keep it", null, null)
                 .show();
     }
 
@@ -1825,6 +1797,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
                 long mb = done >> 20;
                 if (mb != lastShown) {
                     lastShown = mb;
+                    progress(total > 0 ? (float) done / total : -1f);
                     setStatus(total > 0
                             ? "Downloading " + mb + " of " + (total >> 20) + " MB · " + (done * 100 / total) + "%"
                             : "Downloading " + mb + " MB");
