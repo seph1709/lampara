@@ -1,0 +1,124 @@
+---
+-
+  title: "Raspberry Pi"
+  desc: |
+    First generation Pis including Zero/W (armhf).
+    Pi 2 to Pi 3+ generations (armv7).
+    Pi 3 to Pi 5 generations (aarch64).
+  branch: v3.24
+  arch: aarch64
+  version: 3.24.4
+  flavor: alpine-rpi
+  file: alpine-rpi-3.24.4-aarch64.tar.gz
+  iso: alpine-rpi-3.24.4-aarch64.tar.gz
+  date: 2026-11-05
+  time: 09:19:19
+  size: 88017396
+  sha256: 47524dfd4dc91f7039e1fea3cd70dff2d4c7d355f8bc57033b6d495d30d5a214
+  sha512: 1ae415fab19b29ee6970127c4efbd9d180780cb6cf9aaa58743bb0e073db55829c117c91ac06ac948bc06ae08bcf79bba796daade5160f0f1bc808c0da343199
+-
+  title: "Raspberry Pi Disk Image"
+  desc: |
+    First generation Pis including Zero/W (armhf).
+    Pi 2 to Pi 3+ generations (armv7).
+    Pi 3 to Pi 5 generations (aarch64).
+  branch: v3.24
+  arch: aarch64
+  version: 3.24.4
+  flavor: alpine-rpi
+  file: alpine-rpi-3.24.4-aarch64.img.gz
+  iso: alpine-rpi-3.24.4-aarch64.img.gz
+  date: 2026-11-05
+  time: 09:19:20
+  size: 88115056
+  sha256: 43659fbbfafcd4e1a244adf884a5b104606bbe0a8da13396f2095e1e165707fe
+  sha512: 52755d61e604342856fed6eebdd51b7ef66bb2e265be028300269304e569ebfc8a581f4541559f2e583ae4c824ee741b2cafc0ef4906ab937cdc8ed9b74a65bb
+  extracted_size: 136314880
+  extracted_sha256: baba774960c7d3eecacb3322ac642f784b87a2f1eed94d5568c3421eb5b4549a
+  extracted_sha512: d57d977b7d0441fe7d01830c94b7fd155203f5b5ab239027c0ab5695102c0f6362f2f6e6b208569738b93522975e12235c56f7ee6980e2de4aae84d5bbd12343
+-
+  title: "Mini root filesystem"
+  desc: |
+    Minimal root filesystem.
+    For use in containers
+    and minimal chroots.
+  branch: v3.24
+  arch: aarch64
+  version: 3.24.4
+  flavor: alpine-minirootfs
+  file: alpine-minirootfs-3.24.4-aarch64.tar.gz
+  iso: alpine-minirootfs-3.24.4-aarch64.tar.gz
+  date: 2026-11-05
+  time: 09:19:25
+  size: 4029843
+  sha256: 4b14c18f7e90a063b61462ea1462a5732c154bf6adad594974fe6487cd98a8de
+  sha512: aa4a4161d4a97db889c47f85a965602f25725974a981af8a80d4511d1655a05cf6650a8276cf5c9ec39c8fd2070dd762ceeed228cef9e9d86e892070d06348f8
+-
+  title: "Netboot"
+  desc: |
+    Kernel, initramfs and modloop for
+    netboot.
+    
+  branch: v3.24
+  arch: aarch64
+  version: 3.24.4
+  flavor: alpine-netboot
+  file: alpine-netboot-3.24.4-aarch64.tar.gz
+  iso: alpine-netboot-3.24.4-aarch64.tar.gz
+  date: 2026-11-05
+  time: 09:21:21
+  size: 433013001
+  sha256: 9d10f909d41b8393a80a645e9e2af761fcb1f29b986799edeedfa269c359745e
+  sha512: c1c829dae6c4a6e77ab2a7adba118e6aa87a0b21d4fab6b30ee38387be671cb1e6c64016737928249de932474d30108b3fb23f717d348d2df1cf59e8347522ce
+-
+  title: "Standard"
+  desc: |
+    Alpine as it was intended.
+    Just enough to get you started.
+    Network connection is required.
+  branch: v3.24
+  arch: aarch64
+  version: 3.24.4
+  flavor: alpine-standard
+  file: alpine-standard-3.24.4-aarch64.iso
+  iso: alpine-standard-3.24.4-aarch64.iso
+  date: 2026-11-05
+  time: 09:22:20
+  size: 394668032
+  sha256: c0e2e9a8cb2f4848c5dc56ba26f58fbe4fdabdd35780b25a6c36f217ef67359f
+  sha512: 131e3e6451004f601e473ce0cdefebc5c2927813755d47dee37ac2a2c7db5fbfef72bf29bb510f102f66b6a93c20154a8d00427adb7d381d2e7fe6cba1254bfb
+-
+  title: "Virtual"
+  desc: |
+    Similar to standard.
+    Slimmed down kernel.
+    Optimized for virtual systems.
+  branch: v3.24
+  arch: aarch64
+  version: 3.24.4
+  flavor: alpine-virt
+  file: alpine-virt-3.24.4-aarch64.iso
+  iso: alpine-virt-3.24.4-aarch64.iso
+  date: 2026-11-05
+  time: 09:22:33
+  size: 93464576
+  sha256: cf88d8ba67389d20d9ed307366b52e487c15d7d3ee3233b62b95f709daa1d430
+  sha512: 7f565939516aed4e7af566fb446bc870ffc1a95e59cac5db1b1634f54c27472572a3687763c2ff4c776394ae6bf1f99d325dde5f18125a53709b1fbccd7e8a4d
+-
+  title: "Generic U-Boot"
+  desc: |
+    Has default LTS kernel.
+    Includes the U-Boot bootloader.
+    Tarball.
+    
+  branch: v3.24
+  arch: aarch64
+  version: 3.24.4
+  flavor: alpine-uboot
+  file: alpine-uboot-3.24.4-aarch64.tar.gz
+  iso: alpine-uboot-3.24.4-aarch64.tar.gz
+  date: 2026-11-05
+  time: 09:24:14
+  size: 487342891
+  sha256: 87948210b8d80dd05ac18d4cf0ae732d7e4ee0435dd1472b508b1a2ba2228c9c
+  sha512: 2d35899fd277fbed93201532b634061be3eef3f2125f3c0a7a279ddcc5562e7ba781add12003ae4bf8849daa40e90b83eaa0111501bbc061a056ad3ee29b10b8

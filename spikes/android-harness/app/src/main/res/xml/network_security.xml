@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Arch Linux ARM's image mirrors serve plain HTTP only. That is safe here: every image is
+     checked against its OpenPGP signature by the Arch Linux ARM build key, built into the app,
+     before anything is unpacked (Distro.java, PgpSignature.java). Everything else stays HTTPS. -->
+<network-security-config>
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="true">archlinuxarm.org</domain>
+    </domain-config>
+</network-security-config>
