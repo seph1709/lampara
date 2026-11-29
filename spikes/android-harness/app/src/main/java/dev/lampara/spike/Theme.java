@@ -32,6 +32,8 @@ final class Theme {
     static final int CODE_OK = INK;
     static final int CODE_FAILED = Color.rgb(222, 64, 48);
     static final int CODE_SYSTEM = Color.rgb(52, 98, 214);
+    /** CODE_SYSTEM lifted for text on dark surfaces (4.5:1 and above on SURFACE). */
+    static final int CODE_SYSTEM_LIGHT = Color.rgb(122, 160, 255);
 
     private static Typeface wide;
 

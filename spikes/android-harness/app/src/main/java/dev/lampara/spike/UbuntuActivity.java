@@ -17,11 +17,12 @@ import android.text.Spanned;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
+import android.view.HapticFeedbackConstants;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.widget.FrameLayout;
-import android.widget.HorizontalScrollView;
 import android.widget.ImageButton;
 import android.widget.LinearLayout;
 import android.widget.PopupMenu;
@@ -216,7 +217,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         root.addView(stage, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
 
         root.addView(hairline());
-        root.addView(extraKeys(), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
+        root.addView(extraKeys(), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         setContentView(root);
         term.requestFocus();
@@ -310,66 +311,147 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         menu.show();
     }
 
-    /** The keys a phone keyboard lacks. Modifiers stay armed (highlighted) for the next key. */
+    /**
+     * The keys a phone keyboard lacks, in two fixed rows (nothing scrolled out of sight), laid
+     * out as Termux users know them: the arrows as a cross, up above down.
+     *
+     *   ESC   /    -    HOME  UP   END   PGUP
+     *   TAB  CTRL ALT   LEFT DOWN RIGHT  PGDN
+     *
+     * Movement keys repeat while held; every key ticks like the phone's keyboard; CTRL and ALT
+     * stay armed (filled) for the next key.
+     */
     private View extraKeys() {
-        LinearLayout keys = new LinearLayout(this);
-        keys.setGravity(Gravity.CENTER_VERTICAL);
-        keys.setPadding(dp(4), 0, dp(4), 0);
-        keys.addView(textKey("ESC", "Escape", v -> term.pressKey(KeyEvent.KEYCODE_ESCAPE)));
-        ctrlKey = textKey("CTRL", "Control (applies to the next key)", v -> { term.armCtrl(); onModifiersUsed(); });
-        keys.addView(ctrlKey);
-        altKey = textKey("ALT", "Alt (applies to the next key)", v -> { term.armAlt(); onModifiersUsed(); });
-        keys.addView(altKey);
-        keys.addView(textKey("TAB", "Tab", v -> term.pressKey(KeyEvent.KEYCODE_TAB)));
-        keys.addView(drawnKey(Icons.Kind.LEFT, "Left", v -> term.pressKey(KeyEvent.KEYCODE_DPAD_LEFT)));
-        keys.addView(drawnKey(Icons.Kind.DOWN, "Down", v -> term.pressKey(KeyEvent.KEYCODE_DPAD_DOWN)));
-        keys.addView(drawnKey(Icons.Kind.UP, "Up", v -> term.pressKey(KeyEvent.KEYCODE_DPAD_UP)));
-        keys.addView(drawnKey(Icons.Kind.RIGHT, "Right", v -> term.pressKey(KeyEvent.KEYCODE_DPAD_RIGHT)));
-        for (String k : new String[] {"-", "/", "|", "~", ">", "&", ";", "$", "*", "'", "\""}) {
-            keys.addView(textKey(k, null, v -> term.typeText(k)));
-        }
-        keys.addView(textKey("HOME", "Home", v -> term.pressKey(KeyEvent.KEYCODE_MOVE_HOME)));
-        keys.addView(textKey("END", "End", v -> term.pressKey(KeyEvent.KEYCODE_MOVE_END)));
-        keys.addView(textKey("PGUP", "Page up", v -> term.pressKey(KeyEvent.KEYCODE_PAGE_UP)));
-        keys.addView(textKey("PGDN", "Page down", v -> term.pressKey(KeyEvent.KEYCODE_PAGE_DOWN)));
-        HorizontalScrollView sv = new HorizontalScrollView(this);
-        sv.setHorizontalScrollBarEnabled(false);
-        sv.setBackgroundColor(Theme.SURFACE);
-        sv.addView(keys, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        return sv;
+        LinearLayout rows = new LinearLayout(this);
+        rows.setOrientation(LinearLayout.VERTICAL);
+        rows.setBackgroundColor(Theme.SURFACE);
+        rows.setPadding(dp(4), dp(2), dp(4), dp(2));
+        LinearLayout top = keyRow(), bottom = keyRow();
+        top.addView(textKey("ESC", "Escape", () -> term.pressKey(KeyEvent.KEYCODE_ESCAPE), false));
+        top.addView(textKey("/", "Slash", () -> term.typeText("/"), false));
+        top.addView(textKey("-", "Dash", () -> term.typeText("-"), false));
+        top.addView(textKey("HOME", "Home", () -> term.pressKey(KeyEvent.KEYCODE_MOVE_HOME), false));
+        top.addView(drawnKey(Icons.Kind.UP, "Up", () -> term.pressKey(KeyEvent.KEYCODE_DPAD_UP)));
+        top.addView(textKey("END", "End", () -> term.pressKey(KeyEvent.KEYCODE_MOVE_END), false));
+        top.addView(textKey("PGUP", "Page up", () -> term.pressKey(KeyEvent.KEYCODE_PAGE_UP), true));
+        bottom.addView(textKey("TAB", "Tab", () -> term.pressKey(KeyEvent.KEYCODE_TAB), false));
+        ctrlKey = textKey("CTRL", "Control", () -> { term.armCtrl(); onModifiersUsed(); }, false);
+        bottom.addView(ctrlKey);
+        altKey = textKey("ALT", "Alt", () -> { term.armAlt(); onModifiersUsed(); }, false);
+        bottom.addView(altKey);
+        bottom.addView(drawnKey(Icons.Kind.LEFT, "Left", () -> term.pressKey(KeyEvent.KEYCODE_DPAD_LEFT)));
+        bottom.addView(drawnKey(Icons.Kind.DOWN, "Down", () -> term.pressKey(KeyEvent.KEYCODE_DPAD_DOWN)));
+        bottom.addView(drawnKey(Icons.Kind.RIGHT, "Right", () -> term.pressKey(KeyEvent.KEYCODE_DPAD_RIGHT)));
+        bottom.addView(textKey("PGDN", "Page down", () -> term.pressKey(KeyEvent.KEYCODE_PAGE_DOWN), true));
+        rows.addView(top, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(KEY_ROW_DP)));
+        rows.addView(bottom, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(KEY_ROW_DP)));
+        return rows;
     }
 
-    /** Armed modifiers are shown in the running colour; used up, back to ink. */
+    /** Each row 44dp: two rows of Android's 48dp would take a tenth of a phone's height. */
+    private static final int KEY_ROW_DP = 44;
+    private static final long REPEAT_DELAY_MS = 400, REPEAT_EVERY_MS = 50;
+
+    private LinearLayout keyRow() {
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        return row;
+    }
+
+    /** A key's place in its row: equal widths, so the rows line up as a grid. */
+    private static LinearLayout.LayoutParams keyCell() {
+        return new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1);
+    }
+
+    /**
+     * Wires a key: a keyboard tick on press; a repeating key acts at once and again while held
+     * (as a hardware key does), others act on release. TalkBack's double tap (a click without a
+     * touch) acts once either way.
+     */
+    private void wire(View key, Runnable action, boolean repeats) {
+        key.setClickable(true);
+        boolean[] firedOnTouch = {false};
+        Runnable[] repeat = new Runnable[1];
+        repeat[0] = () -> {
+            action.run();
+            key.postDelayed(repeat[0], REPEAT_EVERY_MS);
+        };
+        key.setOnTouchListener((v, e) -> {
+            switch (e.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                    if (repeats) {
+                        action.run();
+                        firedOnTouch[0] = true;
+                        v.postDelayed(repeat[0], REPEAT_DELAY_MS);
+                    }
+                    break;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    v.removeCallbacks(repeat[0]);
+                    break;
+                default:
+                    break;
+            }
+            return false; // the view keeps its ripple and click handling
+        });
+        key.setOnClickListener(v -> {
+            if (firedOnTouch[0]) {
+                firedOnTouch[0] = false; // already acted on the press
+                return;
+            }
+            action.run();
+        });
+    }
+
+    /**
+     * Armed modifiers: filled in the running colour, not just recoloured (colour alone is not
+     * a signal everyone sees), and announced as on.
+     */
     @Override
     public void onModifiersUsed() {
         if (ctrlKey == null) return;
-        ctrlKey.setTextColor(term.ctrlArmed() ? Theme.CODE_RUNNING : Theme.INK);
-        altKey.setTextColor(term.altArmed() ? Theme.CODE_RUNNING : Theme.INK);
+        showArmed(ctrlKey, term.ctrlArmed(), "Control");
+        showArmed(altKey, term.altArmed(), "Alt");
     }
 
-    private TextView textKey(String label, String description, View.OnClickListener l) {
+    private void showArmed(TextView key, boolean on, String name) {
+        key.setSelected(on);
+        key.setTextColor(on ? Theme.GROUND : Theme.INK);
+        key.setContentDescription(on ? name + ", on" : name);
+        GradientDrawable fill = new GradientDrawable();
+        fill.setCornerRadius(dp(6));
+        fill.setColor(on ? Theme.CODE_RUNNING : 0);
+        android.graphics.drawable.InsetDrawable inset = new android.graphics.drawable.InsetDrawable(fill, dp(3), dp(6), dp(3), dp(6));
+        key.setBackground(new RippleDrawable(ColorStateList.valueOf(Theme.PRESS), inset, new ColorDrawable(0xffffffff)));
+    }
+
+    private TextView textKey(String label, String description, Runnable action, boolean repeats) {
         TextView key = new TextView(this);
         key.setText(label);
         key.setTextColor(Theme.INK);
         if (label.length() > 1) {
-            Theme.caps(key, this, 11); // named keys in the wide caps; symbols in mono
+            Theme.caps(key, this, 11); // named keys in the brand caps; symbols in mono
+            // Tighter than the wordmark's tracking: four-letter keys (HOME, PGUP) fit their cell.
+            key.setLetterSpacing(0.08f);
         } else {
             key.setTypeface(Theme.MONO);
-            key.setTextSize(15);
+            key.setTextSize(18); // a lone "-" or "/" at text size is a speck
         }
         key.setGravity(Gravity.CENTER);
-        key.setMinWidth(dp(44));
-        key.setPadding(dp(10), 0, dp(10), 0);
+        key.setSingleLine(true);
         key.setBackground(ripple());
-        key.setOnClickListener(l);
+        wire(key, action, repeats);
         if (description != null) key.setContentDescription(description);
-        key.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)));
+        key.setLayoutParams(keyCell());
         return key;
     }
 
-    private View drawnKey(Icons.Kind kind, String description, View.OnClickListener l) {
-        View b = iconButton(kind, description, l);
-        b.setLayoutParams(new LinearLayout.LayoutParams(dp(48), dp(48)));
+    /** Arrow keys: drawn, and they repeat while held. */
+    private View drawnKey(Icons.Kind kind, String description, Runnable action) {
+        View b = iconButton(kind, description, null);
+        wire(b, action, true);
+        b.setLayoutParams(keyCell());
         return b;
     }
 
@@ -436,9 +518,12 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
     /** The code strip (command state) followed by the directory, ~ for /root. */
     private void showStatus() {
         String dir = cwd.equals("/root") ? "~" : cwd.startsWith("/root/") ? "~" + cwd.substring(5) : cwd;
-        SpannableString s = new SpannableString("   " + dir);
+        // Which distribution, then where in it: with several installed, never in doubt.
+        String name = distro.id;
+        SpannableString s = new SpannableString("   " + name + "  " + dir);
         if (strip.blockPx() == 1) strip.setBlockPx(dp(5));
         s.setSpan(strip, 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        s.setSpan(new android.text.style.ForegroundColorSpan(Theme.OUTPUT), 3, 3 + name.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         status.setText(s);
     }
 
@@ -824,12 +909,23 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
     void showDistros(boolean firstRun) {
         String arch = Distro.deviceArch(Build.SUPPORTED_ABIS[0]);
         java.util.List<Distro> list = Distro.available(arch);
-        String[] items = new String[list.size()];
+        CharSequence[] items = new CharSequence[list.size()];
         for (int i = 0; i < items.length; i++) {
             Distro d = list.get(i);
-            String state = d == distro && installed(d) && session != null && session.running() ? "in use"
-                    : installed(d) ? "installed" : d.size + " download";
-            items[i] = d.name + "  ·  " + state + "\n" + d.about;
+            boolean inUse = d == distro && installed(d) && session != null && session.running();
+            String state = inUse ? "In use" : installed(d) ? "Installed" : d.size + " download";
+            int stateColor = inUse ? Theme.CODE_SYSTEM_LIGHT : installed(d) ? Theme.INK : Theme.DIM;
+            // Name first and strongest; its state in its own colour; what it is, smaller.
+            android.text.SpannableStringBuilder b = new android.text.SpannableStringBuilder();
+            b.append(d.name, new android.text.style.StyleSpan(android.graphics.Typeface.BOLD), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            b.append("   ");
+            b.append(state, new android.text.style.ForegroundColorSpan(stateColor), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            b.append("\n");
+            int from = b.length();
+            b.append(d.about);
+            b.setSpan(new android.text.style.ForegroundColorSpan(Theme.DIM), from, b.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            b.setSpan(new android.text.style.RelativeSizeSpan(0.85f), from, b.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            items[i] = b;
         }
         android.app.AlertDialog.Builder b = new android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                 .setTitle(firstRun ? "Choose a Linux distribution" : "Distributions")
@@ -920,7 +1016,9 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
                 long mb = done >> 20;
                 if (mb != lastShown) {
                     lastShown = mb;
-                    setStatus("Downloading " + mb + " / " + (total > 0 ? (total >> 20) : "?") + " MB");
+                    setStatus(total > 0
+                            ? "Downloading " + mb + " of " + (total >> 20) + " MB · " + (done * 100 / total) + "%"
+                            : "Downloading " + mb + " MB");
                 }
             }
         } finally {
