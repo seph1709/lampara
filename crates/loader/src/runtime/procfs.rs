@@ -40,6 +40,9 @@ pub enum Shim {
     /// `/proc/<pid>/cmdline` (0: self): without the loader's own arguments, so `ps`, `pgrep -f`
     /// and `top` show `bash -i`, not `libgloader.so --root /data/... --tramp ... bash -i`.
     Cmdline(u32),
+    /// `/proc/net/dev`: Android 10+ refuses apps /proc/net (ifconfig, netstat -i, psutil). The
+    /// interfaces (netlink.rs, from what Android allows), with zero counters: Android hides them.
+    NetDev,
 }
 
 impl Shim {
@@ -56,6 +59,7 @@ pub fn shim_for(path: &[u8]) -> Option<Shim> {
         b"/proc/loadavg" => Shim::Loadavg,
         b"/proc/stat" => Shim::Stat,
         b"/proc/version" => Shim::Version,
+        b"/proc/net/dev" | b"/proc/self/net/dev" | b"/proc/thread-self/net/dev" => Shim::NetDev,
         b"/proc/mounts" | b"/proc/self/mounts" | b"/proc/thread-self/mounts" => Shim::Mounts,
         b"/proc/self/mountinfo" | b"/proc/thread-self/mountinfo" => Shim::MountInfo,
         b"/proc/self/cmdline" | b"/proc/thread-self/cmdline" => Shim::Cmdline(0),
@@ -302,6 +306,21 @@ fn content(shim: Shim, root_fd: i32, out: &mut Text) {
             out.s(b"23 21 0:23 / /sys ro,nosuid,nodev,noexec,relatime shared:3 - sysfs sysfs ro\n");
             out.s(b"24 21 0:24 / /dev rw,nosuid,relatime shared:4 - tmpfs tmpfs rw\n");
             out.s(b"25 24 0:25 / /dev/pts rw,nosuid,noexec,relatime shared:5 - devpts devpts rw\n");
+        }
+        Shim::NetDev => {
+            out.s(b"Inter-|   Receive                                                |  Transmit\n");
+            out.s(b" face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n");
+            let mut names = [[0u8; 16]; 64];
+            let count = super::netlink::names(&mut names);
+            for name in &names[..count.min(30)] {
+                let name = &name[..name.iter().position(|&b| b == 0).unwrap_or(15)];
+                for _ in name.len()..6 {
+                    out.s(b" ");
+                }
+                // The kernel's columns: %8 %7 %4 %4 %4 %5 %10 %9 | %8 %7 %4 %4 %4 %5 %7 %10
+                out.s(name).s(b":       0       0    0    0    0     0          0         0");
+                out.s(b"        0       0    0    0    0     0       0          0\n");
+            }
         }
         Shim::Version => {
             // struct utsname: six 65-byte fields: sysname, nodename, release, version, ...
