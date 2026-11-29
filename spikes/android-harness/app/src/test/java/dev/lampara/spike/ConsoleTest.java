@@ -182,7 +182,7 @@ public class ConsoleTest {
         assertTrue("title shown", title != null);
         android.widget.PopupMenu shown = openMenu(a);
         assertTrue("no developer entries for users", shown.getMenu().findItem(100) == null);
-        assertTrue(shown.getMenu().getItem(0).getTitle().toString().equals("Paste"));
+        assertEquals("New session", shown.getMenu().getItem(0).getTitle().toString());
         for (int i = 0; i < 7; i++) title.performClick();
         assertTrue("seven taps turn developer options on", a.developerMode());
         shown = openMenu(a);
@@ -203,6 +203,39 @@ public class ConsoleTest {
             android.view.ViewGroup g = (android.view.ViewGroup) v;
             for (int i = 0; i < g.getChildCount(); i++) {
                 View f = findByDescription(g.getChildAt(i), d);
+                if (f != null) return f;
+            }
+        }
+        return null;
+    }
+
+    @Test
+    public void aSecondSessionShowsTheCountAndTheList() throws Exception {
+        UbuntuActivity a = launch();
+        assertTrue("no count with one session", find(a.getWindow().getDecorView(), "2") == null
+                || find(a.getWindow().getDecorView(), "2").getVisibility() != View.VISIBLE);
+        TerminalSession first = a.session();
+        a.newTab();
+        idle();
+        assertTrue("a new session is shown", a.session() != first);
+        TextView count = findByDescriptionPrefix(a.getWindow().getDecorView(), "2 sessions");
+        assertTrue("count shown", count != null && count.getVisibility() == View.VISIBLE);
+        count.performClick();
+        idle();
+        android.app.AlertDialog list = (android.app.AlertDialog) org.robolectric.shadows.ShadowDialog.getLatestDialog();
+        assertEquals("two sessions and New session", 3, list.getListView().getAdapter().getCount());
+        list.getListView().performItemClick(null, 0, 0);
+        idle();
+        assertTrue("the first session is shown again", a.session() == first);
+    }
+
+    private static TextView findByDescriptionPrefix(View v, String prefix) {
+        CharSequence d = v.getContentDescription();
+        if (v instanceof TextView && d != null && d.toString().startsWith(prefix)) return (TextView) v;
+        if (v instanceof android.view.ViewGroup) {
+            android.view.ViewGroup g = (android.view.ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                TextView f = findByDescriptionPrefix(g.getChildAt(i), prefix);
                 if (f != null) return f;
             }
         }

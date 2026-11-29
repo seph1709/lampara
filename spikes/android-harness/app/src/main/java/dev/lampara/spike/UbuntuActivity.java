@@ -140,7 +140,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
 
     @Override
     protected void onDestroy() {
-        if (session != null) session.close();
+        for (Tab t : tabs) t.session.close();
         keepRunning(false);
         status.removeCallbacks(pulse);
         super.onDestroy();
@@ -155,21 +155,168 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         return session;
     }
 
+    // ------------------------------------------------------------------ sessions
+    //
+    // Several shells, one shown. The activity's fields (session, distro, cwd, commandRunning,
+    // the strip) describe the shown one; each Tab keeps its own, saved and restored on a
+    // switch. A tab's events update the tab; only the shown tab's reach the top bar.
+
+    /** One terminal session and what the top bar shows for it. */
+    private static final class Tab {
+        TerminalSession session;
+        Distro distro;
+        String cwd = "";
+        boolean running;
+        CodeStrip.State state = CodeStrip.State.SYSTEM;
+    }
+
+    private final java.util.List<Tab> tabs = new java.util.ArrayList<>();
+    private Tab current;
+    private TextView tabCount;
+
+    /** A new session for `tab` (or a new tab when null), not started. */
     private TerminalSession newSession() {
+        Tab tab = current != null ? current : new Tab();
+        if (current == null) {
+            tab.distro = distro;
+            tabs.add(tab);
+            current = tab;
+        }
+        return sessionFor(tab);
+    }
+
+    private TerminalSession sessionFor(Tab tab) {
         TerminalSession[] self = new TerminalSession[1];
         self[0] = new TerminalSession(24, 80, new TerminalEmulator.Client() {
             @Override public void reply(byte[] b) { }
-            @Override public void onDirectory(String path) { setDirectory(path); }
-            @Override public void onCommandStart() { commandStarted(); }
-            @Override public void onCommandDone(int code) { commandDone(code); }
+            @Override public void onDirectory(String path) {
+                tab.cwd = path;
+                if (tab == current) setDirectory(path);
+            }
+            @Override public void onCommandStart() {
+                tab.running = true;
+                tab.state = CodeStrip.State.RUNNING;
+                if (tab == current) commandStarted();
+                showTabCount();
+            }
+            @Override public void onCommandDone(int code) {
+                boolean was = tab.running;
+                tab.running = false;
+                if (was) tab.state = code == 0 ? CodeStrip.State.OK : CodeStrip.State.FAILED;
+                if (tab == current) commandDone(code);
+                showTabCount();
+            }
             @Override public void onOpenRequest(String target) { openTarget(target); }
         }, new TerminalSession.Listener() {
-            @Override public void onScreenChanged() { term.onScreenChanged(); }
+            @Override public void onScreenChanged() { if (tab == current) term.onScreenChanged(); }
             // A session closed on purpose (switching distribution, restarting) is not news.
-            @Override public void onExit(int code) { if (self[0] == session) shellExited(code); }
+            @Override public void onExit(int code) { if (self[0] == tab.session) tabExited(tab, code); }
         });
         self[0].emulator.setOpenToken(openToken);
+        tab.session = self[0];
         return self[0];
+    }
+
+    /** Opens another shell in the shown distribution and shows it. */
+    void newTab() {
+        saveCurrent();
+        Tab tab = new Tab();
+        tab.distro = distro;
+        tabs.add(tab);
+        current = tab;
+        session = sessionFor(tab);
+        cwd = "";
+        commandRunning = false;
+        strip.state = CodeStrip.State.SYSTEM;
+        term.attach(session, this);
+        startShell();
+        showTabCount();
+    }
+
+    private void saveCurrent() {
+        if (current == null) return;
+        current.cwd = cwd;
+        current.running = commandRunning;
+        current.state = strip.state;
+        current.distro = distro;
+    }
+
+    /** Shows `tab`'s session and its state in the top bar. */
+    void showTab(Tab tab) {
+        if (tab == current) return;
+        saveCurrent();
+        current = tab;
+        session = tab.session;
+        distro = tab.distro;
+        cwd = tab.cwd;
+        commandRunning = tab.running;
+        strip.state = tab.state;
+        status.removeCallbacks(pulse);
+        if (commandRunning && animations()) status.postDelayed(pulse, PULSE_MS);
+        term.attach(session, this);
+        term.follow();
+        showStatus();
+        showTabCount();
+    }
+
+    /** A shell ended: its tab closes and another is shown; the last one waits for a restart. */
+    private void tabExited(Tab tab, int code) {
+        if (tabs.size() > 1) {
+            int i = tabs.indexOf(tab);
+            tabs.remove(tab);
+            if (tab == current) {
+                current = null; // nothing of the closed tab to save
+                Tab next = tabs.get(Math.max(0, i - 1));
+                current = tab; // let showTab switch away from it
+                showTab(next);
+            }
+            showTabCount();
+            if (tabs.stream().noneMatch(t -> t.session.running())) keepRunning(false);
+            return;
+        }
+        if (tab == current) shellExited(code);
+    }
+
+    /** The session count beside the menu: shown once there is more than one. */
+    private void showTabCount() {
+        if (tabCount == null) return;
+        int n = tabs.size();
+        tabCount.setVisibility(n > 1 ? View.VISIBLE : View.GONE);
+        tabCount.setText(String.valueOf(n));
+        tabCount.setContentDescription(n + " sessions: show the list");
+    }
+
+    /** The sessions, each with its distribution, folder and whether a command runs. */
+    void showTabs() {
+        saveCurrent();
+        CharSequence[] items = new CharSequence[tabs.size() + 1];
+        for (int i = 0; i < tabs.size(); i++) {
+            Tab t = tabs.get(i);
+            String dir = t.cwd.equals("/root") || t.cwd.isEmpty() ? "~" : t.cwd.startsWith("/root/") ? "~" + t.cwd.substring(5) : t.cwd;
+            String state = t.running ? "running" : t.session.running() ? "" : "ended";
+            android.text.SpannableStringBuilder b = new android.text.SpannableStringBuilder();
+            b.append((i + 1) + "  ");
+            b.append(t.distro.id, new android.text.style.StyleSpan(android.graphics.Typeface.BOLD), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            b.append("  " + dir);
+            if (!state.isEmpty()) {
+                b.append("   ");
+                b.append(state, new android.text.style.ForegroundColorSpan(t.running ? Theme.CODE_RUNNING : Theme.DIM), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+            if (t == current) {
+                b.append("   ");
+                b.append("shown", new android.text.style.ForegroundColorSpan(Theme.CODE_SYSTEM_LIGHT), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+            items[i] = b;
+        }
+        items[tabs.size()] = "+  New session";
+        new android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Sessions")
+                .setItems(items, (d, which) -> {
+                    if (which == tabs.size()) newTab();
+                    else showTab(tabs.get(which));
+                })
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
     }
 
     /** A tap on a link in the terminal. */
@@ -284,13 +431,27 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         status.setSingleLine(true);
         status.setEllipsize(TextUtils.TruncateAt.START); // the end of a path is the part that matters
         bar.addView(status, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        // Sessions: a count in a small outlined box, shown once there are two or more.
+        tabCount = new TextView(this);
+        tabCount.setTypeface(Theme.MONO);
+        tabCount.setTextSize(12);
+        tabCount.setTextColor(Theme.INK);
+        tabCount.setGravity(Gravity.CENTER);
+        GradientDrawable outline = new GradientDrawable();
+        outline.setCornerRadius(dp(5));
+        outline.setStroke(dp(1), Theme.HAIRLINE_STRONG);
+        android.graphics.drawable.InsetDrawable boxed = new android.graphics.drawable.InsetDrawable(outline, dp(12), dp(14), dp(12), dp(14));
+        tabCount.setBackground(new RippleDrawable(ColorStateList.valueOf(Theme.PRESS), boxed, null));
+        tabCount.setOnClickListener(v -> showTabs());
+        tabCount.setVisibility(View.GONE);
+        bar.addView(tabCount, new LinearLayout.LayoutParams(dp(48), dp(48)));
         View menu = iconButton(Icons.Kind.MENU, "Menu", this::showMenu);
         bar.addView(menu, new LinearLayout.LayoutParams(dp(48), dp(48)));
         return bar;
     }
 
     /** The menu everyone sees. */
-    private static final String[] ACTIONS = {"Paste", "Clear screen", "Update packages", "Switch distribution…", "Phone storage…", "Restart shell"};
+    private static final String[] ACTIONS = {"New session", "Paste", "Clear screen", "Update packages", "Switch distribution…", "Phone storage…", "Restart shell"};
 
     /**
      * Development and debugging, hidden until developer options are on (tap LAMPARA seven
@@ -341,6 +502,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
                 runCommand(DEVELOPER[id - 200][1]);
             } else {
                 switch (ACTIONS[id]) {
+                    case "New session": newTab(); break;
                     case "Paste": pasteClipboard(); break;
                     case "Clear screen": clear(); break;
                     case "Update packages": runCommand(distro.update); break;
@@ -1103,6 +1265,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
 
     private void switchTo(Distro d) {
         distro = d;
+        if (current != null) current.distro = d;
         getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(DISTRO_KEY, d.id).apply();
         TerminalSession old = session;
         session = newSession();
