@@ -7,7 +7,8 @@ if [ -f /etc/profile ]; then . /etc/profile; elif [ -f /etc/bash.bashrc ]; then 
 if [ -f "$HOME/.profile" ]; then . "$HOME/.profile"; elif [ -f "$HOME/.bashrc" ]; then . "$HOME/.bashrc"; fi
 
 # Shell integration, the marks many terminals understand (invisible on screen):
-#  - OSC 133;C when a command starts (bash prints PS0 after reading a command line);
+#  - OSC 133;C;<command> when a command starts (bash prints PS0 after reading a command
+#    line): the command, for "finished" notifications, one line, at most 200 characters;
 #  - OSC 133;D;<status> when it ends, and OSC 7 with the directory, before each prompt.
 # Lampara's top bar shows the command state and directory from them. Ubuntu's own prompt
 # (PS1) is left as it is.
@@ -20,4 +21,11 @@ case ";${PROMPT_COMMAND:-};" in
   *";__lampara_prompt;"*) ;;
   *) PROMPT_COMMAND="__lampara_prompt${PROMPT_COMMAND:+;$PROMPT_COMMAND}" ;;
 esac
-PS0=$'\033]133;C\007'
+__lampara_command() {
+  local c
+  c=$(fc -ln -0 2>/dev/null)
+  c=${c//[$'\n\r\t']/ }
+  c=${c//[$'\a\033']/}
+  printf '%s' "${c:0:200}"
+}
+PS0=$'\033]133;C;$(__lampara_command)\007'

@@ -255,6 +255,40 @@ public class ConsoleTest {
     }
 
     @Test
+    public void lampara_openReachesTheBrowserOnlyWithTheToken() throws Exception {
+        UbuntuActivity a = launch();
+        feed(a, "\033]7701;open;forged;https://evil.example\007");
+        assertTrue("a forged request opens nothing", shadowOf(a).getNextStartedActivity() == null);
+        feed(a, "\033]7701;open;" + a.openToken() + ";https://claude.ai/login\007");
+        android.content.Intent i = shadowOf(a).getNextStartedActivity();
+        assertTrue("the browser is asked", i != null);
+        assertEquals(android.content.Intent.ACTION_VIEW, i.getAction());
+        assertEquals("https://claude.ai/login", i.getDataString());
+    }
+
+    @Test
+    public void aLongCommandFinishingInTheBackgroundIsNotified() throws Exception {
+        UbuntuActivity a = launch();
+        TerminalSession first = a.session();
+        byte[] start = "\033]133;C;apt install nmap\007".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        first.emulator.append(start, 0, start.length);
+        a.newTab(); // the user looks at another session meanwhile
+        idle();
+        ShadowSystemClock.advanceBy(Duration.ofSeconds(30));
+        byte[] done = "\033]133;D;0\007".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        first.emulator.append(done, 0, done.length);
+        idle();
+        android.app.NotificationManager nm = a.getSystemService(android.app.NotificationManager.class);
+        java.util.List<android.app.Notification> all = shadowOf(nm).getAllNotifications();
+        boolean found = false;
+        for (android.app.Notification n : all) {
+            CharSequence title = n.extras.getCharSequence(android.app.Notification.EXTRA_TITLE);
+            if (title != null && title.toString().contains("apt install nmap") && title.toString().startsWith("\u2713")) found = true;
+        }
+        assertTrue("notified: " + all.size() + " notifications", found);
+    }
+
+    @Test
     public void rendersRealPrograms() throws Exception {
         UbuntuActivity a = launch();
         a.clear();

@@ -169,7 +169,14 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         String cwd = "";
         boolean running;
         CodeStrip.State state = CodeStrip.State.SYSTEM;
+        /** The running command's text (from the shell) and when it started. */
+        String command = "";
+        long startedAt;
+        /** A stable number for notifications about this session. */
+        final int id = ++tabIds;
     }
+
+    private static int tabIds;
 
     private final java.util.List<Tab> tabs = new java.util.ArrayList<>();
     private Tab current;
@@ -194,7 +201,9 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
                 tab.cwd = path;
                 if (tab == current) setDirectory(path);
             }
-            @Override public void onCommandStart() {
+            @Override public void onCommandStart(String command) {
+                tab.command = command;
+                tab.startedAt = android.os.SystemClock.elapsedRealtime();
                 tab.running = true;
                 tab.state = CodeStrip.State.RUNNING;
                 if (tab == current) commandStarted();
@@ -204,6 +213,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
                 boolean was = tab.running;
                 tab.running = false;
                 if (was) tab.state = code == 0 ? CodeStrip.State.OK : CodeStrip.State.FAILED;
+                if (was) maybeNotifyFinished(tab, code);
                 if (tab == current) commandDone(code);
                 showTabCount();
             }
@@ -216,6 +226,85 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         self[0].emulator.setOpenToken(openToken);
         tab.session = self[0];
         return self[0];
+    }
+
+    // ------------------------------------------------------------------ finished commands
+
+    private static final long NOTIFY_AFTER_MS = 10_000;
+    private static final String FINISHED_CHANNEL = "finished";
+    private boolean visible;
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        visible = true;
+    }
+
+    @Override
+    protected void onStop() {
+        visible = false;
+        super.onStop();
+    }
+
+    /**
+     * A command that ran 10 s or more ended where the user was not looking (Lampara in the
+     * background, or another session shown): a notification says how it went. Tapping it
+     * opens that session.
+     */
+    private void maybeNotifyFinished(Tab tab, int code) {
+        long took = android.os.SystemClock.elapsedRealtime() - tab.startedAt;
+        if (took < NOTIFY_AFTER_MS || !setting(KEY_NOTIFY, true)) return;
+        if (visible && tab == current) return;
+        android.app.NotificationManager nm = getSystemService(android.app.NotificationManager.class);
+        if (nm == null) return;
+        if (nm.getNotificationChannel(FINISHED_CHANNEL) == null) {
+            android.app.NotificationChannel ch = new android.app.NotificationChannel(FINISHED_CHANNEL,
+                    "Finished commands", android.app.NotificationManager.IMPORTANCE_DEFAULT);
+            ch.setDescription("When a long command ends while you are elsewhere");
+            nm.createNotificationChannel(ch);
+        }
+        String what = tab.command.isEmpty() ? "Command" : tab.command;
+        String title = code == 0 ? "\u2713 " + what : "\u2717 Failed (exit " + code + "): " + what;
+        String dir = tab.cwd.equals("/root") || tab.cwd.isEmpty() ? "~" : tab.cwd.startsWith("/root/") ? "~" + tab.cwd.substring(5) : tab.cwd;
+        String text = tab.distro.id + " \u00b7 " + dir + " \u00b7 " + duration(took);
+        Intent open = new Intent(this, UbuntuActivity.class).putExtra(EXTRA_TAB, tab.id)
+                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        android.app.PendingIntent pi = android.app.PendingIntent.getActivity(this, tab.id, open,
+                android.app.PendingIntent.FLAG_IMMUTABLE | android.app.PendingIntent.FLAG_UPDATE_CURRENT);
+        android.app.Notification n = new android.app.Notification.Builder(this, FINISHED_CHANNEL)
+                .setSmallIcon(R.drawable.ic_notification)
+                .setContentTitle(title)
+                .setContentText(text)
+                .setContentIntent(pi)
+                .setAutoCancel(true)
+                .build();
+        try {
+            nm.notify(1000 + tab.id, n);
+        } catch (SecurityException ignored) {
+            // notifications not allowed: nothing to say
+        }
+    }
+
+    static String duration(long ms) {
+        long s = ms / 1000;
+        if (s < 60) return s + " s";
+        if (s < 3600) return (s / 60) + "m " + (s % 60) + "s";
+        return (s / 3600) + "h " + (s / 60 % 60) + "m";
+    }
+
+    static final String EXTRA_TAB = "tab";
+
+    /** A notification's tap: show the session it was about. */
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        int id = intent.getIntExtra(EXTRA_TAB, 0);
+        for (Tab t : tabs) {
+            if (t.id == id) {
+                showTab(t);
+                break;
+            }
+        }
     }
 
     /** Opens another shell in the shown distribution and shows it. */
@@ -853,6 +942,11 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         StringBuilder b = new StringBuilder();
         for (byte x : r) b.append(String.format(java.util.Locale.ROOT, "%02x", x));
         return b.toString();
+    }
+
+    /** For tests: the token lampara-open presents. */
+    String openToken() {
+        return openToken;
     }
 
     private String[] linuxEnv(File root) {
