@@ -1,0 +1,108 @@
+#!/bin/bash
+export DOCKER_BUILDKIT=0
+/.lampara/lampara-docker > /tmp/engine.log 2>&1 &
+sleep 1
+v=$(docker version --format '{{.Server.Version}}' 2>&1)
+case "$v" in *lampara*) ;; *) echo "ABORT"; kill %1; exit 1;; esac
+for c in $(docker ps -aq); do docker rm -f $c >/dev/null; done
+W=$(mktemp -d); cd $W
+pass=0; fail=0
+t(){ if out=$(eval "$2" 2>&1); then echo "✅ $1"; pass=$((pass+1)); else echo "❌ $1 :: $(echo "$out" | tail -2 | tr '\n' ' ' | cut -c1-160)"; fail=$((fail+1)); fi; }
+# --- system
+t "version" "docker version"
+t "info" "docker info"
+t "system info" "docker system info --format '{{.ServerVersion}}' | grep -q lampara"
+t "system df" "docker system df"
+t "system df -v" "docker system df -v"
+t "events (since/until)" "docker events --since 1m --until 1s"
+# --- images
+t "pull" "docker pull -q alpine && docker pull -q nginx:alpine && docker pull -q hello-world"
+t "pull by digest-ish tag" "docker pull -q alpine:3"
+t "images" "docker images"
+t "image ls filters" "docker image ls --filter reference=alpine -q | grep -q ."
+t "image inspect" "docker image inspect alpine --format '{{.Os}}' | grep -q linux"
+t "image history" "docker history alpine"
+t "tag" "docker tag alpine my/alpine:x && docker image inspect my/alpine:x >/dev/null"
+t "rmi (untag)" "docker rmi my/alpine:x"
+t "search" "docker search --limit 3 nginx | grep -qi nginx"
+printf 'FROM alpine\nRUN echo hi > /f\nCMD cat /f\n' > Dockerfile
+t "build" "docker build -q -t t1 . && docker run --rm t1 | grep -q hi"
+t "image build" "docker image build -q -t t2 ."
+t "builder prune" "docker builder prune -f"
+t "save" "docker save t1 -o t1.tar && test -s t1.tar"
+t "load" "docker rmi t1 >/dev/null && docker load -i t1.tar | grep -q Loaded"
+t "import" "docker export \$(docker create alpine) | docker import - imp:t && docker run --rm imp:t true"
+t "image prune" "docker image prune -f"
+# --- containers
+t "run" "docker run --rm alpine echo ok | grep -q ok"
+t "run -it (tty)" "docker run --rm -t alpine tty | grep -q /dev/pts"
+t "run -e -w -u" "docker run --rm -e A=1 -w /tmp -u nobody alpine sh -c 'echo \$A \$(pwd) \$(id -un)' | grep -q '1 /tmp nobody'"
+t "run --entrypoint" "docker run --rm --entrypoint echo alpine yes | grep -q yes"
+t "run --name -d" "docker run -d --name c1 -p 18200:80 nginx:alpine"
+t "create" "docker create --name c2 alpine sleep 300"
+t "start" "docker start c2"
+t "ps" "docker ps | grep -q c1"
+t "ps -a filters" "docker ps -a --filter name=c2 --filter status=running -q | grep -q ."
+t "container ls" "docker container ls -q | grep -q ."
+t "inspect" "docker inspect c1 --format '{{.State.Running}}' | grep -q true"
+t "port" "docker port c1 | grep -q 18200"
+t "logs" "sleep 1; docker logs c1"
+t "logs --tail -t" "docker logs --tail 2 -t c1"
+t "exec" "docker exec c1 nginx -v"
+t "exec -it -u -e -w" "docker exec -t -u nobody -e X=2 -w /tmp c2 sh -c 'echo \$X \$(pwd)' | grep -q '2 /tmp'"
+t "top" "docker top c2 | grep -q sleep"
+t "stats" "docker stats --no-stream c1 c2"
+t "cp to" "echo f > f.txt && docker cp f.txt c2:/tmp/"
+t "cp from" "docker cp c2:/tmp/f.txt back.txt && grep -q f back.txt"
+t "diff" "docker diff c2 | grep -q /tmp"
+t "rename" "docker rename c2 c3 && docker inspect c3 >/dev/null"
+t "pause" "docker pause c3"
+t "unpause" "docker unpause c3"
+t "update" "docker update --restart unless-stopped c3"
+t "restart" "docker restart c1"
+t "kill" "docker kill c3"
+t "wait" "docker wait c3"
+t "attach" "docker run -d --name c4 alpine sh -c 'sleep 1; echo attached' >/dev/null && timeout 10 docker attach c4 | grep -q attached"
+t "commit" "docker start c3 >/dev/null; docker commit c3 cm:1 && docker image inspect cm:1 >/dev/null"
+t "export" "docker export c3 | tar -t | grep -q bin/"
+t "stop" "docker stop c1 c3"
+t "rm" "docker rm c1 c3 c4"
+t "container prune" "docker create alpine >/dev/null && docker container prune -f"
+t "run --rm -v --restart" "docker run -d --name c5 --restart on-failure:2 alpine false >/dev/null; sleep 3; docker inspect c5 >/dev/null; docker rm -f c5"
+# --- volumes
+t "volume create" "docker volume create v1"
+t "volume ls" "docker volume ls | grep -q v1"
+t "volume inspect" "docker volume inspect v1"
+t "volume use" "docker run --rm -v v1:/d alpine sh -c 'echo x>/d/x' && docker run --rm -v v1:/d alpine cat /d/x"
+t "volume rm" "docker volume rm v1"
+t "volume prune" "docker volume prune -f -a"
+# --- networks
+t "network create" "docker network create n1"
+t "network ls" "docker network ls | grep -q n1"
+t "network inspect" "docker network inspect n1"
+t "network connect" "docker run -d --name c6 alpine sleep 100 >/dev/null && docker network connect n1 c6"
+t "network disconnect" "docker network disconnect n1 c6"
+t "network rm" "docker rm -f c6 >/dev/null; docker network rm n1"
+t "network prune" "docker network prune -f"
+# --- compose
+printf 'services:\n  web:\n    image: nginx:alpine\n    ports: [\"18201:80\"]\n' > compose.yaml
+t "compose up" "docker compose up -d"
+t "compose ps" "docker compose ps | grep -q web"
+t "compose logs" "docker compose logs"
+t "compose exec" "docker compose exec -T web nginx -v"
+t "compose top" "docker compose top"
+t "compose restart" "docker compose restart"
+t "compose stop/start" "docker compose stop && docker compose start"
+t "compose down" "docker compose down"
+# --- registry / client-side
+t "login (bad creds refused)" "! echo x | docker login -u lampara-nonexistent-user --password-stdin"
+t "logout" "docker logout"
+t "context ls" "docker context ls"
+t "manifest inspect" "docker manifest inspect alpine | grep -q mediaType"
+t "buildx version" "docker buildx version"
+t "plugin ls" "docker plugin ls"
+t "system prune" "docker system prune -f"
+t "swarm commands say not a swarm manager" "docker service ls 2>&1 | grep -q 'not a swarm manager'"
+t "diff shows added file" "docker run --name dd alpine touch /newfile && docker diff dd | grep -q 'A /newfile'; r=\$?; docker rm dd >/dev/null; exit \$r"
+echo "PASS $pass FAIL $fail"
+kill %1
