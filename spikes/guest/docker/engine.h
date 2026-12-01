@@ -39,6 +39,7 @@ void log_engine(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 // Docker's filters ({"key":{"value":true}} or {"key":["value"]}): the values given for `key`.
 int filter_values(const struct json *filters, const char *key, const char **out, int max);
 int filter_match(const struct json *filters, const char *key, const char *value);  // 1 when none given
+int filter_regex(const struct json *filters, const char *key, const char *value);
 int labels_match(const struct json *filters, const struct json *labels);
 
 // ------------------------------------------------------------------ http.c
@@ -77,6 +78,7 @@ struct image_ref {
     char display[700];   // nginx:latest, as the user sees it
 };
 int parse_ref(const char *text, struct image_ref *ref);
+int unzstd_file(const char *in_path, const char *out_path, char *err, size_t errn);
 int unpack_layer(const char *blob, const char *root, const char *media, char *err, size_t errn);  // OCI whiteouts applied
 void registry_use_auth(const char *x_registry_auth);  // for this thread's pulls
 int registry_search(const char *term, int limit, struct buf *out, char *err, size_t errn);
@@ -199,6 +201,7 @@ extern pthread_mutex_t big_lock;
 extern pthread_cond_t changed;  // a container started, exited or was removed
 
 void containers_load(void);
+void containers_shutdown(void);
 struct container *container_find(const char *name);  // under big_lock
 struct container *containers_head(void);  // under big_lock
 int path_in_root(const char *root, const char *path, char *out, size_t n);  // following root's own symlinks

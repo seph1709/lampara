@@ -104,5 +104,13 @@ t "plugin ls" "docker plugin ls"
 t "system prune" "docker system prune -f"
 t "swarm commands say not a swarm manager" "docker service ls 2>&1 | grep -q 'not a swarm manager'"
 t "diff shows added file" "docker run --name dd alpine touch /newfile && docker diff dd | grep -q 'A /newfile'; r=\$?; docker rm dd >/dev/null; exit \$r"
+# --- regressions found on phones and with n8n
+t "container DNS and internet (port-0 binds)" "docker run --rm alpine sh -c 'nslookup -type=a google.com >/dev/null && wget -qO- -T8 http://example.com | grep -qi html'"
+t "publish a port as itself (-p 18300:18300)" "docker run -d --name same -p 18300:18300 nginx:alpine sh -c \"sed -i 's/listen  *80;/listen 18300;/' /etc/nginx/conf.d/default.conf; exec nginx -g 'daemon off;'\" >/dev/null && sleep 2 && curl -s localhost:18300 | grep -q nginx && docker run --rm --network container:same alpine true; r=\$?; docker rm -f same >/dev/null; exit \$r"
+t "container port 80 with -p 8080:80 (reserved-port move)" "docker run -d --name m80 -p 18380:80 nginx:alpine >/dev/null && sleep 2 && curl -s localhost:18380 | grep -q nginx; r=\$?; docker rm -f m80 >/dev/null; exit \$r"
+t "a taken host port is refused (two containers)" "docker run -d --name p1 -p 18390:80 nginx:alpine >/dev/null && ! docker run -d --name p2 -p 18390:80 nginx:alpine >/dev/null 2>&1; r=\$?; docker rm -f p1 p2 >/dev/null 2>&1; exit \$r"
+t "parallel pulls sharing layers" "docker rmi -f nginx:alpine nginx:stable-alpine nginx:alpine-slim >/dev/null 2>&1; (docker pull -q nginx:alpine & docker pull -q nginx:stable-alpine & docker pull -q nginx:alpine-slim & wait) && docker image inspect nginx:alpine nginx:stable-alpine nginx:alpine-slim >/dev/null"
+t "zstd layers" "docker pull -q ghcr.io/searxng/searxng:latest >/dev/null && docker run --rm --entrypoint true ghcr.io/searxng/searxng:latest"
+t "parallel creates of one name: one wins" "(docker create --name dupe alpine true >/dev/null 2>&1 & docker create --name dupe alpine true >/dev/null 2>&1 & wait); test \$(docker ps -a --filter name=^dupe\$ -q | wc -l) = 1; r=\$?; docker rm -f dupe >/dev/null; exit \$r"
 echo "PASS $pass FAIL $fail"
 kill %1

@@ -139,9 +139,8 @@ void volume_json(const char *name, int with_usage, struct buf *out) {
 static int volume_matches(const char *name, const struct json *f) {
     if (!f) return 1;
     const char *v[32];
-    int n = filter_values(f, "name", v, 32), hit = !n;
-    for (int i = 0; i < n; i++) hit |= strstr(name, v[i]) != NULL;
-    if (!hit) return 0;
+    int n;
+    if (!filter_regex(f, "name", name)) return 0;
     if (!filter_match(f, "driver", "local")) return 0;
     n = filter_values(f, "dangling", v, 32);
     if (n) {

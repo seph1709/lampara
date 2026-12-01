@@ -114,6 +114,26 @@ phone). Programs outside containers keep +8000 (80 -> 8080).
   succeeds without effect (redis's entrypoint, `setpriv --inh-caps=-all`, stopped on "apply
   capabilities: Operation not permitted"). Checked by `spikes/desktop-tests.sh` (268 checks).
 
+Found running n8n's stack (`get.n8n.io`: six services, ghcr.io and Docker Hub) and fixed:
+- Parallel pulls shared fixed temporary files (manifest, token, a shared layer's blob) and an
+  image pulled twice at once shared its staging directory ("HTTP 0", "cannot store the
+  image"): every pull has its own files, and one pull per image runs at a time.
+- zstd-compressed layers: decompressed with zstd's own decoder (third_party/zstd, BSD).
+- A port published as itself (`-p 5678:5678`): the proxy on every address held the port the
+  container binds on its own address. Both set SO_REUSEPORT; the kernel gives the exact
+  address to the container. Ports are checked against the engine's own listeners and probed
+  without SO_REUSEPORT, so a taken port is still refused.
+- No DNS or internet in containers: a bind to any:0 (musl's resolver, before every query) was
+  moved to the container's loopback address, which reaches nothing outside. Port-0 binds are
+  left alone.
+- Stopping the engine left its containers running (holding addresses and ports): SIGTERM now
+  stops them (their running state kept, for restart policies), and leftovers of an engine that
+  was killed are stopped when it starts.
+- Name filters are regular expressions, as Docker's (`name=^web$`); two creates of one name at
+  once no longer both succeed; `TINI_SUBREAPER` is set (tini is no process 1 here).
+- `sandbox-runner` (n8n's AI sandbox) runs Docker inside Docker, privileged: no Docker daemon
+  can run inside a container here; n8n itself runs and answers on 5678.
+
 Not supported, or different from Docker:
 - No isolation between containers or from the system (no namespaces on Android): a container
   sees the system's processes, and resource limits are accepted and not enforced.

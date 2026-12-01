@@ -61,6 +61,44 @@ static int have_curl(void) {
     return known;
 }
 
+// A temporary file of this call's own: compose pulls several images at once, and fixed names
+// (token.json, manifest.json, a shared layer's blob) were overwritten and removed under each
+// other ("manifest ... not found (HTTP 0)").
+static void tmp_file(char *out, size_t n, const char *what) {
+    char rnd[17];
+    random_hex(rnd, 16);
+    snprintf(out, n, DATA "/tmp/%s-%s", what, rnd);
+}
+
+static pthread_mutex_t pulls_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t pulls_done = PTHREAD_COND_INITIALIZER;
+static char pulling[64][65];
+
+static void pull_begin(const char *id) {
+    pthread_mutex_lock(&pulls_lock);
+    for (;;) {
+        int busy = 0, free_slot = -1;
+        for (int i = 0; i < 64; i++) {
+            if (!strcmp(pulling[i], id)) busy = 1;
+            if (!pulling[i][0] && free_slot < 0) free_slot = i;
+        }
+        if (!busy && free_slot >= 0) {
+            snprintf(pulling[free_slot], 65, "%s", id);
+            break;
+        }
+        pthread_cond_wait(&pulls_done, &pulls_lock);
+    }
+    pthread_mutex_unlock(&pulls_lock);
+}
+
+static void pull_end(const char *id) {
+    pthread_mutex_lock(&pulls_lock);
+    for (int i = 0; i < 64; i++)
+        if (!strcmp(pulling[i], id)) pulling[i][0] = 0;
+    pthread_cond_broadcast(&pulls_done);
+    pthread_mutex_unlock(&pulls_lock);
+}
+
 // ------------------------------------------------------------------ credentials
 
 // The credentials of the request being served (X-Registry-Auth), per thread.
@@ -235,7 +273,8 @@ static void attr(const char *header, const char *name, char *out, size_t n) {
 // An anonymous pull token for the repository, or "" when the registry needs none.
 static void get_token(const struct image_ref *ref, const char *challenge, char *token, size_t n) {
     token[0] = 0;
-    char realm[512] = "", service[256] = "", url[2048], tmp[] = DATA "/tmp/token.json";
+    char realm[512] = "", service[256] = "", url[2048], tmp[300];
+    tmp_file(tmp, sizeof tmp, "token");
     if (!strcmp(ref->registry, "registry-1.docker.io")) {
         snprintf(realm, sizeof realm, "https://auth.docker.io/token");
         snprintf(service, sizeof service, "registry.docker.io");
@@ -309,11 +348,19 @@ static int get_blob(const struct image_ref *ref, const char *token, const char *
 // Unpacks one layer into `root`, applying whiteouts: ".wh.NAME" deletes NAME from the layers
 // below; ".wh..wh..opq" empties its directory first.
 int unpack_layer(const char *blob, const char *root, const char *media, char *err, size_t errn) {
-    const char *z = strstr(media, "gzip") ? "-z" : NULL;
     if (strstr(media, "zstd")) {
-        snprintf(err, errn, "zstd-compressed layers are not supported yet");
-        return -1;
+        // Decompressed first, then unpacked as a plain tar (whiteouts and all).
+        char plain[700];
+        snprintf(plain, sizeof plain, "%s.tar", blob);
+        if (unzstd_file(blob, plain, err, errn) != 0) {
+            unlink(plain);
+            return -1;
+        }
+        int rc = unpack_layer(plain, root, "tar", err, errn);
+        unlink(plain);
+        return rc;
     }
+    const char *z = strstr(media, "gzip") ? "-z" : NULL;
     struct buf list = {0};
     const char *ls[] = {BUSYBOX, "tar", z ? "-tzf" : "-tf", blob, NULL};
     if (run_capture(ls, &list) != 0) {
@@ -361,7 +408,8 @@ int unpack_layer(const char *blob, const char *root, const char *media, char *er
 
 int pull(const struct image_ref *ref, void (*progress)(void *, const char *), void *ctx, char *err, size_t errn) {
     mkdirs(DATA "/tmp");
-    char token[8192], challenge[1024] = "", url[2048], mpath[] = DATA "/tmp/manifest.json";
+    char token[8192], challenge[1024] = "", url[2048], mpath[300];
+    tmp_file(mpath, sizeof mpath, "manifest");
     const char *what = ref->tag[0] ? ref->tag : ref->digest;
     char msg[800];
     snprintf(msg, sizeof msg, "Pulling from %s", ref->repo);
@@ -374,11 +422,14 @@ int pull(const struct image_ref *ref, void (*progress)(void *, const char *), vo
         code = fetch(url, token, MANIFEST_TYPES, mpath, NULL, 0);
     }
     if (code != 200) {
-        snprintf(err, errn, code == 404 || code == 401 ? "pull access denied for %s, repository does not exist or may require 'docker login'"
-                                                       : "manifest for %s not found (HTTP %d)", ref->display, code);
+        unlink(mpath);
+        if (code == 0) snprintf(err, errn, "cannot reach the registry for %s (no answer: check the network)", ref->display);
+        else snprintf(err, errn, code == 404 || code == 401 ? "pull access denied for %s, repository does not exist or may require 'docker login'"
+                                                             : "manifest for %s not found (HTTP %d)", ref->display, code);
         return -1;
     }
     char *text = read_all(mpath, NULL);
+    unlink(mpath);
     struct json *m = json_parse(text);
     free(text);
     if (!m) {
@@ -407,10 +458,12 @@ int pull(const struct image_ref *ref, void (*progress)(void *, const char *), vo
         json_free(m);
         snprintf(url, sizeof url, "https://%s/v2/%s/manifests/%s", ref->registry, ref->repo, digest);
         if (fetch(url, token, MANIFEST_TYPES, mpath, NULL, 0) != 200) {
+            unlink(mpath);
             snprintf(err, errn, "manifest %s could not be fetched", digest);
             return -1;
         }
         text = read_all(mpath, NULL);
+        unlink(mpath);
         m = json_parse(text);
         free(text);
     }
@@ -436,6 +489,18 @@ int pull(const struct image_ref *ref, void (*progress)(void *, const char *), vo
         say(progress, ctx, NULL, msg);
         return 0;
     }
+    // One pull of an image at a time: compose pulls services that share an image together,
+    // and a pull a client left keeps going when it asks again. Both used the same staging
+    // directory and removed each other's files (curl: "write error", "cannot store").
+    pull_begin(id);
+    if (file_exists(cpath)) {  // the other pull stored it meanwhile
+        pull_end(id);
+        json_free(m);
+        image_tag(ref->display, id);
+        snprintf(msg, sizeof msg, "Status: Downloaded newer image for %s", ref->display);
+        say(progress, ctx, NULL, msg);
+        return 0;
+    }
     char work[400];
     snprintf(work, sizeof work, "%s.partial", dir);
     remove_tree(work);
@@ -447,6 +512,7 @@ int pull(const struct image_ref *ref, void (*progress)(void *, const char *), vo
     if (get_blob(ref, token, cfg_digest, wcfg, err, errn) != 0) {
         json_free(m);
         remove_tree(work);
+        pull_end(id);
         return -1;
     }
     double total = 0;
@@ -459,12 +525,15 @@ int pull(const struct image_ref *ref, void (*progress)(void *, const char *), vo
         snprintf(shortid, sizeof shortid, "%.12s", d + 7);
         say(progress, ctx, shortid, "Pulling fs layer");
         char blob[600];
-        snprintf(blob, sizeof blob, DATA "/tmp/%s", d + 7);
+        char rnd[17];
+        random_hex(rnd, 16);
+        snprintf(blob, sizeof blob, DATA "/tmp/%s-%s", d + 7, rnd);
         say(progress, ctx, shortid, "Downloading");
         if (get_blob(ref, token, d, blob, err, errn) != 0) {
             unlink(blob);
             json_free(m);
             remove_tree(work);
+            pull_end(id);
             return -1;
         }
         say(progress, ctx, shortid, "Verifying Checksum");
@@ -475,6 +544,7 @@ int pull(const struct image_ref *ref, void (*progress)(void *, const char *), vo
         if (rc != 0) {
             json_free(m);
             remove_tree(work);
+            pull_end(id);
             return -1;
         }
         say(progress, ctx, shortid, "Pull complete");
@@ -489,6 +559,7 @@ int pull(const struct image_ref *ref, void (*progress)(void *, const char *), vo
     if (rename(work, dir) != 0) {
         snprintf(err, errn, "cannot store the image");
         remove_tree(work);
+        pull_end(id);
         return -1;
     }
     image_tag(ref->display, id);
@@ -496,6 +567,7 @@ int pull(const struct image_ref *ref, void (*progress)(void *, const char *), vo
     say(progress, ctx, NULL, msg);
     snprintf(msg, sizeof msg, "Status: Downloaded newer image for %s", ref->display);
     say(progress, ctx, NULL, msg);
+    pull_end(id);
     return 0;
 }
 
@@ -512,7 +584,8 @@ int registry_login(const char *user, const char *pass, const char *server, char 
         const char *s = strstr(server, "://") ? strstr(server, "://") + 3 : server;
         snprintf(host, sizeof host, "%.*s", (int)strcspn(s, "/"), s);
     }
-    char url[1024], challenge[1024] = "", tmp[] = DATA "/tmp/login.json";
+    char url[1024], challenge[1024] = "", tmp[300];
+    tmp_file(tmp, sizeof tmp, "login");
     mkdirs(DATA "/tmp");
     int code;
     if (!strcmp(host, "registry-1.docker.io")) {
@@ -542,7 +615,8 @@ int registry_login(const char *user, const char *pass, const char *server, char 
 
 // GET /images/search: Docker Hub's search, as Docker's results.
 int registry_search(const char *term, int limit, struct buf *out, char *err, size_t errn) {
-    char url[1200], enc[600], tmp[] = DATA "/tmp/search.json";
+    char url[1200], enc[600], tmp[300];
+    tmp_file(tmp, sizeof tmp, "search");
     size_t k = 0;
     for (const char *p = term; *p && k + 4 < sizeof enc; p++) {
         if (isalnum((unsigned char)*p) || strchr("-_.~", *p)) enc[k++] = *p;

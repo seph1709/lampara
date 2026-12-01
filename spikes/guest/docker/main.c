@@ -19,12 +19,37 @@ static void *connection(void *arg) {
     return NULL;
 }
 
+static void *stop_waiter(void *arg) {
+    (void)arg;
+    sigset_t stop;
+    sigemptyset(&stop);
+    sigaddset(&stop, SIGTERM);
+    sigaddset(&stop, SIGINT);
+    sigaddset(&stop, SIGHUP);
+    int sig = 0;
+    sigwait(&stop, &sig);
+    log_engine("signal %d: stopping", sig);
+    containers_shutdown();
+    unlink(SOCKET_PATH);
+    _exit(0);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && (!strcmp(argv[1], "--version") || !strcmp(argv[1], "-v"))) {
         printf("Docker version " ENGINE_VERSION " (Lampara engine, API " API_VERSION ")\n");
         return 0;
     }
     signal(SIGPIPE, SIG_IGN);
+    // SIGTERM, SIGINT, SIGHUP: handled by one thread (stopping the containers first); every
+    // other thread, and so every container (launch() clears its mask), inherits them blocked.
+    sigset_t stop;
+    sigemptyset(&stop);
+    sigaddset(&stop, SIGTERM);
+    sigaddset(&stop, SIGINT);
+    sigaddset(&stop, SIGHUP);
+    pthread_sigmask(SIG_BLOCK, &stop, NULL);
+    pthread_t waiter;
+    pthread_create(&waiter, NULL, stop_waiter, NULL);
     mkdirs(DATA "/images");
     mkdirs(DATA "/containers");
     mkdirs(DATA "/tmp");
