@@ -24,6 +24,10 @@ for abi in "${!TARGET[@]}"; do
   cc="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/${t}29-clang"
   # The console's pseudo-terminal (JNI; src/main/cpp/pty.c).
   "$cc" -shared -fPIC -O2 -Wall -Werror -o "$MAIN/jniLibs/$abi/liblampara_pty.so" "$HARNESS/app/src/main/cpp/pty.c"
+  # The display server (Wayland compositor) for the desktop screen (src/main/cpp/display).
+  D="$HARNESS/app/src/main/cpp/display"
+  "$cc" -shared -fPIC -O2 -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Werror -o "$MAIN/jniLibs/$abi/liblampara_display.so" \
+    "$D/display.c" "$D/display_jni.c" -I"$D" -landroid -lm
   # One multi-call binary (spikes/regress/lampara_tests.c): each test's main renamed, linked
   # with one C library instead of nine.
   objs=()
@@ -34,6 +38,12 @@ for abi in "${!TARGET[@]}"; do
     rm -f "$MAIN/assets/guest/$abi/$prog"
   done
   "$cc" -O2 -static -s -o "$MAIN/assets/guest/$abi/lampara-tests" "$ROOT/spikes/regress/lampara_tests.c" "${objs[@]}"
+  # systemctl, journalctl and service for systems without a running systemd (spikes/guest).
+  "$cc" -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-format-truncation -static -s \
+    -o "$MAIN/assets/guest/$abi/lampara-svc" "$ROOT/spikes/guest/lampara_svc.c"
+  # The Docker engine (spikes/guest/docker, ADR-0023).
+  "$cc" -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-format-truncation -static -s \
+    -o "$MAIN/assets/guest/$abi/lampara-docker" "$ROOT"/spikes/guest/docker/*.c
   rm -rf "$tmp"
 done
 

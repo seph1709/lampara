@@ -59,5 +59,13 @@
                 <action android:name="android.intent.action.MAIN" />
             </intent-filter>
         </activity>
-    </application>
+        <!-- The Linux desktop, full screen and landscape (Display, DisplayActivity). -->
+        <activity
+            android:name=".DisplayActivity"
+            android:exported="false"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|density|uiMode"
+            android:windowSoftInputMode="adjustNothing"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen" />
+</application>
 </manifest>

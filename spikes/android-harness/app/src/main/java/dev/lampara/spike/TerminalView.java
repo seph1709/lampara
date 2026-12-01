@@ -89,7 +89,6 @@ final class TerminalView extends View {
     private float dragOffsetY;
     private float dragX, dragY;
     private final Drawable handleLeft, handleRight;
-    private static final int SELECTION = Color.argb(110, 52, 98, 214); // Theme.CODE_SYSTEM, see-through
 
     // Modifiers armed from the extra-keys row, applied to the next key.
     private boolean ctrlArmed, altArmed;
@@ -301,13 +300,7 @@ final class TerminalView extends View {
     private static final int[] PALETTE = new int[256];
 
     static {
-        int[] base = {
-            Color.rgb(28, 28, 28), Theme.CODE_FAILED, Color.rgb(95, 184, 106), Theme.CODE_RUNNING,
-            Color.rgb(79, 127, 232), Color.rgb(184, 102, 201), Color.rgb(63, 184, 194), Theme.OUTPUT,
-            Color.rgb(110, 110, 110), Color.rgb(255, 106, 92), Color.rgb(138, 216, 142), Color.rgb(245, 217, 90),
-            Color.rgb(127, 162, 245), Color.rgb(215, 154, 229), Color.rgb(119, 217, 224), Theme.INK,
-        };
-        System.arraycopy(base, 0, PALETTE, 0, 16);
+        // 0-15 come from the theme (Theme.ANSI, light or dark); the cube and greys are fixed.
         int[] steps = {0, 95, 135, 175, 215, 255};
         for (int i = 0; i < 216; i++) PALETTE[16 + i] = Color.rgb(steps[i / 36], steps[(i / 6) % 6], steps[i % 6]);
         for (int i = 0; i < 24; i++) { int v = 8 + i * 10; PALETTE[232 + i] = Color.rgb(v, v, v); }
@@ -317,7 +310,8 @@ final class TerminalView extends View {
         if (c == TerminalEmulator.DEFAULT) return fg ? Theme.OUTPUT : Theme.GROUND;
         if ((c & TerminalEmulator.RGB) != 0) return 0xff000000 | (c & 0xffffff);
         if (bold && fg && c < 8) c += 8; // bold shows the bright colour, as xterm does
-        return PALETTE[c & 0xff];
+        c &= 0xff;
+        return c < 16 ? Theme.ANSI[c] : PALETTE[c];
     }
 
     @Override
@@ -337,7 +331,7 @@ final class TerminalView extends View {
                 long abs = t.scrolledTotal() + r - back;
                 if (abs >= selL0 && abs <= selL1) {
                     int c0 = abs == selL0 ? selC0 : 0, c1 = abs == selL1 ? selC1 : cols - 1;
-                    paint.setColor(SELECTION);
+                    paint.setColor(Theme.SELECTION);
                     canvas.drawRect(left + c0 * cellW, y, left + (c1 + 1) * cellW, y + cellH, paint);
                 }
             }

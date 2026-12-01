@@ -101,6 +101,11 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
 
     @Override
     protected void onCreate(Bundle state) {
+        // The theme before anything is drawn: the window's own (its background, Android's
+        // widgets) and Lampara's colours.
+        boolean dark = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(KEY_DARK, false);
+        Theme.apply(!dark);
+        setTheme(dark ? android.R.style.Theme_DeviceDefault_NoActionBar : android.R.style.Theme_DeviceDefault_Light_NoActionBar);
         super.onCreate(state);
         installCrashReporter();
         buildUi();
@@ -168,6 +173,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
 
     /** Exit (menu): ends every session and the background service, and closes the app. */
     private void exitApp() {
+        if (displayLoaded) Display.close();
         for (Tab t : tabs) t.session.close();
         tabs.clear();
         current = null;
@@ -535,8 +541,8 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
     // keyboard; everything else in one menu) in Lampara's own look: see Theme and DESIGN.md.
 
     private void buildUi() {
-        getWindow().setStatusBarColor(Theme.GROUND);
-        getWindow().setNavigationBarColor(Theme.GROUND);
+        getWindow().setStatusBarColor(Theme.SURFACE);
+        getWindow().setNavigationBarColor(Theme.SURFACE);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -581,6 +587,16 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         root.addView(keysRow, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         setContentView(root);
+        // Dark icons on the light theme's bars (the window's controller exists once it has content).
+        if (Build.VERSION.SDK_INT >= 30) {
+            int both = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                    | android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+            getWindow().getInsetsController().setSystemBarsAppearance(Theme.light ? both : 0, both);
+        } else {
+            @SuppressWarnings("deprecation")
+            int flags = Theme.light ? View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR : 0;
+            getWindow().getDecorView().setSystemUiVisibility(flags);
+        }
         term.requestFocus();
     }
 
@@ -592,7 +608,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         TextView mark = new TextView(this);
         mark.setText("Lampara");
         mark.setTextColor(Theme.INK);
-        Theme.caps(mark, this, 13);
+        Theme.ui(mark, 15, true);
         mark.setOnClickListener(v -> tapTitle());
         bar.addView(mark);
         status = new TextView(this);
@@ -661,14 +677,14 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
     void showMenu(View anchor) {
         int n = tabs.size();
         Sheet m = new Sheet(this, null)
+                .anchor(anchor)
                 .section("Session")
                 .row("New session", "Another shell in " + distro.name, this::newTab);
         if (n > 1) m.row("Sessions", n + " open", this::showTabs);
-        m.row("Paste", null, this::pasteClipboard)
-                .row("Clear screen", null, this::clear)
-                .row("Restart shell", "Ends what runs in this session", this::restartShell)
+        m.row("Restart shell", "Ends what runs in this session", this::restartShell)
                 .section("Linux")
                 .row("Distributions", distro.name + (sizeText(distro).isEmpty() ? "" : " \u00b7 " + sizeText(distro)), () -> showDistros(false))
+                .row("Desktop", "XFCE, full screen", this::openDesktop)
                 .row("Update packages", distro.update.split(" ")[0] + " update and upgrade", () -> runCommand(distro.update))
                 .row("Phone storage", storageAllowed() ? "~/storage \u00b7 allowed" : "Let Linux use your files", this::showStorage)
                 .section("App")
@@ -686,8 +702,8 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
      * The keys a phone keyboard lacks, in two fixed rows (nothing scrolled out of sight), laid
      * out as Termux users know them: the arrows as a cross, up above down.
      *
-     *   ESC   /    -    HOME  UP   END   PGUP
-     *   TAB  CTRL ALT   LEFT DOWN RIGHT  PGDN
+     *   Esc   /    -    Home  Up   End   PgUp
+     *   Tab  Ctrl  Alt  Left Down Right  PgDn
      *
      * Movement keys repeat while held; every key ticks like the phone's keyboard; CTRL and ALT
      * stay armed (filled) for the next key.
@@ -698,22 +714,22 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         rows.setBackgroundColor(Theme.SURFACE);
         rows.setPadding(dp(4), dp(2), dp(4), dp(2));
         LinearLayout top = keyRow(), bottom = keyRow();
-        top.addView(textKey("ESC", "Escape", () -> term.pressKey(KeyEvent.KEYCODE_ESCAPE), false));
+        top.addView(textKey("Esc", "Escape", () -> term.pressKey(KeyEvent.KEYCODE_ESCAPE), false));
         top.addView(textKey("/", "Slash", () -> term.typeText("/"), false));
         top.addView(textKey("-", "Dash", () -> term.typeText("-"), false));
-        top.addView(textKey("HOME", "Home", () -> term.pressKey(KeyEvent.KEYCODE_MOVE_HOME), false));
+        top.addView(textKey("Home", "Home", () -> term.pressKey(KeyEvent.KEYCODE_MOVE_HOME), false));
         top.addView(drawnKey(Icons.Kind.UP, "Up", () -> term.pressKey(KeyEvent.KEYCODE_DPAD_UP)));
-        top.addView(textKey("END", "End", () -> term.pressKey(KeyEvent.KEYCODE_MOVE_END), false));
-        top.addView(textKey("PGUP", "Page up", () -> term.pressKey(KeyEvent.KEYCODE_PAGE_UP), true));
-        bottom.addView(textKey("TAB", "Tab", () -> term.pressKey(KeyEvent.KEYCODE_TAB), false));
-        ctrlKey = textKey("CTRL", "Control", () -> { term.armCtrl(); onModifiersUsed(); }, false);
+        top.addView(textKey("End", "End", () -> term.pressKey(KeyEvent.KEYCODE_MOVE_END), false));
+        top.addView(textKey("PgUp", "Page up", () -> term.pressKey(KeyEvent.KEYCODE_PAGE_UP), true));
+        bottom.addView(textKey("Tab", "Tab", () -> term.pressKey(KeyEvent.KEYCODE_TAB), false));
+        ctrlKey = textKey("Ctrl", "Control", () -> { term.armCtrl(); onModifiersUsed(); }, false);
         bottom.addView(ctrlKey);
-        altKey = textKey("ALT", "Alt", () -> { term.armAlt(); onModifiersUsed(); }, false);
+        altKey = textKey("Alt", "Alt", () -> { term.armAlt(); onModifiersUsed(); }, false);
         bottom.addView(altKey);
         bottom.addView(drawnKey(Icons.Kind.LEFT, "Left", () -> term.pressKey(KeyEvent.KEYCODE_DPAD_LEFT)));
         bottom.addView(drawnKey(Icons.Kind.DOWN, "Down", () -> term.pressKey(KeyEvent.KEYCODE_DPAD_DOWN)));
         bottom.addView(drawnKey(Icons.Kind.RIGHT, "Right", () -> term.pressKey(KeyEvent.KEYCODE_DPAD_RIGHT)));
-        bottom.addView(textKey("PGDN", "Page down", () -> term.pressKey(KeyEvent.KEYCODE_PAGE_DOWN), true));
+        bottom.addView(textKey("PgDn", "Page down", () -> term.pressKey(KeyEvent.KEYCODE_PAGE_DOWN), true));
         rows.addView(top, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(KEY_ROW_DP)));
         rows.addView(bottom, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(KEY_ROW_DP)));
         return rows;
@@ -776,8 +792,8 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
     }
 
     /**
-     * Armed modifiers: filled in the running colour, not just recoloured (colour alone is not
-     * a signal everyone sees), and announced as on.
+     * Armed modifiers: filled in the accent, not just recoloured (colour alone is not a signal
+     * everyone sees), and announced as on.
      */
     @Override
     public void onModifiersUsed() {
@@ -788,11 +804,11 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
 
     private void showArmed(TextView key, boolean on, String name) {
         key.setSelected(on);
-        key.setTextColor(on ? Theme.GROUND : Theme.INK);
+        key.setTextColor(on ? Theme.ON_ACCENT : Theme.INK);
         key.setContentDescription(on ? name + ", on" : name);
         GradientDrawable fill = new GradientDrawable();
         fill.setCornerRadius(dp(6));
-        fill.setColor(on ? Theme.CODE_RUNNING : 0);
+        fill.setColor(on ? Theme.ACCENT_FILL : 0);
         android.graphics.drawable.InsetDrawable inset = new android.graphics.drawable.InsetDrawable(fill, dp(3), dp(6), dp(3), dp(6));
         key.setBackground(new RippleDrawable(ColorStateList.valueOf(Theme.PRESS), inset, new ColorDrawable(0xffffffff)));
     }
@@ -801,14 +817,8 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         TextView key = new TextView(this);
         key.setText(label);
         key.setTextColor(Theme.INK);
-        if (label.length() > 1) {
-            Theme.caps(key, this, 11); // named keys in the brand caps; symbols in mono
-            // Tighter than the wordmark's tracking: four-letter keys (HOME, PGUP) fit their cell.
-            key.setLetterSpacing(0.08f);
-        } else {
-            key.setTypeface(Theme.MONO);
-            key.setTextSize(18); // a lone "-" or "/" at text size is a speck
-        }
+        key.setTypeface(Theme.MONO); // keys as a terminal names them, in its own face
+        key.setTextSize(label.length() > 1 ? 13 : 17); // a lone "-" or "/" at text size is a speck
         key.setGravity(Gravity.CENTER);
         key.setSingleLine(true);
         key.setBackground(ripple());
@@ -987,16 +997,61 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
             ensureHostname(root);
             String loader = loader().getAbsolutePath();
             boolean bash = new File(root, "usr/bin/bash").exists() || new File(root, "bin/bash").exists();
+            if (!bash && !new File(root, "bin/sh").exists() && !new File(root, "usr/bin/sh").exists()) {
+                system(distro.name + " is not completely installed. Open the menu, choose Distributions, and install it again.");
+                return;
+            }
             String[] argv = bash
                     ? new String[] {loader, "--root", root.getAbsolutePath(), "/bin/bash", "--rcfile", "/.lampara/bashrc", "-i"}
                     : new String[] {loader, "--root", root.getAbsolutePath(), "/bin/sh", "-l"};
             String[] env = linuxEnv(root);
             session.start(loader, argv, env, new File(root, "root").getAbsolutePath());
             keepRunning(true);
+            bootServices(root, loader, env);
             showStatus();
         } catch (Throwable e) { // UnsatisfiedLinkError too: the terminal library is missing
             system("Cannot start the terminal: " + e);
         }
+    }
+
+    /** Where starting the enabled services reports: /var/log/lampara/boot.log in the system. */
+    private static File bootLog(File root) {
+        File dir = new File(root, "var/log/lampara");
+        if (!dir.isDirectory() && !dir.mkdirs()) return new File(root, "tmp/lampara-boot.log");
+        return new File(dir, "boot.log");
+    }
+
+    /** Systems whose enabled services were started in this process. */
+    private static final java.util.Set<String> booted = new java.util.HashSet<>();
+
+    /**
+     * Services the user enabled (`systemctl enable`) start when their system first opens in
+     * this process, as at a boot; once, in the background.
+     */
+    private void bootServices(File root, String loader, String[] env) {
+        // Enabled services, and Docker's engine once its client is installed (lampara-svc).
+        if (!new File(root, "etc/lampara/enabled").isFile() && !new File(root, "usr/bin/docker").exists()) return;
+        synchronized (booted) {
+            if (!booted.add(root.getAbsolutePath())) return;
+        }
+        new Thread(() -> {
+            try {
+                ProcessBuilder pb = new ProcessBuilder(loader, "--root", root.getAbsolutePath(),
+                        "/.lampara/lampara-svc", "--lampara-boot")
+                        .directory(root)
+                        .redirectErrorStream(true)
+                        .redirectOutput(bootLog(root));
+                java.util.Map<String, String> e = pb.environment();
+                e.clear();
+                for (String kv : env) {
+                    int eq = kv.indexOf('=');
+                    e.put(kv.substring(0, eq), kv.substring(eq + 1));
+                }
+                pb.start().waitFor();
+            } catch (Exception ignored) {
+                // a service that does not start says so in its journal
+            }
+        }, "boot-services").start();
     }
 
     /**
@@ -1029,7 +1084,8 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
                 // Ubuntu's ~/.profile does: user installers (pipx, uv, Claude Code) put
                 // programs there, and they should work without editing PATH.
                 // /.lampara/bin last: lampara-open and a fallback xdg-open, after the distro's own.
-                "PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/.lampara/bin",
+                // /.lampara/override first: systemctl, journalctl and service (lampara-svc).
+                "PATH=/.lampara/override:/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/.lampara/bin",
                 "BROWSER=/.lampara/bin/lampara-open", "LAMPARA_TOKEN=" + openToken,
                 "HOME=/root", "USER=root", "LOGNAME=root", "SHELL=/bin/bash",
                 "TERM=xterm-256color", "COLORTERM=truecolor", "LANG=C.UTF-8",
@@ -1037,6 +1093,20 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
                 // Root here is the app's user to the kernel: no raw sockets. nmap then picks
                 // the scans that work (TCP connect) instead of quitting on a SYN scan.
                 "NMAP_UNPRIVILEGED=1",
+                // Image decoding without bubblewrap (glycin, GTK's image loader on newer
+                // systems such as Kali): Android gives apps no namespaces, and bwrap's own
+                // mounts would bypass the runtime's paths anyway. Every icon failed to load and
+                // XFCE's panel and desktop died on it (a black desktop).
+                "GLYCIN_DISABLE_SANDBOX=i-know-the-risks", // the value glycin requires
+                // No systemd runs here, as in a chroot: its tools (systemctl, udevadm, tmpfiles,
+                // run by package hooks) then skip what needs a running systemd. Their own check
+                // reads /proc/1/root, which Android keeps from apps ("Failed to check for
+                // chroot() environment: Permission denied" in every Arch hook).
+                "SYSTEMD_IN_CHROOT=1",
+                // `docker build` and compose's builds through the engine's own builder
+                // (lampara-docker, ADR-0023): BuildKit needs mounts and namespaces, which
+                // Android refuses; buildx would start a BuildKit container that cannot run.
+                "DOCKER_BUILDKIT=0",
             };
     }
 
@@ -1099,11 +1169,15 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
     /**
      * Downloads, verifies, unpacks and sets up `d`, then switches to it. The image is checked
      * before anything is unpacked: against the SHA-256 its project lists over HTTPS, or its
-     * OpenPGP signature by the project's key built into the app (Arch Linux ARM).
+     * OpenPGP signature by a project key built into the app. Manjaro ARM publishes neither: its
+     * image is trusted as its GitHub release serves it over HTTPS, and the log says so.
      */
     private void install(Distro d) {
         String arch = Distro.deviceArch(Build.SUPPORTED_ABIS[0]);
         File root = rootfs(d);
+        // Built beside the installed one and swapped in only when complete: a failed install
+        // never leaves a broken system behind, nor takes away the one in use.
+        File stage = new File(root.getParentFile(), root.getName() + ".installing");
         File archive = new File(getCacheDir(), d.id + "-rootfs.tar");
         try {
             system("Installing " + d.name + " (" + arch + ")");
@@ -1114,51 +1188,57 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
             if (image.signature != null) {
                 signed = image.signature.start(d.signer);
                 append("Signed by: " + d.signer.fingerprint + "\n");
-            } else {
+            } else if (image.sha256 != null) {
                 append("SHA-256 (published): " + image.sha256 + "\n");
+            } else {
+                append("No checksum published: trusted as served over HTTPS by " + new URL(image.url).getHost() + "\n");
             }
             String got = download(image.url, archive, signed);
-            if (signed != null ? !image.signature.finish(signed, d.signer) : !got.equals(image.sha256)) {
+            if (signed != null ? !image.signature.finish(signed, d.signer) : image.sha256 != null && !got.equals(image.sha256)) {
                 archive.delete();
                 throw new IOException(signed != null ? "the signature does not match: not the genuine image" : "checksum mismatch: got " + got);
             }
-            append(signed != null ? "Signature verified.\n" : "Checksum verified.\n");
+            if (signed != null || image.sha256 != null) append(signed != null ? "Signature verified.\n" : "Checksum verified.\n");
             progress(-1f); // unpacking and setup: length unknown
 
             setStatus("Unpacking…");
-            deleteTree(root.toPath());
-            if (!root.mkdirs()) throw new IOException("cannot create " + root);
+            deleteTree(stage.toPath());
+            if (!stage.mkdirs()) throw new IOException("cannot create " + stage);
             // tar runs inside the new rootfs under the runtime, so what Android refuses to apps
             // (hard links, ownership) gets the runtime's answers (ADR-0009). The archive comes
             // in on stdin, since the guest only sees paths inside the rootfs.
-            File tools = new File(root, ".lampara");
+            File tools = new File(stage, ".lampara");
             if (!tools.mkdirs()) throw new IOException("cannot create " + tools);
             copyAsset("guest/" + Build.SUPPORTED_ABIS[0] + "/busybox", new File(tools, "busybox"));
             new File(tools, "busybox").setExecutable(true, false);
             long t0 = System.nanoTime();
-            Process tar = new ProcessBuilder(loader().getAbsolutePath(), "--root", root.getAbsolutePath(),
-                    "/.lampara/busybox", "tar", "-x" + d.compression + "o", "-f", "-", "-C", "/")
-                    .directory(root)
-                    .redirectErrorStream(true)
-                    .redirectInput(ProcessBuilder.Redirect.from(archive))
-                    .start();
-            String tarOut = new String(readAll(tar.getInputStream()), StandardCharsets.UTF_8);
-            // Device nodes cannot be made by an app, and are not needed: /dev is the phone's.
-            tarOut = tarOut.replaceAll("(?m)^tar: can't create node [^\n]*\n?", "");
+            // gzip is inflated by the app (TarStream); xz by busybox, which the app cannot.
+            String tarOut = untar(stage, new java.io.FileInputStream(archive), archive.length(),
+                    image.name.endsWith(".xz") ? "J" : null, "Unpacking");
             if (!tarOut.isEmpty()) append(tarOut);
-            int code = tar.waitFor();
-            if (code != 0 && !tarOut.isEmpty()) throw new IOException("tar exited with " + code);
             append("Unpacked in " + (System.nanoTime() - t0) / 1_000_000 + " ms.\n");
             archive.delete();
-            if (d.wrapper != null) liftWrapper(root, d.wrapper.replace("{arch}", arch));
+            if (d.wrapper != null) liftWrapper(stage, d.wrapper.replace("{arch}", arch));
 
-            setup(d, root);
+            setup(d, stage);
             if (d.firstRun != null) {
                 setStatus("Setting up " + d.name + "…");
-                int rc = runInside(root, d.firstRun);
+                int rc = runInside(stage, d.firstRun);
                 if (rc != 0) throw new IOException("setup exited with " + rc);
             }
-            write(new File(root, MARKER), image.name + "\n");
+            write(new File(stage, MARKER), image.name + "\n");
+            // The swap: the old tree out of the way, the new one in its place, the old one gone.
+            File old = new File(root.getParentFile(), root.getName() + ".old");
+            deleteTree(old.toPath());
+            if (root.exists()) Files.move(root.toPath(), old.toPath());
+            Files.move(stage.toPath(), root.toPath());
+            new Thread(() -> {
+                try {
+                    deleteTree(old.toPath());
+                } catch (IOException ignored) {
+                    // cleared before the next install
+                }
+            }, "remove-old").start();
             getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(DISTRO_KEY, d.id).apply();
             progress(Float.NaN);
             system(d.name + " is installed. Type a command below, or open the menu for shortcuts.");
@@ -1168,6 +1248,11 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
             });
         } catch (Throwable e) {
             archive.delete();
+            try {
+                deleteTree(stage.toPath()); // what is installed stays as it was
+            } catch (IOException ignored) {
+                // cleared by the next install
+            }
             progress(Float.NaN);
             system("Install failed. Open the menu and choose Distributions to try again.");
             append(e + "\n");
@@ -1192,6 +1277,49 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         }
     };
 
+    /**
+     * Unpacks a tar stream into `root` with busybox tar running under the runtime (so what
+     * Android refuses to apps, hard links and ownership, gets the runtime's answers, ADR-0009).
+     * The app feeds it from its own thread: gzip inflated here (TarStream: native zlib, on a
+     * second core) unless busybox must decompress (`flag` "J", xz). The
+     * status line shows the percentage of `total` read. Returns tar's messages, less those for
+     * device nodes (an app cannot make them, and /dev is the phone's); throws if tar failed.
+     */
+    private String untar(File root, InputStream source, long total, String flag, String label)
+            throws IOException, InterruptedException {
+        Process tar = new ProcessBuilder(loader().getAbsolutePath(), "--root", root.getAbsolutePath(),
+                "/.lampara/busybox", "tar", "-x" + (flag == null ? "" : flag) + "o", "-f", "-", "-C", "/")
+                .directory(root)
+                .redirectErrorStream(true)
+                .start();
+        IOException[] failed = {null};
+        Thread feed = new Thread(() -> {
+            try (InputStream counted = TarStream.counting(source, total, p -> {
+                    progress(p / 100f);
+                    setStatus(label + "\u2026 " + p + "%");
+                });
+                 OutputStream out = new java.io.BufferedOutputStream(tar.getOutputStream(), 1 << 16)) {
+                InputStream in = flag != null ? counted : TarStream.gunzipIfNeeded(counted);
+                byte[] buf = new byte[1 << 16];
+                int n;
+                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            } catch (IOException e) {
+                failed[0] = e; // a broken archive, or tar stopped reading: tar's code says which
+            }
+        }, "untar-feed");
+        if (total <= 0) setStatus(label + "\u2026");
+        feed.start();
+        String out = new String(readAll(tar.getInputStream()), StandardCharsets.UTF_8)
+                .replaceAll("(?m)^tar: can't create node [^\n]*\n?", "");
+        feed.join();
+        int code = tar.waitFor();
+        progress(-1f); // what follows (setup) has no length
+        // busybox exits 1 when only device nodes failed (dropped above): no other message, no failure.
+        if (code != 0 && !out.isEmpty()) throw new IOException("tar exited with " + code + ": " + out.trim());
+        if (failed[0] != null) throw new IOException("the archive is damaged: " + failed[0].getMessage());
+        return out;
+    }
+
     /** Moves everything out of the folder an archive wraps its root in (Kali: kali-arm64/). */
     private static void liftWrapper(File root, String wrapper) throws IOException {
         File w = new File(root, wrapper);
@@ -1209,11 +1337,20 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
 
     /** What every distribution needs here, and the few things particular to one. */
     private void setup(Distro d, File root) throws IOException {
+        ownerAccess(new File(root, "etc"));
         layout(root);
         configureNetwork(root);
         // A machine ID (D-Bus, systemd tools: "uninitialized /etc/ detected"), as first boot makes.
+        // Container images ship it empty or as the word "uninitialized" (linuxcontainers.org):
+        // anything but 32 hex digits is replaced.
         File id = new File(root, "etc/machine-id");
-        if (!id.exists() || id.length() == 0) {
+        String idText = "";
+        try {
+            if (Files.isRegularFile(id.toPath())) idText = new String(Files.readAllBytes(id.toPath()), StandardCharsets.UTF_8).trim();
+        } catch (IOException ignored) {
+            // unreadable: replaced below
+        }
+        if (!idText.matches("[0-9a-f]{32}")) {
             byte[] r = new byte[16];
             new java.security.SecureRandom().nextBytes(r);
             StringBuilder hex = new StringBuilder();
@@ -1232,10 +1369,10 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
             File tz = new File(root, "etc/timezone");
             if (!tz.exists()) write(tz, zone + "\n");
         }
-        if (d == Distro.ARCH) {
-            // pacman downloads in a sandbox that needs Landlock, which Android gives apps no
-            // access to: its documented switch for kernels and containers without it.
-            File conf = new File(root, "etc/pacman.conf");
+        File conf = new File(root, "etc/pacman.conf");
+        if (conf.isFile()) {
+            // pacman (Arch, BlackArch, Manjaro) downloads in a sandbox that needs Landlock, which
+            // Android gives apps no access to: its documented switch for systems without it.
             String text = new String(Files.readAllBytes(conf.toPath()), StandardCharsets.UTF_8);
             if (!text.contains("\nDisableSandbox")) {
                 write(conf, text.replaceFirst("(?m)^\\[options\\]$", "[options]\n# Lampara: Android gives apps no Landlock, which the download sandbox needs\nDisableSandbox"));
@@ -1249,6 +1386,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
      * own, since Android has none. Also mends installs from before (stray files in dev).
      */
     static void layout(File root) throws IOException {
+        ownerAccess(root);
         for (String t : new String[] {"dev", "proc", "sys", "storage", "sdcard"}) {
             File dir = new File(root, t);
             Path p = dir.toPath();
@@ -1301,7 +1439,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
     // ------------------------------------------------------------------ settings
 
     static final String KEY_TEXT_SIZE = "text_size", KEY_HAPTICS = "haptics", KEY_EXTRA_KEYS = "extra_keys",
-            KEY_SCREEN_ON = "screen_on", KEY_NOTIFY = "notify_finished";
+            KEY_SCREEN_ON = "screen_on", KEY_NOTIFY = "notify_finished", KEY_DARK = "dark_theme";
     private View keysRow;
 
     boolean setting(String key, boolean dflt) {
@@ -1337,6 +1475,11 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
                 })
                 .toggle("Show extra keys", setting(KEY_EXTRA_KEYS, true), on -> set(KEY_EXTRA_KEYS, on))
                 .toggle("Vibrate on key press", setting(KEY_HAPTICS, true), on -> set(KEY_HAPTICS, on))
+                .section("Appearance")
+                .toggle("Dark theme", !Theme.light, on -> {
+                    put(KEY_DARK, on);
+                    recreate(); // the sessions live on: the new screen adopts them
+                })
                 .section("While you work")
                 .toggle("Keep the screen on", setting(KEY_SCREEN_ON, false), on -> set(KEY_SCREEN_ON, on))
                 .toggle("Notify when a long command ends", setting(KEY_NOTIFY, true), on -> set(KEY_NOTIFY, on))
@@ -1346,6 +1489,90 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
     private void set(String key, boolean on) {
         put(key, on);
         applySettings();
+    }
+
+    // ------------------------------------------------------------------ desktop
+
+    /**
+     * The Linux desktop (Display, DisplayActivity): XFCE on rootful Xwayland, drawn by the
+     * app's display server. Installed in the terminal the first time, where its progress shows;
+     * then started in the background and shown full screen. It keeps running behind the
+     * terminal until the app exits.
+     */
+    /** Whether the display server's library was loaded (Display used) in this process. */
+    private static boolean displayLoaded;
+
+    void openDesktop() {
+        File root = rootfs();
+        boolean ready = new File(root, "usr/bin/Xwayland").exists() && new File(root, "usr/bin/startxfce4").exists();
+        if (!ready) {
+            system("Installing the desktop (XFCE). When it finishes, choose Desktop in the menu again.");
+            runCommand("sh /.lampara/desktop.sh install");
+            return;
+        }
+        new Thread(() -> {
+            try {
+                installTools(root);
+                displayLoaded = true;
+                if (!Display.serving(root)) {
+                    // Landscape, about 720 pixels tall: legible on a phone, sharp on a tablet.
+                    android.graphics.Rect r = Build.VERSION.SDK_INT >= 30
+                            ? getWindowManager().getMaximumWindowMetrics().getBounds()
+                            : new android.graphics.Rect(0, 0, getResources().getDisplayMetrics().widthPixels, getResources().getDisplayMetrics().heightPixels);
+                    int pw = Math.max(r.width(), r.height()), ph = Math.min(r.width(), r.height());
+                    float scale = Math.max(1f, Math.round(ph / 720f * 4) / 4f);
+                    Display.serve(root, Math.round(pw / scale) & ~1, Math.round(ph / scale) & ~1, readAsset("keymap.xkb"));
+                }
+                if (!Display.sessionAlive()) {
+                    ProcessBuilder pb = new ProcessBuilder(loader().getAbsolutePath(), "--root", root.getAbsolutePath(),
+                            "/bin/sh", "/.lampara/desktop.sh", "start", String.valueOf(Display.width), String.valueOf(Display.height))
+                            .directory(new File(root, "root").isDirectory() ? new File(root, "root") : root)
+                            .redirectErrorStream(true)
+                            // With the session's own logs, where lampara-desktop-log finds it.
+                            .redirectOutput(new File(root, Display.RUN_DIR.substring(1) + "/desktop.log"));
+                    Display.setAppLog(new File(root, Display.RUN_DIR.substring(1) + "/desktop.log"));
+                    java.util.Map<String, String> env = pb.environment();
+                    env.clear();
+                    for (String kv : linuxEnv(root)) {
+                        int eq = kv.indexOf('=');
+                        env.put(kv.substring(0, eq), kv.substring(eq + 1));
+                    }
+                    Process p = pb.start();
+                    Display.setSession(p);
+                    keepRunning(true);
+                    system("Desktop starting. Its logs: lampara-desktop-log (follows them live; -n prints the last lines).");
+                    watchDesktop(p);
+                }
+                runOnUiThread(() -> startActivity(new Intent(this, DisplayActivity.class)));
+            } catch (Throwable e) {
+                system("Cannot open the desktop: " + e.getMessage());
+            }
+        }, "desktop").start();
+    }
+
+    /**
+     * When the desktop ends on its own (it failed to start, the session crashed, the user
+     * logged out), its logs' last lines go to the terminal with the exit status, for debugging.
+     * Closing it from its screen prints nothing.
+     */
+    private void watchDesktop(Process p) {
+        new Thread(() -> {
+            int code;
+            try {
+                code = p.waitFor();
+            } catch (InterruptedException e) {
+                return;
+            }
+            if (Display.closedByUser(p)) return;
+            system("The desktop ended (status " + code + "). Its last log lines:");
+            append(Display.logs());
+        }, "desktop-watch").start();
+    }
+
+    private byte[] readAsset(String name) throws IOException {
+        try (InputStream in = getAssets().open(name)) {
+            return readAll(in);
+        }
     }
 
     // ------------------------------------------------------------------ phone storage
@@ -1557,7 +1784,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
             write(new File(root, BACKUP_MARK), d.id + "\n");
             installTools(root);
             java.util.List<String> argv = new java.util.ArrayList<>(java.util.Arrays.asList(
-                    loader().getAbsolutePath(), "--root", root.getAbsolutePath(), "/.lampara/busybox", "tar", "-czf", "-"));
+                    loader().getAbsolutePath(), "--root", root.getAbsolutePath(), "/.lampara/busybox", "tar", "-cf", "-"));
             String[] top = root.list();
             if (top == null) throw new IOException("cannot list " + root);
             java.util.Arrays.sort(top);
@@ -1575,8 +1802,25 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
             Process tar = pb.start();
             tar.getOutputStream().close();
             long done = 0, shown = -1;
-            try (InputStream in = tar.getInputStream(); OutputStream out = getContentResolver().openOutputStream(uri)) {
-                if (out == null) throw new IOException("cannot write to Downloads");
+            // gzip by the app (native zlib, its fastest level, on its own core): busybox tar -z
+            // would exec a separate gzip program, which not every distribution has.
+            OutputStream dest = getContentResolver().openOutputStream(uri);
+            if (dest == null) throw new IOException("cannot write to Downloads");
+            long[] written = {0};
+            OutputStream file = new java.io.FilterOutputStream(dest) {
+                @Override public void write(byte[] b, int off, int len) throws IOException {
+                    out.write(b, off, len);
+                    written[0] += len;
+                }
+                @Override public void write(int b) throws IOException {
+                    out.write(b);
+                    written[0]++;
+                }
+            };
+            try (InputStream in = tar.getInputStream();
+                 OutputStream out = new java.util.zip.GZIPOutputStream(file, 1 << 16) {
+                     { def.setLevel(java.util.zip.Deflater.BEST_SPEED); }
+                 }) {
                 byte[] buf = new byte[1 << 16];
                 int n;
                 while ((n = in.read(buf)) > 0) {
@@ -1596,7 +1840,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
             v.clear();
             v.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0);
             getContentResolver().update(uri, v, null, null);
-            system(d.name + " backed up: Download/Lampara/" + name + " (" + bytes(done) + ")");
+            system(d.name + " backed up: Download/Lampara/" + name + " (" + bytes(written[0]) + ")");
         } catch (Exception e) {
             if (uri != null) getContentResolver().delete(uri, null, null);
             system("Backup failed: " + e.getMessage());
@@ -1639,33 +1883,19 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
             if (!tools.mkdirs()) throw new IOException("cannot create " + tools);
             copyAsset("guest/" + Build.SUPPORTED_ABIS[0] + "/busybox", new File(tools, "busybox"));
             new File(tools, "busybox").setExecutable(true, false);
-            Process tar = new ProcessBuilder(loader().getAbsolutePath(), "--root", tmp.getAbsolutePath(),
-                    "/.lampara/busybox", "tar", "-xzo", "-f", "-", "-C", "/")
-                    .directory(tmp).redirectErrorStream(true).start();
-            Thread pump = new Thread(() -> {
-                try (InputStream in = getContentResolver().openInputStream(uri); OutputStream out = tar.getOutputStream()) {
-                    if (in == null) return;
-                    byte[] buf = new byte[1 << 16];
-                    long done = 0, shown = -1;
-                    int n;
-                    while ((n = in.read(buf)) > 0) {
-                        out.write(buf, 0, n);
-                        done += n;
-                        if (done >> 20 != shown) {
-                            shown = done >> 20;
-                            setStatus("Restoring\u2026 " + bytes(done));
-                        }
-                    }
-                } catch (IOException ignored) {
-                    // tar reports the broken stream
-                }
-            }, "restore-input");
-            pump.start();
-            String out = new String(readAll(tar.getInputStream()), StandardCharsets.UTF_8)
-                    .replaceAll("(?m)^tar: can't create node [^\\n]*\\n?", "");
-            pump.join();
-            int code = tar.waitFor();
-            if (code != 0) throw new IOException("not a Lampara backup, or damaged (tar: " + out.trim() + ")");
+            InputStream in = getContentResolver().openInputStream(uri);
+            if (in == null) throw new IOException("cannot open the backup");
+            long size = -1;
+            try (android.content.res.AssetFileDescriptor fd = getContentResolver().openAssetFileDescriptor(uri, "r")) {
+                if (fd != null) size = fd.getLength();
+            } catch (IOException | RuntimeException ignored) {
+                // size unknown: no percentage
+            }
+            try {
+                untar(tmp, in, size, null, "Restoring");
+            } catch (IOException e) {
+                throw new IOException("not a Lampara backup, or damaged (" + e.getMessage() + ")");
+            }
             File mark = new File(tmp, BACKUP_MARK);
             Distro d = mark.isFile() ? Distro.byId(new String(Files.readAllBytes(mark.toPath()), StandardCharsets.UTF_8).trim()) : null;
             if (d == null || !new File(tmp, MARKER).isFile()) throw new IOException("not a Lampara backup");
@@ -1822,6 +2052,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
             // fall back below
         }
         if (resolv.length() == 0) resolv.append("nameserver 1.1.1.1\nnameserver 8.8.8.8\n");
+        ownerAccess(new File(root, "etc"));
         Files.deleteIfExists(new File(root, "etc/resolv.conf").toPath()); // may be a dangling link
         write(new File(root, "etc/resolv.conf"), resolv.toString());
         write(new File(root, "etc/hosts"), "127.0.0.1 localhost\n::1 localhost ip6-localhost\n");
@@ -1836,6 +2067,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         try {
             String name = android.system.Os.uname().nodename;
             File hosts = new File(root, "etc/hosts");
+            ownerAccess(hosts);
             String text = hosts.exists() ? new String(Files.readAllBytes(hosts.toPath()), StandardCharsets.UTF_8) : "";
             if (name == null || name.isEmpty() || text.matches("(?s).*\\s" + Pattern.quote(name) + "(\\s.*)?")) return;
             try (OutputStream out = new FileOutputStream(hosts, true)) {
@@ -1849,9 +2081,10 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
     /** Refreshes Lampara's own tools inside the rootfs (they ship with the APK). */
     private void installTools(File root) throws IOException {
         File tools = new File(root, ".lampara");
+        ownerAccess(root);
         if (!tools.isDirectory() && !tools.mkdirs()) throw new IOException("cannot create " + tools);
         String abi = Build.SUPPORTED_ABIS[0];
-        for (String prog : new String[] {"busybox", "lampara-tests"}) {
+        for (String prog : new String[] {"busybox", "lampara-tests", "lampara-svc", "lampara-docker"}) {
             File f = new File(tools, prog);
             copyAsset("guest/" + abi + "/" + prog, f);
             f.setExecutable(true, false);
@@ -1863,6 +2096,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
             Files.createSymbolicLink(link, java.nio.file.Paths.get("lampara-tests"));
         }
         copyAsset("diagnose.sh", new File(tools, "diagnose.sh"));
+        copyAsset("desktop.sh", new File(tools, "desktop.sh"));
         copyAsset("bashrc", new File(tools, "bashrc"));
         File bin = new File(tools, "bin");
         if (!bin.isDirectory() && !bin.mkdirs()) throw new IOException("cannot create " + bin);
@@ -1870,6 +2104,35 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
             File f = new File(bin, name);
             copyAsset("lampara-open", f);
             f.setExecutable(true, false);
+        }
+        File log = new File(bin, "lampara-desktop-log");
+        copyAsset("lampara-desktop-log", log);
+        log.setExecutable(true, false);
+        // systemctl, journalctl and service (lampara-svc), ahead of the system's own in PATH:
+        // no systemd runs here, so its systemctl could only say so.
+        File override = new File(tools, "override");
+        if (!override.isDirectory() && !override.mkdirs()) throw new IOException("cannot create " + override);
+        for (String name : new String[] {"systemctl", "journalctl", "service"}) {
+            Path link = new File(override, name).toPath();
+            Files.deleteIfExists(link);
+            Files.createSymbolicLink(link, java.nio.file.Paths.get("../lampara-svc"));
+        }
+        // sudo searches its own path (secure_path), where the system's systemctl comes first.
+        File sudoers = new File(root, "etc/sudoers.d");
+        if (sudoers.isDirectory()) {
+            File f = new File(sudoers, "lampara");
+            write(f, "# Lampara: its systemctl, journalctl and service first (no systemd runs here).\n"
+                    + "Defaults secure_path=\"/.lampara/override:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"\n"
+                    + "# Docker builds through Lampara's engine (BuildKit cannot run on Android).\n"
+                    + "Defaults env_keep += \"DOCKER_BUILDKIT\"\n");
+            chmod(f, 0440);
+        }
+        // Login shells (su -, ssh) start with a clean environment: the same setting there.
+        File profile = new File(root, "etc/profile.d");
+        if (profile.isDirectory()) {
+            write(new File(profile, "lampara-docker.sh"),
+                    "# Lampara: docker build through its engine's builder (BuildKit cannot run on Android).\n"
+                    + "export DOCKER_BUILDKIT=0\n");
         }
     }
 
@@ -1894,7 +2157,26 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         }
     }
 
+    /**
+     * Lets the app itself into a file or folder of a root filesystem that the image made
+     * read-only: Arch's / is 0555, Fedora's /root 0550 and /etc/shadow 0000. Linux programs get
+     * root's override from the runtime (ADR-0013); the app's own writes (setup, deleting a
+     * tree) are an ordinary user's, so the owner bits are added here. Links are left alone.
+     */
+    static void ownerAccess(File f) {
+        try {
+            android.system.StructStat st = android.system.Os.lstat(f.getAbsolutePath());
+            if (android.system.OsConstants.S_ISLNK(st.st_mode)) return;
+            int need = android.system.OsConstants.S_ISDIR(st.st_mode) ? 0700 : 0600;
+            if ((st.st_mode & need) != need) android.system.Os.chmod(f.getAbsolutePath(), (st.st_mode & 07777) | need);
+        } catch (android.system.ErrnoException | RuntimeException e) {
+            // missing, or not ours: the write that follows reports it
+        }
+    }
+
     private static void write(File f, String s) throws IOException {
+        ownerAccess(f.getParentFile());
+        if (f.exists()) ownerAccess(f);
         try (OutputStream out = new FileOutputStream(f)) {
             out.write(s.getBytes(StandardCharsets.UTF_8));
         }
@@ -1904,6 +2186,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
     private static void deleteTree(Path p) throws IOException {
         if (!Files.exists(p, LinkOption.NOFOLLOW_LINKS)) return;
         if (Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS)) {
+            ownerAccess(p.toFile()); // a read-only folder's entries cannot be removed
             try (Stream<Path> children = Files.list(p)) {
                 for (Path c : (Iterable<Path>) children::iterator) deleteTree(c);
             }

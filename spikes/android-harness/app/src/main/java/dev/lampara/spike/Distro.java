@@ -42,8 +42,6 @@ final class Distro {
     final String id, name, about, size;
     /** Folder under the app's files: Ubuntu keeps the one it always had. */
     final String dir;
-    /** busybox tar's decompression flag: z (gzip) or J (xz). */
-    final char compression;
     /** A folder the archive wraps everything in ({arch} replaced), lifted out after unpacking. */
     final String wrapper;
     /** Run inside the new distro once, after unpacking (network available), as root. */
@@ -55,14 +53,13 @@ final class Distro {
     final Resolver resolver;
     final PgpSignature.Key signer;
 
-    private Distro(String id, String name, String about, String size, String dir, char compression, String wrapper,
+    private Distro(String id, String name, String about, String size, String dir, String wrapper,
             String firstRun, String update, String[] arches, Resolver resolver, PgpSignature.Key signer) {
         this.id = id;
         this.name = name;
         this.about = about;
         this.size = size;
         this.dir = dir;
-        this.compression = compression;
         this.wrapper = wrapper;
         this.firstRun = firstRun;
         this.update = update;
@@ -86,50 +83,94 @@ final class Distro {
     static final String UBUNTU_RELEASES = "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/";
     static final String ALPINE_RELEASES = "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/";
     static final String KALI_ROOTFS = "https://kali.download/nethunter-images/current/rootfs/";
-    static final String ARCH_ARM_IMAGE = "http://os.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz";
-
     /**
-     * Arch Linux ARM's build key, which signs its images ("Arch Linux ARM Build System
-     * <builder@archlinuxarm.org>"). The mirrors serve plain HTTP and an MD5 file; the signature
-     * is what proves an image genuine.
+     * linuxcontainers.org: the official system-container images of many distributions, built
+     * daily for arm64 and amd64 from each one's own repositories, with no kernel or firmware
+     * (a container uses its host's). Its index and checksums are served over HTTPS.
      */
-    static final PgpSignature.Key ARCH_ARM_KEY = new PgpSignature.Key(
-            "68B3 537F 39A3 13B3 E574 D067 7719 3F15 2BDB E6A6",
-            "cd0765c2849429950c1b01c97cc2486c3d93a8cc68715183be055105e6f2a3c5c373791e7b7238f5bde4b0e1a32612fd"
-            + "373240478bd2b2ca4db02949051ee4f1e030396719d3b7ed927047b31057261282ec45889d790df9b5859a163a636432"
-            + "db4786e9d04ba60a2f33bf1c10857975cb899166d0425fccf8a2d7605e4f1d05448926c1e026c991a1bccdac10c612be"
-            + "799cd6d3f3c07155c1b7f627446ff54e3aa4b6e2ba20349be4414751c26bbc0466d2588fc868b07459cddc30431809fe"
-            + "538c4c12f47b12bd43a675613a45689ba67690a7dfc20b63c78cfd509d76f2ddbd6d0389cd9b72243fc1eac29788ad22"
-            + "f785748628c9f7afc0ff4a297591f5355399e5974ca4d6116801f54ae00584bdc5c7ab2dc1c0361ad62ca28aa1b198d4"
-            + "7288aebc11995cdb4b868c6fc6b0d271fbfb40a964ce5bcb0926ba7e6064ffd3bb87da244f8af8d601eb608a1eb19666"
-            + "db92c90a9b885023eb28cd614e6d0ccf7bd47594d2df9dc197c71396924bc695b7595576273d229fe9d17e1fe9592e34"
-            + "af851ce74e5cfe8ccfcebbff5b9b37f492f26de9f388e1a47c65eb1e5c425fc6903405d6f16ab8cf52b3e3f5754bbbbe"
-            + "5b1573337912045b7ccb77d3a21c09f17cb966fd60f0734cd88c923253457f295858c7b2aa98d943e73a60e20221fa7e"
-            + "773a94993ec2c25b1c1aff9cbcc3c1cb384a59441fcdea8726cc84928aa59497",
-            "010001");
+    static final String LXC = "https://images.linuxcontainers.org";
+    static final String CHIMERA_LIVE = "https://repo.chimera-linux.org/live/latest/";
+    static final String MANJARO_ARM_IMAGE = "https://github.com/manjaro-arm/rootfs/releases/latest/download/Manjaro-ARM-aarch64-latest.tar.gz";
+    static final String[] BOTH = {"arm64", "amd64"};
+
+    private static final String PACMAN_KEYS = "pacman-key --init && pacman-key --populate";
+    private static final String PACMAN_UPDATE = "pacman -Syu --noconfirm";
 
     static final Distro UBUNTU = new Distro("ubuntu", "Ubuntu 24.04 LTS",
-            "The most used Linux; the most guides and packages", "30 MB", "ubuntu", 'z', null,
-            null, "apt-get update && apt-get upgrade -y", new String[] {"arm64", "amd64"},
-            Distro::ubuntu, null);
+            "The most used Linux; the most guides and packages", "30 MB", "ubuntu", null,
+            null, "apt-get update && apt-get upgrade -y", BOTH, Distro::ubuntu, null);
+
+    static final Distro DEBIAN = new Distro("debian", "Debian 13",
+            "Stable and lean; apt, as Ubuntu", "90 MB", "distros/debian", null,
+            null, "apt-get update && apt-get upgrade -y", BOTH, lxc("debian", "trixie"), null);
 
     static final Distro ALPINE = new Distro("alpine", "Alpine Linux",
-            "Tiny and fast; packages with apk", "4 MB", "distros/alpine", 'z', null,
+            "Tiny and fast; packages with apk", "4 MB", "distros/alpine", null,
             // bash for Lampara's prompt integration; the rest of Alpine stays as it is.
             "apk update && apk add bash bash-completion", "apk update && apk upgrade",
-            new String[] {"arm64", "amd64"}, Distro::alpine, null);
+            BOTH, Distro::alpine, null);
+
+    static final Distro FEDORA = new Distro("fedora", "Fedora",
+            "New packages from Red Hat's community; dnf", "90 MB", "distros/fedora", null,
+            null, "dnf upgrade -y", BOTH, lxc("fedora", null), null);
+
+    static final Distro ARCH = new Distro("arch", "Arch Linux",
+            "Rolling release, the newest packages; pacman", "175 MB", "distros/arch", null,
+            PACMAN_KEYS, PACMAN_UPDATE, BOTH, lxc("archlinux", "current"), null);
 
     static final Distro KALI = new Distro("kali", "Kali Linux",
-            "Security and penetration-testing tools", "130 MB", "distros/kali", 'J', "kali-{arch}",
-            null, "apt-get update && apt-get full-upgrade -y", new String[] {"arm64", "amd64"},
-            Distro::kali, null);
+            "Security and penetration-testing tools", "130 MB", "distros/kali", "kali-{arch}",
+            null, "apt-get update && apt-get full-upgrade -y", BOTH, Distro::kali, null);
 
-    static final Distro ARCH = new Distro("arch", "Arch Linux ARM",
-            "Rolling release, the newest packages", "830 MB", "distros/arch", 'z', null,
-            "pacman-key --init && pacman-key --populate archlinuxarm", "pacman -Syu --noconfirm",
-            new String[] {"arm64"}, Distro::archArm, ARCH_ARM_KEY);
+    /**
+     * Parrot publishes no root filesystem for arm64 (only ISOs and VM images): Debian 13, which
+     * Parrot 7 ("echo") is built on, moved onto Parrot's own repositories and upgraded, as a
+     * Parrot install is. Its keyring comes from Parrot's pool over HTTPS; apt then checks every
+     * package against it.
+     */
+    static final Distro PARROT = new Distro("parrot", "Parrot Security",
+            "Debian-based, privacy and security tools; apt", "90 MB + upgrade", "distros/parrot", null,
+            "export DEBIAN_FRONTEND=noninteractive"
+                    + " && apt-get update && apt-get install -y --no-install-recommends curl ca-certificates gpgv"
+                    + " && pool=https://deb.parrot.sh/parrot/pool/main/p/parrot-archive-keyring/"
+                    + " && k=$(curl -fsSL $pool | grep -o 'parrot-archive-keyring_[0-9.]*_all\\.deb' | sort -uV | tail -1)"
+                    + " && curl -fsSLo /tmp/parrot-keyring.deb \"$pool$k\" && dpkg -i /tmp/parrot-keyring.deb && rm /tmp/parrot-keyring.deb"
+                    + " && rm -f /etc/apt/sources.list /etc/apt/sources.list.d/*"
+                    + " && for s in echo echo-security echo-updates; do echo \"deb [signed-by=/usr/share/keyrings/parrot-archive-keyring.gpg]"
+                    + " https://deb.parrot.sh/parrot $s main contrib non-free non-free-firmware\"; done > /etc/apt/sources.list.d/parrot.list"
+                    + " && apt-get update && apt-get full-upgrade -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold",
+            "apt-get update && apt-get full-upgrade -y", BOTH, lxc("debian", "trixie"), null);
 
-    static final Distro[] ALL = {UBUNTU, ALPINE, KALI, ARCH};
+    /** Arch with BlackArch's repository, added by its own strap.sh (which checks its keyring's signature). */
+    static final Distro BLACKARCH = new Distro("blackarch", "BlackArch",
+            "Arch with 2,800+ security tools in its repository", "175 MB", "distros/blackarch", null,
+            PACMAN_KEYS + " && curl -fsSLo /tmp/strap.sh https://blackarch.org/strap.sh && bash /tmp/strap.sh && rm /tmp/strap.sh",
+            PACMAN_UPDATE, BOTH, lxc("archlinux", "current"), null);
+
+    static final Distro OPENSUSE = new Distro("opensuse", "openSUSE Tumbleweed",
+            "Rolling release, tested snapshots; zypper", "45 MB", "distros/opensuse", null,
+            null, "zypper --non-interactive dup", BOTH, lxc("opensuse", "tumbleweed"), null);
+
+    static final Distro VOID = new Distro("void", "Void Linux",
+            "Independent, fast, no systemd; xbps", "125 MB", "distros/void", null,
+            // xbps updates itself before anything else, as Void asks.
+            null, "xbps-install -Suy xbps && xbps-install -Suy", BOTH, lxc("voidlinux", "current"), null);
+
+    static final Distro ROCKY = new Distro("rocky", "Rocky Linux 9",
+            "Enterprise Linux, compatible with RHEL; dnf", "100 MB", "distros/rocky", null,
+            null, "dnf upgrade -y", BOTH, lxc("rockylinux", "9"), null);
+
+    /** Manjaro publishes no checksum for its rootfs: trusted as served over HTTPS by its GitHub releases. */
+    static final Distro MANJARO = new Distro("manjaro", "Manjaro ARM",
+            "Arch made friendly, with tested updates; pacman", "200 MB", "distros/manjaro", null,
+            PACMAN_KEYS, PACMAN_UPDATE, new String[] {"arm64"},
+            (arch, fetch) -> new Image(MANJARO_ARM_IMAGE, "Manjaro-ARM-aarch64-latest.tar.gz", null, null), null);
+
+    static final Distro CHIMERA = new Distro("chimera", "Chimera Linux",
+            "Modern and minimal: musl, LLVM, BSD tools; apk", "7 MB", "distros/chimera", null,
+            "apk update && apk add bash", "apk update && apk upgrade", BOTH, Distro::chimera, null);
+
+    static final Distro[] ALL = {UBUNTU, DEBIAN, ALPINE, FEDORA, ARCH, KALI, PARROT, BLACKARCH, OPENSUSE, VOID, ROCKY, MANJARO, CHIMERA};
 
     static Distro byId(String id) {
         for (Distro d : ALL) if (d.id.equals(id)) return d;
@@ -186,9 +227,54 @@ final class Distro {
         return new Image(KALI_ROOTFS + name, name, m.group(1), null);
     }
 
-    /** Arch Linux ARM's generic aarch64 image and its signature by the build key. */
-    static Image archArm(String arch, Fetch fetch) throws IOException {
-        PgpSignature sig = PgpSignature.parse(fetch.bytes(ARCH_ARM_IMAGE + ".sig"));
-        return new Image(ARCH_ARM_IMAGE, "ArchLinuxARM-aarch64-latest.tar.gz", null, sig);
+    /**
+     * The newest build of `distro` at `release` (null: the highest numbered release, as Fedora's)
+     * in linuxcontainers.org's index ("distro;release;arch;variant;date;path"), and its rootfs's
+     * SHA-256 from that build's SHA256SUMS.
+     */
+    static Resolver lxc(String distro, String release) {
+        return (arch, fetch) -> {
+            String path = null, chosen = null;
+            for (String line : fetch.text(LXC + "/meta/1.0/index-system").split("\n")) {
+                String[] f = line.split(";");
+                if (f.length < 6 || !f[0].equals(distro) || !f[2].equals(arch) || !f[3].equals("default")) continue;
+                if (release != null ? f[1].equals(release) : chosen == null || newer(f[1], chosen)) {
+                    chosen = f[1];
+                    path = f[5];
+                }
+            }
+            if (path == null) throw new IOException("no " + distro + " image for " + arch + " on linuxcontainers.org");
+            String base = LXC + (path.endsWith("/") ? path : path + "/");
+            Matcher m = Pattern.compile("([0-9a-f]{64}) [ *]?rootfs\\.tar\\.xz\\b").matcher(fetch.text(base + "SHA256SUMS"));
+            if (!m.find()) throw new IOException("no rootfs.tar.xz in " + base + "SHA256SUMS");
+            String date = path.replaceAll(".*/([^/]+)/?$", "$1").replace(':', '-');
+            return new Image(base + "rootfs.tar.xz", distro + "-" + chosen + "-" + arch + "-" + date + "-rootfs.tar.xz", m.group(1), null);
+        };
+    }
+
+    /** Release names as numbers where they are (Fedora "45" over "9"), else as text. */
+    private static boolean newer(String a, String b) {
+        try {
+            return Double.parseDouble(a) > Double.parseDouble(b);
+        } catch (NumberFormatException e) {
+            return a.compareTo(b) > 0;
+        }
+    }
+
+    /** Chimera's newest bootstrap root filesystem (the minimal one, for containers) in its sha256sums.txt. */
+    static Image chimera(String arch, Fetch fetch) throws IOException {
+        String a = arch.equals("amd64") ? "x86_64" : "aarch64";
+        Matcher m = Pattern.compile("([0-9a-f]{64}) [ *]?(chimera-linux-" + a + "-ROOTFS-(\\d+)-bootstrap\\.tar\\.gz)")
+                .matcher(fetch.text(CHIMERA_LIVE + "sha256sums.txt"));
+        String name = null, sum = null, date = "";
+        while (m.find()) {
+            if (m.group(3).compareTo(date) > 0) {
+                date = m.group(3);
+                name = m.group(2);
+                sum = m.group(1);
+            }
+        }
+        if (name == null) throw new IOException("no " + a + " bootstrap image in Chimera's sha256sums.txt");
+        return new Image(CHIMERA_LIVE + name, name, sum, null);
     }
 }
