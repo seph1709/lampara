@@ -171,9 +171,10 @@ extern "C" fn handle(_sig: usize, info: usize, ctx: usize) {
             // Android's app filter (or any filter but ours) refused this syscall. Answer
             // "not implemented", as a kernel without it would: glibc and other libraries
             // fall back (clone3 -> clone, rseq -> none) instead of the process dying.
-            super::note_platform_block(number);
-            // x86_64's older calls that Android refuses: their replacements (legacy.rs).
-            super::legacy::answer(number, arch::args(ctx)).unwrap_or(err(Errno::ENOSYS))
+            // Calls Android refuses that have a replacement with the same meaning (legacy.rs).
+            let answer = super::legacy::answer(number, arch::args(ctx));
+            super::note_platform_block(number, answer.is_some());
+            answer.unwrap_or(err(Errno::ENOSYS))
         };
         arch::set_result(ctx, ret);
     }
@@ -265,7 +266,15 @@ unsafe fn dispatch(number: usize, a: [usize; 6], ctx: *mut u8) -> isize {
         if let Some(call) = identity_call(number) {
             return identity::answer(call, a);
         }
+        if number == nr::CHROOT {
+            let r = chroot(a[0]);
+            if r < 0 {
+                super::note_refusal(number, (-r) as u32);
+            }
+            return r;
+        }
         if let Some(e) = refusal(number) {
+            super::note_refusal(number, e.0);
             return err(e);
         }
         match number {
@@ -301,7 +310,8 @@ unsafe fn dispatch(number: usize, a: [usize; 6], ctx: *mut u8) -> isize {
             // 12's app filter already does: every libc and runtime falls back to clone.
             unified::CLONE3 => err(Errno::ENOSYS),
             nr::GETSOCKOPT => peer_credentials(a),
-            nr::SENDTO | nr::SENDMSG | nr::WRITE => super::netlink::send(number, a).unwrap_or_else(|| pass(number, a)),
+            nr::SENDTO | nr::WRITE => super::netlink::send(number, a).unwrap_or_else(|| pass(number, a)),
+            nr::SENDMSG => super::netlink::send(number, a).unwrap_or_else(|| send_with_credentials(a)),
             nr::GETDENTS64 => fd_dir_entries(a),
             nr::RECVFROM | nr::RECVMSG | nr::READ => super::netlink::recv(number, a).unwrap_or_else(|| pass(number, a)),
             nr::FSTAT => {
@@ -313,11 +323,14 @@ unsafe fn dispatch(number: usize, a: [usize; 6], ctx: *mut u8) -> isize {
                 r
             }
             nr::STATFS => statfs(a),
-            nr::GETXATTR | nr::SETXATTR | nr::LISTXATTR | nr::REMOVEXATTR => {
-                via_fd_link(number, a, false, number)
-            }
+            nr::GETXATTR | nr::LISTXATTR | nr::REMOVEXATTR => via_fd_link(number, a, false, number),
+            nr::SETXATTR => xattr_as_root(via_fd_link(number, a, false, number), a[1]),
+            nr::FSETXATTR => xattr_as_root(pass(nr::FSETXATTR, a), a[1]),
+            nr::CAPGET => capget(a),
+            nr::CAPSET => capset(a),
+            nr::PRCTL => prctl_caps(a),
             nr::LGETXATTR => via_fd_link(number, a, true, nr::GETXATTR),
-            nr::LSETXATTR => via_fd_link(number, a, true, nr::SETXATTR),
+            nr::LSETXATTR => xattr_as_root(via_fd_link(number, a, true, nr::SETXATTR), a[1]),
             nr::LLISTXATTR => via_fd_link(number, a, true, nr::LISTXATTR),
             nr::LREMOVEXATTR => via_fd_link(number, a, true, nr::REMOVEXATTR),
             nr::INOTIFY_ADD_WATCH => inotify_add_watch(a),
@@ -338,6 +351,51 @@ unsafe fn dispatch(number: usize, a: [usize; 6], ctx: *mut u8) -> isize {
             _ => pass(number, a),
         }
     }
+}
+
+/// `chroot(path)` for a root guest, as Linux does it for root: the process's root moves to the
+/// directory (its root descriptor, and the root path every later program is started with), so
+/// every path it and its children name is inside it from then on. The working directory stays
+/// where it is, as in Linux. Into its own root it changes nothing: pacman runs every install
+/// script and hook inside `chroot("/")`, and each failed with "could not change the root
+/// directory (Operation not permitted)". Containers (ADR-0023), arch-chroot and debootstrap
+/// run their programs in other roots this way.
+fn chroot(path: usize) -> isize {
+    if path == 0 {
+        return err(Errno::EFAULT);
+    }
+    let root = config().root_fd;
+    // SAFETY: the guest's NUL-terminated path argument.
+    let p = unsafe { core::ffi::CStr::from_ptr(path as *const core::ffi::c_char) };
+    let fd = match open_in_root(root, p, O_PATH | O_DIRECTORY | O_CLOEXEC, 0) {
+        Ok(fd) => fd,
+        Err(e) => return err(e),
+    };
+    let (mut a, mut b) = ([0u8; 256], [0u8; 256]);
+    let same = sys6(nr::NEWFSTATAT, [fd as usize, EMPTY.as_ptr() as usize, a.as_mut_ptr() as usize, AT_EMPTY_PATH as usize, 0, 0]) == 0
+        && sys6(nr::NEWFSTATAT, [root as usize, EMPTY.as_ptr() as usize, b.as_mut_ptr() as usize, AT_EMPTY_PATH as usize, 0, 0]) == 0
+        && a[..16] == b[..16]; // st_dev and st_ino
+    if same {
+        let _ = sys::close(fd);
+        return 0;
+    }
+    if !identity::fs_root() {
+        let _ = sys::close(fd);
+        return err(Errno::EPERM);
+    }
+    let mut host = PathBuf::new();
+    if let Err(e) = super::path::fd_path(fd, &mut host) {
+        let _ = sys::close(fd);
+        return err(e);
+    }
+    // The root descriptor now names the new root; the old one is gone with it.
+    let r = sys6(nr::DUP3, [fd as usize, root as usize, O_CLOEXEC as usize, 0, 0, 0]);
+    let _ = sys::close(fd);
+    if r < 0 {
+        return r;
+    }
+    super::set_root_path(host);
+    0
 }
 
 /// Path syscalls that are never translated, answered as Linux would answer an unprivileged
@@ -422,12 +480,11 @@ fn absolutize(dirfd: i32, rel: &[u8]) -> Result<Option<PathBuf>, Errno> {
     } else {
         super::path::fd_path(dirfd, &mut host)?;
     }
-    let Some(base) = to_guest(config().root.bytes(), host.bytes()) else {
-        return Ok(None);
-    };
     let mut out = PathBuf::new();
-    out.push(base)?;
-    if base != b"/" {
+    if !super::path::push_guest(host.bytes(), &mut out) {
+        return Ok(None);
+    }
+    if out.bytes() != b"/" {
         out.push(b"/")?;
     }
     out.push(rel)?;
@@ -1039,7 +1096,7 @@ fn proc_link(host_path: usize, guest_path: &[u8], buf: usize, size: usize) -> is
         return n;
     }
     let link = &target[..n as usize];
-    let root = config().root.bytes();
+    let root = super::root_path().bytes();
     if link == config().loader.bytes() {
         let pid = guest_path
             .strip_prefix(b"/proc/")
@@ -1065,10 +1122,13 @@ fn proc_link(host_path: usize, guest_path: &[u8], buf: usize, size: usize) -> is
                 return copy_out(prog.bytes(), buf, size, false);
             }
         }
-    } else if link == root {
-        return copy_out(b"/", buf, size, false);
-    } else if link.len() > root.len() && link.starts_with(root) && link[root.len()] == b'/' {
-        return copy_out(&link[root.len()..], buf, size, false);
+    } else {
+        // Inside the root or a container's mount: the guest's name for it.
+        let mut g = PathBuf::new();
+        if super::path::push_guest(link, &mut g) {
+            let _ = root;
+            return copy_out(g.bytes(), buf, size, false);
+        }
     }
     copy_out(link, buf, size, false)
 }
@@ -1130,7 +1190,10 @@ fn guest_cwd(out: &mut PathBuf) -> Result<(), Errno> {
     })?;
     let host = &host[..n.saturating_sub(1)];
     out.clear();
-    out.push(to_guest(config().root.bytes(), host).unwrap_or(host))
+    if super::path::push_guest(host, out) {
+        return Ok(());
+    }
+    out.push(host)
 }
 
 fn getcwd(buf: usize, size: usize) -> isize {
@@ -1206,6 +1269,62 @@ fn peer_credentials(a: [usize; 6]) -> isize {
                 p.write_unaligned(u);
                 p.add(1).write_unaligned(g);
             }
+        }
+    }
+    r
+}
+
+/// `sendmsg` with SCM_CREDENTIALS: the guest puts in its own ids (GLib's D-Bus sends
+/// getuid(), which is root to the guest), and the kernel refuses any but the sender's real
+/// ones with EPERM. XFCE could not reach its settings ("Unable to contact settings server:
+/// Error sending credentials: Operation not permitted"). Sent with the app's uid and gid, as
+/// the peer then sees them through SO_PEERCRED-style checks; the guest's buffer is restored
+/// after. Messages without control data go straight through.
+fn send_with_credentials(a: [usize; 6]) -> isize {
+    const SOL_SOCKET: i32 = 1;
+    const SCM_CREDENTIALS: i32 = 2;
+    const HDR: usize = 16; // struct cmsghdr: size_t len; int level; int type;
+    let msg = a[1];
+    if msg == 0 {
+        return pass(nr::SENDMSG, a);
+    }
+    // struct msghdr (LP64): msg_control at 32, msg_controllen at 40.
+    // SAFETY: the guest passed this msghdr to sendmsg; the kernel reads the same fields.
+    let (control, len) = unsafe { (((msg + 32) as *const usize).read_unaligned(), ((msg + 40) as *const usize).read_unaligned()) };
+    if control == 0 || len < HDR + 12 {
+        return pass(nr::SENDMSG, a);
+    }
+    let mut saved = [(0usize, 0u32, 0u32); 4];
+    let mut n = 0;
+    let mut off = 0;
+    while off + HDR <= len && n < saved.len() {
+        // SAFETY: inside the guest's control buffer of `len` bytes, as the kernel walks it.
+        let (clen, level, ty) = unsafe {
+            let h = control + off;
+            ((h as *const usize).read_unaligned(), ((h + 8) as *const i32).read_unaligned(), ((h + 12) as *const i32).read_unaligned())
+        };
+        if clen < HDR || off + clen > len {
+            break;
+        }
+        if level == SOL_SOCKET && ty == SCM_CREDENTIALS && clen >= HDR + 12 {
+            // struct ucred { pid_t pid; uid_t uid; gid_t gid; }
+            let ids = (control + off + HDR + 4) as *mut u32;
+            // SAFETY: the uid and gid fields of this ucred, in the guest's buffer.
+            unsafe {
+                saved[n] = (ids as usize, ids.read_unaligned(), ids.add(1).read_unaligned());
+                ids.write_unaligned(identity::host_uid());
+                ids.add(1).write_unaligned(identity::host_gid());
+            }
+            n += 1;
+        }
+        off += (clen + 7) & !7;
+    }
+    let r = pass(nr::SENDMSG, a);
+    for &(p, u, g) in &saved[..n] {
+        // SAFETY: restoring the fields written above.
+        unsafe {
+            (p as *mut u32).write_unaligned(u);
+            (p as *mut u32).add(1).write_unaligned(g);
         }
     }
     r
@@ -1433,7 +1552,21 @@ unsafe fn unlinkat(a: [usize; 6]) -> isize {
 /// `fchmodat` (follows links) and `fchmodat2` (Linux 6.6, flags), both through the old
 /// `fchmodat` after our own resolution, so the handler never issues a syscall Android may
 /// refuse. Linux cannot change a symlink's mode: `AT_SYMLINK_NOFOLLOW` on one is EOPNOTSUPP.
+/// A mode change refused for not owning the file, answered as root: an app gets EPERM only on
+/// files it does not own (the phone's own: /dev, /sys, shared storage), which a root guest
+/// owns in its view, as ownership is faked (identity.rs). The file is unchanged. Package hooks
+/// run systemd-tmpfiles, which sets modes on /dev/kvm, /dev/snd/* and /sys/kernel/security/*:
+/// each failed, and pacman reported "error: command failed to execute correctly".
+fn chmod_as_root(r: isize) -> isize {
+    if r == err(Errno::EPERM) && identity::fs_root() { 0 } else { r }
+}
+
 unsafe fn fchmodat(a: [usize; 6], with_flags: bool) -> isize {
+    // SAFETY: as fchmodat_inner.
+    chmod_as_root(unsafe { fchmodat_inner(a, with_flags) })
+}
+
+unsafe fn fchmodat_inner(a: [usize; 6], with_flags: bool) -> isize {
     let nofollow = with_flags && a[3] & AT_SYMLINK_NOFOLLOW as usize != 0;
     // fchmodat2(fd, "", mode, AT_EMPTY_PATH): the descriptor's own file (systemd changes
     // modes this way). Reissued as fchmodat it lost the flag: "No such file or directory".
@@ -1570,6 +1703,146 @@ unsafe fn inotify_add_watch(a: [usize; 6]) -> isize {
 /// `curl localhost` reaches nginx.
 const PORT_SHIFT: u16 = 8000;
 
+/// A container's published ports (mod.rs set_port_map): pairs (inside, outside). Written once
+/// at start, before the guest runs; read by the handler.
+/// Each pair's protocol: 0 any, 1 TCP ("80:8080/tcp"), 2 UDP ("53:5353/udp").
+static PORT_MAP: [core::sync::atomic::AtomicU32; 32] = [const { core::sync::atomic::AtomicU32::new(0) }; 32];
+static PORT_PROTO: [core::sync::atomic::AtomicU8; 32] = [const { core::sync::atomic::AtomicU8::new(0) }; 32];
+
+pub fn set_port_map(text: &[u8]) {
+    let mut i = 0;
+    for pair in text.split(|&b| b == b',') {
+        let (pair, proto) = match pair.iter().position(|&b| b == b'/') {
+            Some(at) => (&pair[..at], match &pair[at + 1..] {
+                b"tcp" => 1u8,
+                b"udp" => 2,
+                _ => 0,
+            }),
+            None => (pair, 0),
+        };
+        let mut it = pair.splitn(2, |&b| b == b':');
+        let (Some(a), Some(b)) = (it.next(), it.next()) else { continue };
+        let num = |s: &[u8]| -> Option<u16> {
+            if s.is_empty() || s.len() > 5 || !s.iter().all(u8::is_ascii_digit) {
+                return None;
+            }
+            let v = s.iter().fold(0u32, |v, d| v * 10 + (d - b'0') as u32);
+            (v > 0 && v <= 65535).then_some(v as u16)
+        };
+        if let (Some(inside), Some(outside)) = (num(a), num(b)) {
+            if i < PORT_MAP.len() {
+                PORT_MAP[i].store((inside as u32) << 16 | outside as u32, core::sync::atomic::Ordering::Relaxed);
+                PORT_PROTO[i].store(proto, core::sync::atomic::Ordering::Relaxed);
+                i += 1;
+            }
+        }
+    }
+}
+
+/// A container's own loopback address, network byte order (0: none; mod.rs set_own_ip).
+static OWN_IP: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+pub fn set_own_ip(text: &[u8]) {
+    let mut parts = [0u32; 4];
+    let mut n = 0;
+    for p in text.split(|&b| b == b'.') {
+        if n == 4 || p.is_empty() || p.len() > 3 || !p.iter().all(u8::is_ascii_digit) {
+            return;
+        }
+        parts[n] = p.iter().fold(0u32, |v, d| v * 10 + (d - b'0') as u32);
+        n += 1;
+    }
+    if n == 4 && parts[0] == 127 && parts.iter().all(|&v| v < 256) {
+        let ip = [parts[0] as u8, parts[1] as u8, parts[2] as u8, parts[3] as u8];
+        OWN_IP.store(u32::from_ne_bytes(ip), core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// A container's address in place of "any" and loopback (bind) or loopback (connect), in
+/// `out`; None when this is no container or the address is another one. IPv6: a dual-stack
+/// socket gets the container's address v4-mapped; an IPv6-only one, bound beside an IPv4 socket
+/// to the same port (nginx: "listen 80" and "listen [::]:80"), gets a private port on ::1, as
+/// the container's IPv4 socket carries its traffic.
+fn own_address<'a>(fd: usize, number: usize, raw: &[u8], out: &'a mut [u8; 128]) -> Option<&'a [u8]> {
+    let own = OWN_IP.load(core::sync::atomic::Ordering::Relaxed);
+    if own == 0 {
+        return None;
+    }
+    let own = own.to_ne_bytes();
+    let family = u16::from_ne_bytes([raw[0], raw[1]]);
+    let bind = number == nr::BIND;
+    if family == 2 && raw.len() >= 16 {
+        let a = &raw[4..8];
+        let any = a == [0, 0, 0, 0];
+        let lo = a == [127, 0, 0, 1];
+        if a == HOST_GATEWAY && !bind {
+            out[..raw.len()].copy_from_slice(raw);
+            out[4..8].copy_from_slice(&[127, 0, 0, 1]);
+            return Some(&out[..raw.len()]);
+        }
+        if !(lo || (any && (bind || number == nr::CONNECT))) {
+            return None;
+        }
+        out[..raw.len()].copy_from_slice(raw);
+        out[4..8].copy_from_slice(&own);
+        return Some(&out[..raw.len()]);
+    }
+    if family == 10 && raw.len() >= 28 {
+        let a = &raw[8..24];
+        let any = a.iter().all(|&b| b == 0);
+        let lo = a[..15].iter().all(|&b| b == 0) && a[15] == 1;
+        let mapped_lo = a[..10].iter().all(|&b| b == 0) && a[10] == 0xff && a[11] == 0xff && a[12..16] == [127, 0, 0, 1];
+        if !(lo || mapped_lo || (any && bind)) {
+            return None;
+        }
+        out[..raw.len()].copy_from_slice(raw);
+        if bind && !mapped_lo {
+            const IPPROTO_IPV6: usize = 41;
+            const IPV6_V6ONLY: usize = 26;
+            let mut v6only = 0u32;
+            let mut l = 4u32;
+            let _ = sys6(nr::GETSOCKOPT, [fd, IPPROTO_IPV6, IPV6_V6ONLY, &mut v6only as *mut u32 as usize, &mut l as *mut u32 as usize, 0]);
+            if v6only != 0 {
+                out[2..4].copy_from_slice(&[0, 0]); // any port
+                out[8..24].copy_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+                return Some(&out[..raw.len()]);
+            }
+        }
+        out[8..24].copy_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, own[0], own[1], own[2], own[3]]);
+        return Some(&out[..raw.len()]);
+    }
+    None
+}
+
+/// The published port for `inside` on socket `fd`, if the container maps it (for its protocol).
+fn mapped_port(fd: usize, inside: u16) -> Option<u16> {
+    let mut ty = 0u32; // resolved once, only when a mapping names a protocol
+    PORT_MAP.iter().zip(PORT_PROTO.iter()).find_map(|(e, p)| {
+        let v = e.load(core::sync::atomic::Ordering::Relaxed);
+        if v == 0 || (v >> 16) as u16 != inside {
+            return None;
+        }
+        let proto = p.load(core::sync::atomic::Ordering::Relaxed);
+        if proto != 0 {
+            if ty == 0 {
+                const SOL_SOCKET: usize = 1;
+                const SO_TYPE: usize = 3;
+                let mut tl = 4u32;
+                let _ = sys6(nr::GETSOCKOPT, [fd, SOL_SOCKET, SO_TYPE, &mut ty as *mut u32 as usize, &mut tl as *mut u32 as usize, 0]);
+            }
+            // SOCK_STREAM 1 (TCP), SOCK_DGRAM 2 (UDP).
+            if ty & 0xf != proto as u32 {
+                return None;
+            }
+        }
+        Some(v as u16)
+    })
+}
+
+/// 127.255.255.254: the system outside the containers (`host.docker.internal`, Docker's
+/// "host-gateway"). A container's connect there reaches the system's own loopback.
+const HOST_GATEWAY: [u8; 4] = [127, 255, 255, 254];
+
 /// AF_INET / AF_INET6 address: (port offset, port, is loopback).
 fn inet_port(raw: &[u8]) -> Option<(u16, bool)> {
     const AF_INET: u16 = 2;
@@ -1596,8 +1869,27 @@ fn with_port<'a>(raw: &[u8], port: u16, out: &'a mut [u8; 128]) -> &'a [u8] {
     &out[..n]
 }
 
+/// A container's own address (127.16.0.0 to 127.254.255.255, ADR-0023; 127.255.255.254 is the
+/// host gateway): its reserved ports move by CONTAINER_SHIFT instead, so they never meet the
+/// ports published on the system. With +8000, `-p 8080:80` had the engine listening on every
+/// address at 8080 and nginx's moved port 80 -> 8080 in use ("Address in use", the container
+/// exited). Binding and connecting agree on it from the address alone.
+const CONTAINER_SHIFT: u16 = 40000;
+
+fn shift_for(raw: &[u8]) -> u16 {
+    let family = u16::from_ne_bytes([raw[0], raw[1]]);
+    let a: &[u8] = if family == 2 && raw.len() >= 8 {
+        &raw[4..8]
+    } else if family == 10 && raw.len() >= 24 && raw[8..18].iter().all(|&b| b == 0) && raw[18] == 0xff && raw[19] == 0xff {
+        &raw[20..24]
+    } else {
+        return PORT_SHIFT;
+    };
+    if a[0] == 127 && a[1] >= 16 && a[1] != 255 { CONTAINER_SHIFT } else { PORT_SHIFT }
+}
+
 fn privileged_port(number: usize, a: [usize; 6], raw: &[u8], port: u16, loopback: bool) -> isize {
-    let shifted = port + PORT_SHIFT;
+    let shifted = port + shift_for(raw);
     let mut buf = [0u8; 128];
     if number == nr::BIND {
         let r = pass(number, a);
@@ -1688,8 +1980,34 @@ unsafe fn unix_address(number: usize, a: [usize; 6]) -> isize {
     if addr != 0 && (16..=128).contains(&len) {
         // SAFETY: the guest passed a sockaddr of `len` bytes.
         let raw = unsafe { core::slice::from_raw_parts(addr as *const u8, len) };
+        // A published port binds where it was asked (every address, normally): the system and
+        // the network reach it there, at the published port.
+        if number == nr::BIND {
+            if let Some((port, _)) = inet_port(raw) {
+                if let Some(outside) = mapped_port(a[0], port) {
+                    let mut buf = [0u8; 128];
+                    let moved = with_port(raw, outside, &mut buf);
+                    return sys6(number, [a[0], moved.as_ptr() as usize, moved.len(), 0, 0, 0]);
+                }
+            }
+        }
+        // A container's own address in place of "any" and loopback (then the rules below).
+        let mut own = [0u8; 128];
+        let raw: &[u8] = match own_address(a[0], number, raw, &mut own) {
+            Some(r) => r,
+            None => raw,
+        };
+        let a = [a[0], raw.as_ptr() as usize, raw.len(), a[3], a[4], a[5]];
         if let Some((port, loopback)) = inet_port(raw) {
-            if port != 0 && port < 1024 && port as u32 + PORT_SHIFT as u32 <= 65535 {
+            // A published container port: bind there, and reach it there from this machine.
+            if let Some(outside) = mapped_port(a[0], port) {
+                if number == nr::BIND || loopback {
+                    let mut buf = [0u8; 128];
+                    let moved = with_port(raw, outside, &mut buf);
+                    return sys6(number, [a[0], moved.as_ptr() as usize, moved.len(), 0, 0, 0]);
+                }
+            }
+            if port != 0 && port < 1024 {
                 return privileged_port(number, a, raw, port, loopback);
             }
             return pass(number, a);
@@ -1708,16 +2026,37 @@ unsafe fn unix_address(number: usize, a: [usize; 6]) -> isize {
     if place(path) != Place::Root {
         return pass(number, a);
     }
-    let root = config().root.bytes();
-    if root.len() + path.len() + 1 > SUN_PATH {
-        return err(Errno::ENAMETOOLONG); // the host path does not fit in sun_path
+    // Resolved inside the root, as every other path: a symlink on the way (Debian's
+    // /var/run -> /run) or at the end (/var/run/docker.sock) is followed in the guest's tree.
+    // Glued onto the root unresolved, the kernel followed /var/run -> /run on the host and the
+    // docker CLI reached the host's own Docker daemon. bind creates the last component, so
+    // only the directories are resolved for it.
+    let at = match resolve(config().root_fd, path, number == nr::CONNECT) {
+        Ok(at) => at,
+        Err(e) => return err(e),
+    };
+    // SAFETY: the resolver's NUL-terminated final component.
+    let name = unsafe { core::ffi::CStr::from_ptr(at.name_ptr() as *const core::ffi::c_char) }.to_bytes();
+    let mut dir = PathBuf::new();
+    let mut target = PathBuf::new();
+    let direct = super::path::fd_path(at.dir, &mut dir).is_ok() && dir.bytes().len() + 1 + name.len() < SUN_PATH;
+    let built = if direct {
+        target.push(dir.bytes()).and_then(|_| target.push(b"/")).and_then(|_| target.push(name))
+    } else {
+        // Too long for sun_path: the same place through the directory's descriptor.
+        fd_link(at.dir, &mut target).and_then(|_| target.push(b"/")).and_then(|_| target.push(name))
+    };
+    let t = target.bytes();
+    if built.is_err() || t.len() >= SUN_PATH {
+        at.release();
+        return err(Errno::ENAMETOOLONG);
     }
     let mut un = [0u8; 2 + SUN_PATH];
     un[..2].copy_from_slice(&AF_UNIX.to_ne_bytes());
-    un[2..2 + root.len()].copy_from_slice(root);
-    un[2 + root.len()..2 + root.len() + path.len()].copy_from_slice(path);
-    let un_len = 2 + root.len() + path.len() + 1;
-    sys6(number, [a[0], un.as_ptr() as usize, un_len, 0, 0, 0])
+    un[2..2 + t.len()].copy_from_slice(t);
+    let r = sys6(number, [a[0], un.as_ptr() as usize, 2 + t.len() + 1, 0, 0, 0]);
+    at.release();
+    r
 }
 
 /// x86_64 `utimes(path, timeval[2])` and `futimesat(dirfd, path, timeval[2])`, as
@@ -1784,11 +2123,16 @@ unsafe fn renameat(a: [usize; 6], flags: usize) -> isize {
     // resolves them and passes our own descriptor and name to the kernel.
     unsafe {
         two(a[0], a[1], false, a[2], a[3], |d1, n1, d2, n2| {
-            if flags == 0 {
+            let old = linkcopy::before_rename(d1, n1);
+            let r = if flags == 0 {
                 sys6(nr::RENAMEAT, [d1, n1, d2, n2, 0, 0])
             } else {
                 sys6(nr::RENAMEAT2, [d1, n1, d2, n2, flags, 0])
+            };
+            if r == 0 {
+                linkcopy::renamed(old, d2, n2);
             }
+            r
         })
     }
 }
@@ -1864,7 +2208,8 @@ fn copy_as_link(d1: usize, n1: usize, d2: usize, n2: usize, flags: usize) -> isi
                 path[prefix.len()..prefix.len() + digits].copy_from_slice(u16_dec(d1 as u16, &mut tmp));
                 sys6(nr::OPENAT, [AT_FDCWD as isize as usize, path.as_ptr() as usize, (O_RDONLY | O_CLOEXEC) as usize, 0, 0, 0])
             } else {
-                sys6(nr::OPENAT, [d1, n1, (O_RDONLY | O_CLOEXEC | nofollow) as usize, 0, 0, 0])
+                // As root reads it: rpm links each new file while its mode is still 000.
+                openat_as_root(d1, n1, (O_RDONLY | O_CLOEXEC | nofollow) as usize, 0o400)
             };
             if src < 0 {
                 return src;
@@ -1887,6 +2232,8 @@ fn copy_as_link(d1: usize, n1: usize, d2: usize, n2: usize, flags: usize) -> isi
             }
             if r == 0 {
                 links::joined(fd_ino(src as usize), fd_ino(dst as usize));
+                // (an AT_EMPTY_PATH source, an O_TMPFILE file, has no name to follow)
+                linkcopy::add(d1, n1, d2, n2, if empty { AT_EMPTY_PATH as usize } else { 0 });
             }
             let _ = sys::close(src as i32);
             let _ = sys::close(dst as i32);
@@ -1898,6 +2245,338 @@ fn copy_as_link(d1: usize, n1: usize, d2: usize, n2: usize, flags: usize) -> isi
         // Directories and special files cannot be hard-linked anyway.
         _ => err(Errno::EPERM),
     }
+}
+
+/// `openat(d, n, flags)` as root would open it: refused on a file the app owns, it is retried
+/// with the owner bits `need` added (as_root, ADR-0013). The runtime's own opens need this
+/// where they stand in for a root guest's call: copy_as_link reads the source of a hard link,
+/// and rpm (Fedora, openSUSE, Rocky) links every new file while its mode is still 000, so
+/// "cpio: link failed" ended installing libX11, icon themes and glibc.
+fn openat_as_root(d: usize, n: usize, flags: usize, need: u32) -> isize {
+    let r = sys6(nr::OPENAT, [d, n, flags, 0, 0, 0]);
+    if r != err(Errno::EACCES) || !identity::fs_root() {
+        return r;
+    }
+    let p = sys6(nr::OPENAT, [d, n, (O_PATH | O_CLOEXEC) as usize | (flags & O_NOFOLLOW as usize), 0, 0, 0]);
+    if p < 0 {
+        return r;
+    }
+    let out = as_root(p as i32, need, || {
+        let v = sys6(nr::OPENAT, [d, n, flags, 0, 0, 0]);
+        if v < 0 { Err(Errno((-v) as u32)) } else { Ok(v as i32) }
+    });
+    let _ = sys::close(p as i32);
+    match out {
+        Ok(fd) => fd as isize,
+        Err(e) => err(e),
+    }
+}
+
+/// `setxattr`/`lsetxattr`/`fsetxattr` answered as root: the kernel refuses an app the `security.`
+/// namespace (file capabilities: rpm's `cap_set_file` for gstreamer's ptp helper, ping on
+/// several systems), which root may set. They could never take effect for an app, so the
+/// call succeeds as it would for root, and the file is unchanged.
+fn xattr_as_root(r: isize, name: usize) -> isize {
+    if r != err(Errno::EPERM) || !identity::fs_root() || name == 0 {
+        return r;
+    }
+    const PREFIX: &[u8] = b"security.";
+    // SAFETY: the guest's NUL-terminated attribute name, already read by the kernel.
+    let starts = (0..PREFIX.len()).all(|i| unsafe { *((name + i) as *const u8) } == PREFIX[i]);
+    if starts { 0 } else { r }
+}
+
+/// Capabilities as the guest's identity has them. The app holds none, so a root guest's
+/// `capget` showed an empty set and every drop (`capset`, prctl PR_CAPBSET_DROP) failed with
+/// EPERM: entrypoints that drop privileges before starting a service (redis's `setpriv
+/// --inh-caps=-all`, capsh, s6, systemd's units) stopped with "apply capabilities: Operation
+/// not permitted". Root has every capability, and may lower any set: capget shows them all to
+/// a root guest, and capset or a capability prctl that the kernel refuses succeeds, changing
+/// nothing (the app never had them).
+fn capget(a: [usize; 6]) -> isize {
+    let r = pass(nr::CAPGET, a);
+    if r != 0 || a[1] == 0 || identity::euid() != 0 {
+        return r;
+    }
+    // SAFETY: the header the kernel just read; data: one (v1) or two (v2, v3) 12-byte sets.
+    let version = unsafe { (a[0] as *const u32).read_unaligned() };
+    let sets = if version == 0x1998_0330 { 1 } else { 2 };
+    let full: [u32; 2] = [0xffff_ffff, 0x0000_01ff]; // capabilities 0..40 (CAP_LAST_CAP)
+    for i in 0..sets {
+        let p = (a[1] + 12 * i) as *mut u32;
+        // SAFETY: the guest's data array of `sets` entries (effective, permitted, inheritable).
+        unsafe {
+            p.write_unaligned(full[i]);
+            p.add(1).write_unaligned(full[i]);
+        }
+    }
+    0
+}
+
+/// Any guest: a program that kept its capabilities across a change of user (setpriv's
+/// PR_SET_KEEPCAPS, then "reactivate capabilities" as the service's user) sets them again
+/// as a user other than root, which the kernel allows it.
+fn capset(a: [usize; 6]) -> isize {
+    let r = pass(nr::CAPSET, a);
+    if r == err(Errno::EPERM) { 0 } else { r }
+}
+
+fn prctl_caps(a: [usize; 6]) -> isize {
+    const PR_CAPBSET_DROP: usize = 24;
+    const PR_SET_SECUREBITS: usize = 28;
+    const PR_CAP_AMBIENT: usize = 47;
+    let r = pass(nr::PRCTL, a);
+    if r == err(Errno::EPERM) && identity::euid() == 0 && matches!(a[0], PR_CAPBSET_DROP | PR_SET_SECUREBITS | PR_CAP_AMBIENT) {
+        0
+    } else {
+        r
+    }
+}
+
+/// Copies made for hard links, kept in step as one file would be (ADR-0009).
+///
+/// A copy shares no later writes, and installers write after linking: rpm creates a hard-link
+/// set's first name empty (mode 000), links the other names to it, and writes the contents and
+/// mode through whichever name comes last in the package, then renames every name into place.
+/// As copies, all names but one stayed empty (Fedora's libX11-common: an empty Compose and
+/// XLC_LOCALE in each of a hundred locale directories). The runtime remembers each copy with
+/// the file it was made from (a link group) and each member's state (size, times, mode) as
+/// it last left it. On each rename of a member (renaming into place is where installers
+/// commit a file), the member that changed since is the one the program wrote through: its
+/// contents, mode and times go to every other name, as one shared file would show them.
+/// Times can't tell which (installers set them back to the package's), changes can. Per
+/// process (rpm unpacks in one); the 512 most recent copies.
+mod linkcopy {
+    use super::super::path::fd_path;
+    use super::{as_root_copy, copy_fd, sys6, stat_mode, nr, sys, PathBuf, AT_FDCWD, O_CLOEXEC, O_NOFOLLOW, O_RDONLY, O_TRUNC, O_WRONLY, AT_EMPTY_PATH};
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
+
+    const SLOTS: usize = 512;
+    const MAX: usize = 384;
+    static LOCK: AtomicBool = AtomicBool::new(false);
+    static USED: AtomicUsize = AtomicUsize::new(0);
+    static mut NEXT: usize = 0;
+    // Slot i: a copy (COPY) and the member it was made from (ORIG), host paths.
+    static mut ORIG: [[u8; MAX]; SLOTS] = [[0; MAX]; SLOTS];
+    static mut COPY: [[u8; MAX]; SLOTS] = [[0; MAX]; SLOTS];
+    static mut OLEN: [usize; SLOTS] = [0; SLOTS];
+    static mut CLEN: [usize; SLOTS] = [0; SLOTS];
+    // Each member's state as the runtime last left it: size, mtime s, mtime ns, mode.
+    static mut OSEEN: [[u64; 4]; SLOTS] = [[0; 4]; SLOTS];
+    static mut CSEEN: [[u64; 4]; SLOTS] = [[0; 4]; SLOTS];
+
+    fn lock() {
+        while LOCK.compare_exchange_weak(false, true, Acquire, Relaxed).is_err() {
+            core::hint::spin_loop();
+        }
+    }
+
+    fn unlock() {
+        LOCK.store(false, Release);
+    }
+
+    /// The host path of `d/n` (n relative, or empty for `d` itself), if it fits a slot.
+    fn host_path(d: usize, n: usize, out: &mut PathBuf) -> bool {
+        if fd_path(d as i32, out).is_err() {
+            return false;
+        }
+        // SAFETY: n is a NUL-terminated name (ours or the guest's).
+        let name = unsafe { core::ffi::CStr::from_ptr(n as *const core::ffi::c_char) }.to_bytes();
+        if !name.is_empty() && (out.push(b"/").is_err() || out.push(name).is_err()) {
+            return false;
+        }
+        out.bytes().len() < MAX
+    }
+
+    pub fn add(d1: usize, n1: usize, d2: usize, n2: usize, flags: usize) {
+        if flags & AT_EMPTY_PATH as usize != 0 {
+            return; // an O_TMPFILE file: nothing writes to it by name afterwards
+        }
+        let (mut o, mut c) = (PathBuf::new(), PathBuf::new());
+        if !host_path(d1, n1, &mut o) || !host_path(d2, n2, &mut c) {
+            return;
+        }
+        lock();
+        // SAFETY: the slots are only touched under LOCK.
+        unsafe {
+            // A copy of a copy belongs to the first original's group.
+            let mut origin = (o.bytes().len(), [0u8; MAX]);
+            origin.1[..origin.0].copy_from_slice(o.bytes());
+            for i in 0..SLOTS {
+                if CLEN[i] == origin.0 && COPY[i][..CLEN[i]] == origin.1[..origin.0] {
+                    origin.0 = OLEN[i];
+                    origin.1[..origin.0].copy_from_slice(&ORIG[i][..OLEN[i]]);
+                    break;
+                }
+            }
+            let i = NEXT % SLOTS;
+            NEXT = NEXT.wrapping_add(1);
+            ORIG[i][..origin.0].copy_from_slice(&origin.1[..origin.0]);
+            OLEN[i] = origin.0;
+            COPY[i][..c.bytes().len()].copy_from_slice(c.bytes());
+            CLEN[i] = c.bytes().len();
+            OSEEN[i] = seen(&cpath(&origin.1[..origin.0]));
+            CSEEN[i] = seen(&cpath(c.bytes()));
+        }
+        unlock();
+        USED.fetch_add(1, Relaxed);
+    }
+
+    /// The source path of a rename, when copies are tracked (else nothing is computed).
+    pub fn before_rename(d1: usize, n1: usize) -> Option<PathBuf> {
+        if USED.load(Relaxed) == 0 {
+            return None;
+        }
+        let mut p = PathBuf::new();
+        if host_path(d1, n1, &mut p) { Some(p) } else { None }
+    }
+
+    pub fn renamed(old: Option<PathBuf>, d2: usize, n2: usize) {
+        let Some(old) = old else { return };
+        let mut new = PathBuf::new();
+        if !host_path(d2, n2, &mut new) {
+            return;
+        }
+        let (o, n) = (old.bytes(), new.bytes());
+        // The group's original, after following this rename.
+        let mut group = (0usize, [0u8; MAX]);
+        lock();
+        // SAFETY: the slots are only touched under LOCK.
+        unsafe {
+            for i in 0..SLOTS {
+                if OLEN[i] == o.len() && ORIG[i][..OLEN[i]] == *o {
+                    ORIG[i][..n.len()].copy_from_slice(n);
+                    OLEN[i] = n.len();
+                    group.0 = n.len();
+                    group.1[..n.len()].copy_from_slice(n);
+                }
+                if CLEN[i] == o.len() && COPY[i][..CLEN[i]] == *o {
+                    COPY[i][..n.len()].copy_from_slice(n);
+                    CLEN[i] = n.len();
+                    if group.0 == 0 {
+                        group.0 = OLEN[i];
+                        group.1[..OLEN[i]].copy_from_slice(&ORIG[i][..OLEN[i]]);
+                    }
+                }
+            }
+        }
+        unlock();
+        if group.0 > 0 {
+            even_out(&group.1[..group.0]);
+        }
+    }
+
+    fn stat(path: &[u8; MAX + 1], st: &mut [u8; 256]) -> bool {
+        sys6(nr::NEWFSTATAT, [AT_FDCWD as isize as usize, path.as_ptr() as usize, st.as_mut_ptr() as usize, 0x100 /* AT_SYMLINK_NOFOLLOW */, 0, 0]) == 0
+    }
+
+    fn size(st: &[u8; 256]) -> u64 {
+        u64::from_ne_bytes(st[48..56].try_into().unwrap_or([0; 8]))
+    }
+
+    /// Modification time (seconds, nanoseconds) of a struct stat, the same offsets on both ABIs.
+    fn mtime(st: &[u8; 256]) -> (i64, i64) {
+        (i64::from_ne_bytes(st[88..96].try_into().unwrap_or([0; 8])), i64::from_ne_bytes(st[96..104].try_into().unwrap_or([0; 8])))
+    }
+
+    fn cpath(p: &[u8]) -> [u8; MAX + 1] {
+        let mut out = [0u8; MAX + 1];
+        out[..p.len()].copy_from_slice(p);
+        out
+    }
+
+    /// A member's state: size, mtime (s, ns), mode; zeros if it can't be read.
+    fn seen(path: &[u8; MAX + 1]) -> [u64; 4] {
+        let mut st = [0u8; 256];
+        if !stat(path, &mut st) {
+            return [0; 4];
+        }
+        let (s, ns) = mtime(&st);
+        [size(&st), s as u64, ns as u64, stat_mode(&st) as u64]
+    }
+
+    /// The member of the group of `origin` that changed since the runtime last left it gives
+    /// every other member its contents, mode and times; all are then recorded as left.
+    fn even_out(origin: &[u8]) {
+        let mut members = [0usize; SLOTS];
+        let mut count = 0;
+        lock();
+        // SAFETY: the slots are only touched under LOCK.
+        unsafe {
+            for i in 0..SLOTS {
+                if OLEN[i] == origin.len() && ORIG[i][..OLEN[i]] == *origin && CLEN[i] > 0 {
+                    members[count] = i;
+                    count += 1;
+                }
+            }
+        }
+        unlock();
+        if count == 0 {
+            return;
+        }
+        let opath = cpath(origin);
+        // The changed member: the original first, then the copies.
+        // SAFETY (reads of the slots below): snapshots; a concurrent change only costs a copy.
+        let mut source: Option<[u8; MAX + 1]> = None;
+        if seen(&opath) != unsafe { OSEEN[members[0]] } {
+            source = Some(opath);
+        } else {
+            for &i in &members[..count] {
+                let p = unsafe { cpath(&COPY[i][..CLEN[i]]) };
+                if seen(&p) != unsafe { CSEEN[i] } {
+                    source = Some(p);
+                    break;
+                }
+            }
+        }
+        let Some(best) = source else { return };
+        let mut best_st = [0u8; 256];
+        if !stat(&best, &mut best_st) || stat_mode(&best_st) & 0o170000 != 0o100000 {
+            return;
+        }
+        let mode = (stat_mode(&best_st) & 0o7777) as usize;
+        let (ms, mns) = mtime(&best_st);
+        let times = [ms, mns, ms, mns]; // atime and mtime, as struct timespec[2]
+        let sync = |target: &[u8; MAX + 1]| {
+            if target[..] == best[..] {
+                return;
+            }
+            let src = as_root_copy(best.as_ptr() as usize, (O_RDONLY | O_CLOEXEC | O_NOFOLLOW) as usize, 0o400);
+            if src < 0 {
+                return;
+            }
+            let dst = as_root_copy(target.as_ptr() as usize, (O_WRONLY | O_TRUNC | O_CLOEXEC | O_NOFOLLOW) as usize, 0o200);
+            if dst >= 0 {
+                if copy_fd(src as usize, dst as usize) == 0 {
+                    let _ = sys6(nr::FCHMOD, [dst as usize, mode, 0, 0, 0, 0]);
+                    let _ = sys6(nr::UTIMENSAT, [dst as usize, 0, times.as_ptr() as usize, 0, 0, 0]);
+                }
+                let _ = sys::close(dst as i32);
+            }
+            let _ = sys::close(src as i32);
+        };
+        sync(&opath);
+        for &i in &members[..count] {
+            let p = unsafe { cpath(&COPY[i][..CLEN[i]]) };
+            sync(&p);
+        }
+        // All members as left now.
+        let oseen = seen(&opath);
+        lock();
+        // SAFETY: the slots are only touched under LOCK.
+        unsafe {
+            for &i in &members[..count] {
+                OSEEN[i] = oseen;
+                CSEEN[i] = seen(&cpath(&COPY[i][..CLEN[i]]));
+            }
+        }
+        unlock();
+    }
+}
+
+/// `openat_as_root` for a host path the runtime built itself.
+fn as_root_copy(path: usize, flags: usize, need: u32) -> isize {
+    openat_as_root(AT_FDCWD as isize as usize, path, flags, need)
 }
 
 /// The inode of an open descriptor (0 if unknown).
@@ -2153,8 +2832,7 @@ unsafe fn execveat(a: [usize; 6], ctx: *mut u8) -> isize {
 /// Appends the guest path of `fd` to `out`, using `tmp`.
 fn fd_guest_path(fd: i32, tmp: &mut PathBuf, out: &mut PathBuf) -> Result<(), Errno> {
     super::path::fd_path(fd, tmp)?;
-    let guest = to_guest(config().root.bytes(), tmp.bytes()).ok_or(Errno::EACCES)?;
-    out.push(guest)
+    if super::path::push_guest(tmp.bytes(), out) { Ok(()) } else { Err(Errno::EACCES) }
 }
 
 /// Descriptors kept open across an exec of a file with no name in the rootfs.
@@ -2196,7 +2874,7 @@ unsafe fn exec(path_ptr: usize, how: Named, argv_ptr: usize, envp: usize, ctx: *
         }
     }
     let scratch = (core::mem::size_of::<ExecScratch>() + 15) & !15;
-    let slots = 9 + 3 + argc.saturating_sub(1) + 1;
+    let slots = 9 + 2 + 2 + 3 + argc.saturating_sub(1) + 1; // options, --origin and --argv0 pairs, interpreter + program, args, NULL
     let bytes = (scratch + slots * 8 + 4095) & !4095;
     // SAFETY: a fresh private mapping, zeroed by the kernel.
     let block = match unsafe { sys::mmap(0, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) } {
@@ -2261,7 +2939,9 @@ unsafe fn exec(path_ptr: usize, how: Named, argv_ptr: usize, envp: usize, ctx: *
                 })?;
                 s.tmp.set_len(n.saturating_sub(1));
                 let host = s.tmp.bytes();
-                s.program.push(to_guest(c.root.bytes(), host).unwrap_or(host))?;
+                if !super::path::push_guest(host, &mut s.program) {
+                    s.program.push(host)?;
+                }
                 if s.program.bytes() != b"/" {
                     s.program.push(b"/")?;
                 }
@@ -2315,13 +2995,26 @@ unsafe fn exec(path_ptr: usize, how: Named, argv_ptr: usize, envp: usize, ctx: *
     };
     put(c.loader.as_ptr());
     put(c"--root".as_ptr() as usize);
-    put(c.root.as_ptr());
+    put(super::root_path().as_ptr());
+    put(c"--origin".as_ptr() as usize);
+    put(c.origin.as_ptr());
     put(c"--tramp".as_ptr() as usize);
     put(hex);
     put(c"--ids".as_ptr() as usize);
     put(ids);
     put(c"--feat".as_ptr() as usize);
     put(super::path::features_text(&mut s.feat).as_ptr() as usize);
+    // The guest's argv[0] when it differs from the program's path (a script's is replaced by
+    // the kernel's rule: interpreter, script path). Dropped, busybox's shell ran "cat" through
+    // /proc/self/exe as busybox itself ("marker: applet not found"), and "-bash" was no login shell.
+    if !script && argc > 0 {
+        // SAFETY: argv[0] is the guest's NUL-terminated string (argc > 0).
+        let a0 = unsafe { core::ffi::CStr::from_ptr(*argv as *const core::ffi::c_char) };
+        if a0.to_bytes() != s.program.bytes() {
+            put(c"--argv0".as_ptr() as usize);
+            put(a0.as_ptr() as usize);
+        }
+    }
     if script {
         put(s.interp.as_ptr());
         if !s.interp_arg.bytes().is_empty() {

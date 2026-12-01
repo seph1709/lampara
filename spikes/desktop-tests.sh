@@ -28,6 +28,14 @@ cc -O2 -static -o "$RFS/tmp/.t-selfexe" "$ROOT/spikes/regress/self_exe.c" || exi
 ln -sfn /tmp/.t-selfexe "$RFS/tmp/.t-selfexe-link"
 sh "$ROOT/spikes/rootfs-layout.sh" "$RFS" || exit 1   # dev/proc/sys links, run/shm: as the app sets it up
 cc -O2 -static -o "$RFS/tmp/.t-euid" "$ROOT/spikes/regress/euid.c" || exit 1
+cc -O2 -static -o "$RFS/tmp/.t-cred" "$ROOT/spikes/regress/scm_credentials.c" || exit 1
+cc -O2 -static -o "$RFS/tmp/.t-lw" "$ROOT/spikes/regress/link_then_write.c" || exit 1
+cc -O2 -static -o "$RFS/tmp/.t-us" "$ROOT/spikes/regress/unix_symlink.c" || exit 1
+rm -rf "$RFS/tmp/.crt"; mkdir -p "$RFS/tmp/.crt/bin"; cp "$FIX/amd64/pkg/usr/bin/busybox" "$RFS/tmp/.crt/bin/busybox"   # a root for chroot
+for a in sh cat; do ln -sf busybox "$RFS/tmp/.crt/bin/$a"; done; echo inside-chroot > "$RFS/tmp/.crt/marker"
+cc -std=gnu11 -O2 -static -o "$RFS/tmp/.t-svc" "$ROOT/spikes/guest/lampara_svc.c" || exit 1   # systemctl (lampara-svc)
+mkdir -p "$RFS/etc/systemd/system"
+printf '[Unit]\nDescription=Lampara test service\n[Service]\nEnvironment="W=up"\nExecStart=/bin/sh -c "echo $W; exec sleep 300"\nRestart=always\nRestartSec=0.2\n' > "$RFS/etc/systemd/system/lampara-test.service"
 cc -O2 -static -o "$RFS/tmp/.t-alt" "$ROOT/spikes/regress/altstack_nested.c" || exit 1
 cc -O2 -static -pthread -o "$RFS/tmp/.t-race" "$ROOT/spikes/regress/rename_race.c" || exit 1
 cc -O2 -static -o "$RFS/tmp/.t-legacy" "$ROOT/spikes/regress/legacy_calls.c" || exit 1
@@ -99,7 +107,9 @@ runtime_checks() {
   check "[$mode] root fd: dup2 onto it is refused"               0 "Bad file descriptor" "${G[@]}" /bin/bash -c 'exec 900</dev/null; cat /etc/debian_version'
   check "[$mode] low fd limit (soft and hard 256), then exec"    0 "exec-ok"  "${G[@]}" /bin/bash -c 'ulimit -n 256; /bin/echo exec-ok'
   check "[$mode] low soft fd limit keeps the guarded root fd"    0 "guarded 256" "${G[@]}" /bin/bash -c 'ulimit -S -n 256; /bin/sh -c "test -e /proc/self/fd/900 && echo guarded \$(ulimit -n)"'
-  check "[$mode] process name and cmdline are the program's (ps, pidof)" 0 "sleep|/usr/bin/sleep 3|pidof-ok" "${G[@]}" /bin/bash -c 'sleep 3 & p=$!; sleep 0.3; n=$(cat /proc/$p/comm); c=$(cd /proc && tr "\0" " " < $p/cmdline); test "$(pidof sleep)" = "$p" && o=pidof-ok; kill $p; echo "$n|${c% }|$o"'
+  check "[$mode] process name and cmdline are the program's (ps, pidof)" 0 "sleep|sleep 3|pidof-ok" "${G[@]}" /bin/bash -c 'sleep 3 & p=$!; sleep 0.3; n=$(cat /proc/$p/comm); c=$(cd /proc && tr "\0" " " < $p/cmdline); test "$(pidof sleep)" = "$p" && o=pidof-ok; kill $p; echo "$n|${c% }|$o"'
+  check "[$mode] mounts (LAMPARA_BINDS): a directory and a file, cwd shown at the target" 0 "in-dir|in-file|/tmp/.t-mnt" "${G[@]}" /bin/bash -c 'mkdir -p /tmp/.t-msrc /tmp/.t-mnt; echo in-dir > /tmp/.t-msrc/a; echo in-file > /tmp/.t-mfile; : > /tmp/.t-mf; LAMPARA_BINDS="/tmp/.t-mnt=/tmp/.t-msrc;/tmp/.t-mf=/tmp/.t-mfile" /bin/sh -c "cd /tmp/.t-mnt && echo \$(cat a)\|\$(cat /tmp/.t-mf)\|\$(pwd)"; rm -rf /tmp/.t-msrc /tmp/.t-mnt /tmp/.t-mfile /tmp/.t-mf'
+  check "[$mode] capability drops succeed for root (setpriv as in redis's entrypoint)" 0 "65534" "${G[@]}" /bin/sh -c 'setpriv --reuid=65534 --regid=65534 --clear-groups --inh-caps=-all id -u'
   check "[$mode] open with O_PATH|O_LARGEFILE (openat2 must not refuse it; Bun)" 0 "fd-ok" "${G[@]}" /usr/bin/perl -e 'my $p = "/etc/hostname"; my $fd = syscall(257, -100, $p, 010100000); print $fd >= 0 ? "fd-ok\n" : "failed: $!\n"'
   check "[$mode] own files look owned by the guest's user (stat, fstat)" 0 "0|0|0" "${G[@]}" /bin/bash -c 'echo x > /tmp/.t-own; open_fd() { perl -e "open(my \$f, \"<\", \"/tmp/.t-own\"); print((stat(\$f))[4])"; }; echo "$(stat -c %u /tmp)|$(stat -c %u /tmp/.t-own)|$(open_fd)"; rm -f /tmp/.t-own'
   check "[$mode] own data survives MADV_DONTNEED (segments mapped from the file)" 0 "image-ok" "${G[@]}" /tmp/.t-dontneed
@@ -129,6 +139,13 @@ runtime_checks() {
   check "[$mode] /sdcard and /storage are the phone's shared storage, not the distro's" 0 "host-storage" "${G[@]}" /bin/sh -c 'test -d /.lampara-only && ! ls /sdcard/ >/dev/null 2>&1 && ! ls /storage/emulated >/dev/null 2>&1 && ln -sfn /sdcard/x /tmp/.t-sd && ! cat /tmp/.t-sd 2>/dev/null; rm -f /tmp/.t-sd; echo host-storage'
   check "[$mode] /etc/mtab (a link to ../proc/self/mounts) shows the distro's mounts" 0 "/dev/root / " "${G[@]}" /bin/sh -c 'ln -sfn ../proc/self/mounts /etc/mtab; cat /etc/mtab'
   check "[$mode] POSIX shared memory lives in Ubuntu's /dev/shm (Android has none)" 0 "shm-ok" "${G[@]}" /usr/bin/perl -e 'open(my $f, ">", "/dev/shm/.t-shm$$") or die "open: $!"; print $f "x"; close $f; -e "/dev/shm/.t-shm$$" or die; unlink "/dev/shm/.t-shm$$"; print "shm-ok\n"'
+  check "[$mode] runtime: chroot (own root: pacman hooks; another: containers), applets by argv[0]" 0 "same-root-ok inside-chroot no-escape" "${G[@]}" /bin/sh -c 'chroot / /bin/true && printf same-root-ok; chroot /tmp/.crt /bin/sh -c "cat /marker; cat /../../etc/os-release 2>/dev/null || echo no-escape" | tr "\n" " " | sed "s/^/ /"; echo'
+  check "[$mode] runtime: Unix socket paths resolve inside the root (symlinks never reach the host)" 0 "connected" "${G[@]}" /tmp/.t-us
+  check "[$mode] runtime: argv[0] reaches the program (exec -a, login shells)" 0 "my-name login" "${G[@]}" /bin/bash -c '(exec -a my-name sleep 1) & sleep 0.3; printf "%s " $(tr "\0" " " < /proc/$!/cmdline | cut -d" " -f1); exec -a -bash bash -c "shopt -q login_shell && echo login"'
+  check "[$mode] runtime: root's mode change on the phone's own files succeeds, changing nothing (tmpfiles)" 0 "chmod-ok" "${G[@]}" /bin/sh -c 'chmod 0666 /dev/null && echo chmod-ok'
+  check "[$mode] systemctl (lampara-svc): start, restart on kill, journal, stop" 0 "active restarted up inactive" "${G[@]}" /bin/sh -c 'S=/tmp/.t-svc; $S stop lampara-test >/dev/null 2>&1; $S start lampara-test && a=$($S is-active lampara-test); m=$(cat /run/lampara-units/lampara-test.service.main); kill -9 $m; sleep 1.5; m2=$(cat /run/lampara-units/lampara-test.service.main); [ "$m" != "$m2" ] && r=restarted; j=$($S journalctl -u lampara-test -n 50 | grep -c "^up"); $S stop lampara-test; echo "$a $r $([ $j -ge 2 ] && echo up) $($S is-active lampara-test)"'
+  check "[$mode] runtime: hard links made before their contents show them (rpm's link set)" 0 "6 644 6 644 6 644" "${G[@]}" /tmp/.t-lw
+  check "[$mode] runtime: sendmsg SCM_CREDENTIALS as root is sent (D-Bus, XFCE settings)" 0 "sent 1, uid field 0" "${G[@]}" /tmp/.t-cred
   check "[$mode] set-user-ID programs run as root for any user (sudo, su, passwd)" 0 "65534 65534|65534 0" "${G[@]}" /bin/sh -c 'echo "$(su -s /bin/sh nobody -c /tmp/.t-euid)|$(su -s /bin/sh nobody -c /tmp/.t-euid-suid)"'
   check "[$mode] privileged ports move up 8000 (listen 80 -> 8080; localhost:80 reaches it)" 0 "hello over port 80" "${G[@]}" /usr/bin/perl -MIO::Socket::INET -e 'my $s = IO::Socket::INET->new(LocalAddr => "127.0.0.1", LocalPort => 80, Listen => 1, ReuseAddr => 1) or die "listen: $!"; if (!fork) { my $c = IO::Socket::INET->new(PeerAddr => "127.0.0.1", PeerPort => 80) or die "connect: $!"; print $c "hello over port 80\n"; exit 0 } my $c = $s->accept; print scalar <$c>; wait'
   check "[$mode] nested trap with an alternate signal stack returns (Bun, Go, Rust threads)" 0 "altstack-ok" "${G[@]}" /usr/bin/timeout -s KILL 10 /tmp/.t-alt
@@ -174,6 +191,7 @@ G=("$L" --root "$RFS")
 # Android's own filter traps with SIGSYS; the runtime must answer ENOSYS (found on device)
 check "android-like filter: static busybox runs"   0   "hello"             "$AL" "$L" "$FIX/amd64/pkg/usr/bin/busybox" echo hello
 check "android-like filter: blocked call reported" 0   "platform blocked syscall" env LAMPARA_DEBUG=1 "$AL" "$L" "$FIX/amd64/pkg/usr/bin/busybox" true
+check "android-like filter: a refused call answered by its replacement is reported (dup2)" 0 "answered by its replacement" env LAMPARA_DEBUG=1 "$AL" "${G[@]}" /bin/bash -c 'exec 3>&1; echo done'
 check "android-like filter: full runtime + rootfs" 0   "PRETTY_NAME=\"Ubuntu" "$AL" "${G[@]}" /bin/bash -c 'seq 1000 | sort -rn --parallel=4 | head -1 >/dev/null && cat /etc/os-release'
 check "missing program reports ENOENT"             126 "errno 2"           "$L" /no/such/program
 check "non-ELF file is rejected"                   126 "not an ELF"        "$L" /etc/hostname

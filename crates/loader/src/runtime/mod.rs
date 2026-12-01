@@ -45,6 +45,9 @@ pub struct Config {
     pub root_fd: i32,
     /// Canonical host path of the rootfs, no trailing slash.
     pub root: PathBuf,
+    /// The session's original root (the distribution), which a chroot does not move and every
+    /// program after it inherits (`--origin`): where container mounts' sources are.
+    pub origin: PathBuf,
     /// Host path of the loader executable, for re-entering it on `execve`.
     pub loader: PathBuf,
     /// The guest path of the running program, answered for `/proc/self/exe`.
@@ -58,6 +61,48 @@ struct Global(UnsafeCell<Option<Config>>);
 // afterwards (including from signal handlers on other threads).
 unsafe impl Sync for Global {}
 static CONFIG: Global = Global(UnsafeCell::new(None));
+
+/// The root after a `chroot` (handler::chroot): the process's own, unlike the session's.
+struct Chroot(UnsafeCell<Option<PathBuf>>);
+// SAFETY: written by `chroot`, which a process calls before it runs anything inside the new root;
+// a thread reading it while another moves the root may see either (as with any chroot race).
+unsafe impl Sync for Chroot {}
+static CHROOT: Chroot = Chroot(UnsafeCell::new(None));
+
+/// The host path of the process's root: the session's, or where `chroot` moved it.
+pub fn root_path() -> &'static PathBuf {
+    // SAFETY: see `Chroot`.
+    match unsafe { &*CHROOT.0.get() } {
+        Some(p) => p,
+        None => &config().root,
+    }
+}
+
+/// Moves the process's root path (its descriptor is moved by the caller).
+pub fn set_root_path(p: PathBuf) {
+    // SAFETY: see `Chroot`.
+    unsafe { *CHROOT.0.get() = Some(p) };
+}
+
+struct Origin(UnsafeCell<Option<PathBuf>>);
+// SAFETY: written once by the loader's single thread before `start`.
+unsafe impl Sync for Origin {}
+static ORIGIN: Origin = Origin(UnsafeCell::new(None));
+
+/// The session's original root given by the program that started this one (`--origin`).
+pub fn set_origin(path: &[u8]) {
+    let mut p = PathBuf::new();
+    if p.push(path).is_ok() {
+        // SAFETY: see `Origin`.
+        unsafe { *ORIGIN.0.get() = Some(p) };
+    }
+}
+
+/// Whether `start` has stored the configuration (the loader's own early lookups run before).
+pub fn configured() -> bool {
+    // SAFETY: see `Global`.
+    unsafe { &*CONFIG.0.get() }.is_some()
+}
 
 /// The session configuration. Only called after `start` stored it.
 pub fn config() -> &'static Config {
@@ -134,17 +179,74 @@ pub fn netlink_like_android(on: bool) {
     netlink::set_like_android(on);
 }
 
+/// Port rewrites for a container's programs (`LAMPARA_PORTS`, "80:8081,443:8443"): a bind to
+/// the first port of a pair binds the second, and a local connect to it reaches the second.
+pub fn set_port_map(text: &[u8]) {
+    handler::set_port_map(text);
+}
+
+/// A container's own loopback address (`LAMPARA_IP`): its servers listen there and its
+/// loopback connections go there, so containers can use the same ports (handler.rs).
+pub fn set_own_ip(text: &[u8]) {
+    handler::set_own_ip(text);
+}
+
+/// A container's mounts (`LAMPARA_BINDS`, "target=source;…"; path.rs).
+pub fn set_binds(text: &[u8]) {
+    path::set_binds(text);
+}
+
 /// Reports platform-blocked syscalls on stderr (`LAMPARA_DEBUG=1`).
 pub fn set_debug(on: bool) {
     DEBUG.store(on, Ordering::Relaxed);
 }
 
-/// Called by the handler when Android's filter, not ours, trapped a syscall.
-fn note_platform_block(number: usize) {
+/// Called by the handler when it refuses a call itself (chroot elsewhere, mount, ...):
+/// reported with `LAMPARA_DEBUG=1`, so a program that hits one is found by name instead of by
+/// a vague failure (pacman's hooks failed on chroot with only "command failed").
+fn note_refusal(number: usize, errno: u32) {
     if !DEBUG.load(Ordering::Relaxed) {
         return;
     }
-    let mut line = [0u8; 64];
+    let mut line = [0u8; 96];
+    let mut n = 0;
+    let put = |b: &[u8], line: &mut [u8; 96], n: &mut usize| {
+        line[*n..*n + b.len()].copy_from_slice(b);
+        *n += b.len();
+    };
+    put(b"lampara: refused syscall ", &mut line, &mut n);
+    let mut digits = [0u8; 20];
+    for v in [number, errno as usize] {
+        let mut d = 0;
+        let mut x = v;
+        loop {
+            digits[d] = b'0' + (x % 10) as u8;
+            d += 1;
+            x /= 10;
+            if x == 0 {
+                break;
+            }
+        }
+        while d > 0 {
+            d -= 1;
+            line[n] = digits[d];
+            n += 1;
+        }
+        if v == number {
+            put(b" with errno ", &mut line, &mut n);
+        }
+    }
+    put(b"\n", &mut line, &mut n);
+    let _ = sys::write_all(2, &line[..n]);
+}
+
+/// Called by the handler when Android's filter, not ours, trapped a syscall: `translated` when
+/// the runtime answered it through its replacement (legacy.rs), else it got ENOSYS.
+fn note_platform_block(number: usize, translated: bool) {
+    if !DEBUG.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut line = [0u8; 96]; // prefix 34 + up to 20 digits + suffix up to 30
     let prefix = b"lampara: platform blocked syscall ";
     line[..prefix.len()].copy_from_slice(prefix);
     let mut n = prefix.len();
@@ -164,7 +266,7 @@ fn note_platform_block(number: usize) {
         line[n] = digits[d];
         n += 1;
     }
-    let suffix = b", answered ENOSYS\n";
+    let suffix: &[u8] = if translated { b", answered by its replacement\n" } else { b", answered ENOSYS\n" };
     line[n..n + suffix.len()].copy_from_slice(suffix);
     n += suffix.len();
     let _ = sys::write_all(2, &line[..n]);
@@ -271,9 +373,16 @@ pub fn start(
     let mut root = PathBuf::new();
     path::fd_path(root_fd, &mut root)?;
     let exe = resolved_exe(root_fd, exe, &root)?;
+    let mut origin = PathBuf::new();
+    // SAFETY: written by set_origin before start, single-threaded.
+    match unsafe { &*ORIGIN.0.get() } {
+        Some(o) => origin.push(o.bytes())?,
+        None => origin.push(root.bytes())?,
+    }
     let config = Config {
         root_fd,
         root,
+        origin,
         loader: PathBuf::from_cstr(loader_path)?,
         exe,
         trampoline,
