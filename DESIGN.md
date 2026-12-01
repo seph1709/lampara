@@ -1,26 +1,38 @@
 # Design
 
 The Lampara console (`spikes/android-harness/.../UbuntuActivity.java`). Mode: Operate. Look:
-a modern developer tool (VS Code, Warp): neutral surfaces, subtle borders, one accent, plain
-type. Light by default; dark in Settings (Appearance, Dark theme), which recreates the screen
-while the sessions run on.
+a modern developer tool lit by a lamp: neutral surfaces, subtle borders, one accent (the
+lamp's amber), plain type. Light by default; dark in Settings (Appearance, Dark theme), which
+recreates the screen while the sessions run on.
+
+## Brand
+
+- **Mark:** an oil lamp seen from the side, its flame the one warm light on a dark body
+  (`res/drawable/ic_launcher_foreground.xml`, `lamp_mark.xml`, `ic_notification.xml`; the
+  launcher background is the lamp's night, `#191714`). The name is written `lampara`,
+  lowercase, system sans medium.
+- **Distributions** are shown by their own marks in their own colours (`Brand.java`,
+  `res/drawable/logo_*.xml` from the Simple Icons collection, BlackArch's and Chimera's from
+  their sites), never recoloured: on a pale wash of their colour (light theme) or a light
+  badge (dark theme); marks too light for those (Parrot, BlackArch) sit on the lamp's night.
+  Path data keeps every number and arc flag separated (Android's parser needs it).
 
 ## Tokens (`Theme.java`, set by `Theme.apply(light)` before the screen is built)
 
 | Token | Light | Dark | Use |
 |---|---|---|---|
-| GROUND | `#FFFFFF` | `#111214` | terminal background |
-| SURFACE | `#F6F7F9` | `#18191C` | top bar, extra keys, system bars |
-| RAISED | `#FFFFFF` | `#202125` | menus and dialogs |
-| HAIRLINE | `#DEE1E6` | `#2E3035` | dividers |
-| HAIRLINE_STRONG | `#C4C9D0` | `#484B52` | panel borders, floating controls |
-| INK | `#1F2328` | `#E6E8EB` | commands, labels, icons |
-| OUTPUT | `#24292F` | `#CCCFD4` | program output |
-| DIM | `#616972` | `#8E949D` | details, cwd, headings (4.5:1 or more) |
-| CODE_RUNNING | `#D4A72C` | `#E3B341` | running |
+| GROUND | `#FFFFFF` | `#12110F` | terminal background |
+| SURFACE | `#F6F7F9` | `#1A1815` | top bar, Home, extra keys, system bars |
+| RAISED | `#FFFFFF` | `#23201C` | menus, dialogs, Home's cards |
+| HAIRLINE | `#DEE1E6` | `#2F2B26` | dividers |
+| HAIRLINE_STRONG | `#C4C9D0` | `#48423A` | panel borders, outlined buttons |
+| INK | `#1F2328` | `#EEE8DF` | commands, labels, icons |
+| OUTPUT | `#24292F` | `#D3CCC1` | program output |
+| DIM | `#616972` | `#9A9287` | details, cwd, headings (4.5:1 or more) |
+| CODE_RUNNING | `#0969DA` | `#4C9BFF` | running |
 | CODE_OK | `#1A7F37` | `#3FB950` | done, exit 0 |
 | CODE_FAILED | `#CF222E` | `#F85149` | failed, destructive actions |
-| CODE_SYSTEM | `#0969DA` | `#388BFD` | the accent: Lampara's messages, selection, switches |
+| CODE_SYSTEM | `#F5A524` | `#F5A524` | the lamp: Lampara's accent (its messages, primary buttons, selection, the armed key); as text `#9A5800` on light |
 
 Each code colour means one thing everywhere. Don't use them for decoration.
 
@@ -28,7 +40,8 @@ Each code colour means one thing everywhere. Don't use them for decoration.
 
 - The system sans for the interface: the wordmark (15sp medium), panel titles (16sp medium),
   rows (15sp, details 12.5sp), group headings (12sp medium, DIM). Plain case, no tracking.
-- System monospace for everything a terminal shows and for the extra keys.
+- JetBrains Mono (bundled in `assets/fonts`, OFL) for everything a terminal shows and for the
+  extra keys: made for code, with distinct 0/O and 1/l/I.
 
 ## Panels (`Sheet.java`)
 
@@ -37,9 +50,23 @@ soft shadow. The menu drops from its button (288dp wide); everything else is a d
 over a light scrim. They appear and go at once: no slide, no fade. Rows are 48dp touch
 targets; groups are set off by a divider and a small heading.
 
+## Home (`HomeView.java`)
+
+The app opens on Home, which lies over the console; Back from a terminal returns to it (the
+sessions run on). Under a 56dp bar (the lamp mark, `lampara`, the menu):
+
+1. **Your systems:** a card per installed system: its mark on a 44dp tile, its name, whether it
+   runs (a blue dot, its sessions) and its size; Open terminal (or Start) in amber, Desktop, and
+   more (back up, remove).
+2. **Docker**, where a system has it: a night card that opens that system's terminal.
+3. **Add a system:** a grid of four per row, each a mark and a short name; a tap installs it in
+   a session of its own while the others run on.
+4. Restore a system from a backup.
+
 ## Structure
 
-The top bar (56dp) holds the Lampara wordmark, the current directory and the menu. Below it,
+The top bar (56dp) holds Back (to Home), the system's mark on a 28dp tile, its name, the
+current directory (with the code strip) and the menu. Below it,
 in order:
 
 1. a hairline;

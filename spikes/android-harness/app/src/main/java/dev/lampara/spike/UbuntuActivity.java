@@ -70,6 +70,98 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
     private boolean commandRunning;
     private String cwd = "";
 
+    // ------------------------------------------------------------------ home
+    //
+    // Home lies over the console: the systems on the phone, and those that can be added
+    // (HomeView). The app opens on it; Back from a terminal returns to it.
+
+    private HomeView home;
+    private FrameLayout logoSlot;
+    private TextView title;
+    private String logoShown = "";
+    /** Whether Home was showing: kept across a recreated screen (theme change, rotation). */
+    private static boolean homeOpen = true;
+
+    void showHome() {
+        Sheet.clear();
+        home.refresh();
+        home.setVisibility(View.VISIBLE);
+        homeOpen = true;
+        android.view.inputmethod.InputMethodManager imm = getSystemService(android.view.inputmethod.InputMethodManager.class);
+        if (imm != null) imm.hideSoftInputFromWindow(home.getWindowToken(), 0);
+    }
+
+    void hideHome() {
+        home.setVisibility(View.GONE);
+        homeOpen = false;
+        term.requestFocus();
+    }
+
+    boolean homeShown() {
+        return home != null && home.getVisibility() == View.VISIBLE;
+    }
+
+    /** The terminal of `d`: its session if one is open, else a new one in it. */
+    private void openIn(Distro d) {
+        hideHome();
+        for (Tab t : tabs) {
+            if (t.distro == d && t.session != null && t.session.running()) {
+                if (t != current) showTab(t);
+                return;
+            }
+        }
+        if (distro == d && session != null && session.running()) return;
+        if (session == null || !session.running()) {
+            switchTo(d); // the shown session has ended (or never started): reuse it
+            return;
+        }
+        newTabIn(d);
+    }
+
+    private final HomeView.Host homeHost = new HomeView.Host() {
+        @Override public java.util.List<Distro> distros() {
+            return Distro.available(Distro.deviceArch(Build.SUPPORTED_ABIS[0]));
+        }
+        @Override public boolean installed(Distro d) { return UbuntuActivity.this.installed(d); }
+        @Override public int sessionsIn(Distro d) {
+            int n = 0;
+            for (Tab t : tabs) if (t.distro == d && t.session != null && t.session.running()) n++;
+            return n;
+        }
+        @Override public String sizeOf(Distro d) { return sizeText(d); }
+        @Override public boolean hasDocker(Distro d) { return new File(rootfs(d), "usr/bin/docker").exists(); }
+        @Override public void openTerminal(Distro d) { openIn(d); }
+        @Override public void openDesktop(Distro d) {
+            openIn(d);
+            UbuntuActivity.this.openDesktop();
+        }
+        @Override public void distroActions(Distro d) { chooseDistro(d); }
+        @Override public void install(Distro d) {
+            hideHome();
+            if (chosen() == null) {
+                chooseDistro(d); // the first system: in the session already open
+                return;
+            }
+            // In a session of its own: the ones running carry on.
+            saveCurrent();
+            Tab tab = new Tab();
+            tab.distro = d;
+            tabs.add(tab);
+            current = tab;
+            session = sessionFor(tab);
+            distro = d;
+            cwd = "";
+            commandRunning = false;
+            strip.state = CodeStrip.State.SYSTEM;
+            term.attach(session, UbuntuActivity.this);
+            showTabCount();
+            showStatus();
+            new Thread(() -> UbuntuActivity.this.install(d), "install").start();
+        }
+        @Override public void menu(View anchor) { showMenu(anchor); }
+        @Override public void restore() { pickBackup(); }
+    };
+
     /** The distribution the terminal runs; each is installed in its own folder. */
     private Distro distro = Distro.UBUNTU;
 
@@ -105,6 +197,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         // widgets) and Lampara's colours.
         boolean dark = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(KEY_DARK, false);
         Theme.apply(!dark);
+        Theme.init(this);
         setTheme(dark ? android.R.style.Theme_DeviceDefault_NoActionBar : android.R.style.Theme_DeviceDefault_Light_NoActionBar);
         super.onCreate(state);
         installCrashReporter();
@@ -125,6 +218,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
                 showStatus();
                 showTabCount();
                 if (commandRunning && animations()) status.postDelayed(pulse, PULSE_MS);
+                if (homeOpen) showHome();
             });
             return;
         }
@@ -140,8 +234,9 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
                 startShell();
             } else {
                 system("Welcome to Lampara. Choose a Linux distribution to install.");
-                showDistros(true);
             }
+            showStatus();
+            showHome(); // the app opens on Home
         });
     }
 
@@ -381,7 +476,14 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
 
     /** Opens another shell in the shown distribution and shows it. */
     void newTab() {
+        newTabIn(distro);
+    }
+
+    /** Opens a shell in `d` and shows it. */
+    void newTabIn(Distro d) {
         saveCurrent();
+        distro = d;
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(DISTRO_KEY, d.id).apply();
         Tab tab = new Tab();
         tab.distro = distro;
         tabs.add(tab);
@@ -479,6 +581,10 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
     @android.annotation.SuppressLint("GestureBackNavigation")
     public void onBackPressed() {
         if (Sheet.back()) return;
+        if (!homeShown()) {
+            showHome(); // Back from a terminal: to Home; the session runs on
+            return;
+        }
         super.onBackPressed();
     }
 
@@ -547,8 +653,11 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Theme.GROUND);
+        // The console and Home over it, in one frame.
+        FrameLayout frame = new FrameLayout(this);
+        frame.setBackgroundColor(Theme.SURFACE);
         // System bars and the keyboard: pad by their insets (edge-to-edge on Android 15+).
-        root.setOnApplyWindowInsetsListener((v, insets) -> {
+        frame.setOnApplyWindowInsetsListener((v, insets) -> {
             if (Build.VERSION.SDK_INT >= 30) {
                 android.graphics.Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.ime());
                 v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
@@ -586,7 +695,11 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         keysRow = extraKeys();
         root.addView(keysRow, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        setContentView(root);
+        frame.addView(root, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        home = new HomeView(this, homeHost);
+        home.setVisibility(View.GONE);
+        frame.addView(home, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        setContentView(frame);
         // Dark icons on the light theme's bars (the window's controller exists once it has content).
         if (Build.VERSION.SDK_INT >= 30) {
             int both = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
@@ -604,21 +717,30 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
     private View topBar() {
         LinearLayout bar = new LinearLayout(this);
         bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setPadding(dp(16), 0, dp(4), 0);
-        TextView mark = new TextView(this);
-        mark.setText("Lampara");
-        mark.setTextColor(Theme.INK);
-        Theme.ui(mark, 15, true);
-        mark.setOnClickListener(v -> tapTitle());
-        bar.addView(mark);
+        bar.setPadding(dp(4), 0, dp(4), 0);
+        // Back to Home, the system's own mark, its name, and where the shell is.
+        View back = iconButton(Icons.Kind.LEFT, "Your systems", v -> showHome());
+        bar.addView(back, new LinearLayout.LayoutParams(dp(44), dp(48)));
+        logoSlot = new FrameLayout(this);
+        bar.addView(logoSlot, new LinearLayout.LayoutParams(dp(28), dp(28)));
+        LinearLayout names = new LinearLayout(this);
+        names.setOrientation(LinearLayout.VERTICAL);
+        names.setPadding(dp(10), 0, dp(8), 0);
+        title = new TextView(this);
+        title.setTextColor(Theme.INK);
+        Theme.ui(title, 14.5f, true);
+        title.setSingleLine(true);
+        title.setEllipsize(TextUtils.TruncateAt.END);
+        title.setOnClickListener(v -> tapTitle());
+        names.addView(title);
         status = new TextView(this);
         status.setTextColor(Theme.DIM);
         status.setTypeface(Theme.MONO);
-        status.setTextSize(13);
-        status.setPadding(dp(16), 0, dp(8), 0);
+        status.setTextSize(12);
         status.setSingleLine(true);
         status.setEllipsize(TextUtils.TruncateAt.START); // the end of a path is the part that matters
-        bar.addView(status, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        names.addView(status);
+        bar.addView(names, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         // Sessions: a count in a small outlined box, shown once there are two or more.
         tabCount = new TextView(this);
         tabCount.setTypeface(Theme.MONO);
@@ -900,11 +1022,15 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
     private void showStatus() {
         String dir = cwd.equals("/root") ? "~" : cwd.startsWith("/root/") ? "~" + cwd.substring(5) : cwd;
         // Which distribution, then where in it: with several installed, never in doubt.
-        String name = distro.id;
-        SpannableString s = new SpannableString("   " + name + "  " + dir);
+        title.setText(HomeView.shortName(distro));
+        if (!distro.id.equals(logoShown)) {
+            logoSlot.removeAllViews();
+            logoSlot.addView(Brand.tile(this, distro.id, 28, 18), new FrameLayout.LayoutParams(dp(28), dp(28)));
+            logoShown = distro.id;
+        }
+        SpannableString s = new SpannableString("   " + (dir.isEmpty() ? "~" : dir));
         if (strip.blockPx() == 1) strip.setBlockPx(dp(5));
         s.setSpan(strip, 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        s.setSpan(new android.text.style.ForegroundColorSpan(Theme.OUTPUT), 3, 3 + name.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         status.setText(s);
     }
 
@@ -930,7 +1056,10 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
 
     /** Lampara's own messages in the terminal: a blue block, then the text. */
     void system(String text) {
-        runOnUiThread(() -> session.print("\033[38;2;52;98;214m■\033[0m \033[1mLampara\033[0m  " + text + "\n"));
+        // The lamp's amber marks Lampara's own lines (Theme.CODE_SYSTEM).
+        int c = Theme.CODE_SYSTEM;
+        String lamp = "\033[38;2;" + android.graphics.Color.red(c) + ";" + android.graphics.Color.green(c) + ";" + android.graphics.Color.blue(c) + "m■\033[0m";
+        runOnUiThread(() -> session.print(lamp + " \033[1mLampara\033[0m  " + text + "\n"));
     }
 
     /** Plain text from the app (install progress) in the terminal. */

@@ -102,7 +102,7 @@ final class TerminalView extends View {
         handleLeft = tinted(ta.getDrawable(0));
         handleRight = tinted(ta.getDrawable(1));
         ta.recycle();
-        paint.setTypeface(Typeface.MONOSPACE);
+        paint.setTypeface(Theme.MONO); // JetBrains Mono once Theme.init has run
         setTextSize(13);
         gestures = new GestureDetector(c, new GestureDetector.SimpleOnGestureListener() {
             @Override

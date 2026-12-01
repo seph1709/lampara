@@ -1,21 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Lampara: a shell prompt and its block cursor. 108dp adaptive canvas; the art stays inside
-     the 66dp safe circle so every launcher mask (circle, squircle, teardrop) keeps it whole. -->
-<vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="108dp"
-    android:height="108dp"
-    android:viewportWidth="108"
-    android:viewportHeight="108">
-    <!-- The prompt: Theme.INK -->
-    <path
-        android:pathData="M35,39 L51,54 L35,69"
-        android:strokeColor="#F2F2F2"
-        android:strokeWidth="7"
-        android:strokeLineCap="round"
-        android:strokeLineJoin="round"
-        android:fillColor="#00000000" />
-    <!-- The cursor (an underscore, so it never reads as a media 'skip' bar), the lamp's light: Theme.CODE_RUNNING -->
-    <path
-        android:pathData="M59,63 L77,63 L77,70 L59,70 Z"
-        android:fillColor="#E8C21B" />
+<!-- Lampara: an oil lamp seen from the side, its flame the one warm light (Theme's lamp amber).
+     108dp adaptive canvas; the art is scaled into the 66dp safe circle so every launcher mask keeps it whole. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <group android:scaleX="0.78" android:scaleY="0.78" android:pivotX="51.5" android:pivotY="54.5" android:translateX="2.5" android:translateY="-0.5">
+        <path android:fillColor="#F5A524" android:fillAlpha="0.2" android:pathData="M82,18 a22,22 0 1,0 0.01,0 Z" />
+        <path android:fillColor="#F5A524" android:pathData="M82,26 C88,34 89,39 86,44 C84.5,46.5 80.5,46.5 79,44 C76,39 77,34 82,26 Z" />
+        <path android:fillColor="#F3EDE2" android:pathData="M22,64 C22,54 40,50 56,54 L78,47 C83,45.5 85,49 82,52 L68,63 C64,72 50,76 36,74 C27,73 22,69 22,64 Z" />
+        <path android:strokeColor="#F3EDE2" android:strokeWidth="4.5" android:strokeLineCap="round" android:fillColor="#00000000" android:pathData="M28,59 C14,57 14,43 27,47" />
+        <path android:fillColor="#F3EDE2" android:pathData="M36,74 L60,74 L64,83 L32,83 Z" />
+    </group>
 </vector>
