@@ -10,7 +10,7 @@ out="$(printf 'unalias ls\nsource ~/.bashrc\nalias ls >/dev/null && echo RELOADE
 rm -f "$3/tmp/lampara-bashrc"
 esc="$(printf '\033')"; bel="$(printf '\007')"
 case "$out" in *RELOADED*) ;; *) echo "FAIL: source ~/.bashrc did not reload it"; exit 1 ;; esac
-case "$out" in *"${esc}]133;C${bel}"*) ;; *) echo "FAIL: no command-start mark"; exit 1 ;; esac
+case "$out" in *"${esc}]133;C${bel}"*|*"${esc}]133;C;"*) ;; *) echo "FAIL: no command-start mark"; exit 1 ;; esac
 case "$out" in *"${esc}]133;D;1${bel}"*) ;; *) echo "FAIL: no status mark for false"; exit 1 ;; esac
 case "$out" in *"${esc}]7;file://"*"/tmp${bel}"*) ;; *) echo "FAIL: no directory mark after cd /tmp"; exit 1 ;; esac
 echo "console bash ok"

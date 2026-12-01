@@ -2,7 +2,7 @@
 //! that decide where a guest path points.
 
 use core::ffi::CStr;
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use syscall_abi::consts::*;
 use syscall_abi::{self as sys, nr, syscall6, Errno};
@@ -281,7 +281,8 @@ fn usable(n: usize, a: [usize; 6]) -> bool {
 }
 
 pub fn have_openat2() -> bool {
-    OPENAT2.load(Ordering::Relaxed) == 1
+    // The kernel knows nothing of a container's mounts: with mounts, every path is walked here.
+    OPENAT2.load(Ordering::Relaxed) == 1 && BIND_N.load(Ordering::Relaxed) == 0
 }
 
 pub fn have_faccessat2() -> bool {
@@ -340,7 +341,7 @@ pub fn open_in_root(root_fd: i32, path: &CStr, flags: u32, mode: u32) -> Result<
     }
     let creates = flags & O_CREAT != 0 || flags & O_TMPFILE_BASE != 0;
     let mode = if creates { mode & 0o7777 } else { 0 };
-    if OPENAT2.load(Ordering::Relaxed) == 1 {
+    if have_openat2() {
         let how = sys::OpenHow {
             flags: openat_flags(flags) as u64,
             // openat2 rejects a mode without O_CREAT/O_TMPFILE; glibc may pass leftovers.
@@ -426,6 +427,13 @@ const MAX_DEPTH: usize = 128;
 /// Not atomic against concurrent renames in the rootfs; Lampara's runtime is a compatibility
 /// layer inside the app sandbox, not a security boundary (ADR-0005).
 pub fn resolve(root_fd: i32, path: &[u8], follow_last: bool) -> Result<At, Errno> {
+    // Mounts apply to the guest's paths: the loader's own lookups before `start` stored the
+    // configuration (which names the session's root, the mounts' base) see none.
+    resolve_inner(root_fd, path, follow_last, BIND_N.load(Ordering::Relaxed) > 0 && super::configured())
+}
+
+/// The walk; with `binds`, a directory that is a mount target is entered at its source.
+fn resolve_inner(root_fd: i32, path: &[u8], follow_last: bool, binds: bool) -> Result<At, Errno> {
     let mut stack = [root_fd; MAX_DEPTH];
     let mut depth = 0usize;
     let close_all = |stack: &[i32; MAX_DEPTH], depth: usize| {
@@ -494,7 +502,7 @@ pub fn resolve(root_fd: i32, path: &[u8], follow_last: bool) -> Result<At, Errno
         let comp_len = comp.len();
 
         if is_last && !follow_last {
-            return Ok(At::keep(&stack, depth, &name[..comp_len]));
+            return Ok(final_at(binds, &stack, depth, &name[..comp_len]));
         }
 
         // An inner component is nearly always a plain directory: open it first, one syscall.
@@ -520,7 +528,7 @@ pub fn resolve(root_fd: i32, path: &[u8], follow_last: bool) -> Result<At, Errno
             match fd {
                 Ok(fd) => {
                     depth += 1;
-                    stack[depth] = fd as i32;
+                    stack[depth] = if binds { mount_switch(fd as i32) } else { fd as i32 };
                     continue;
                 }
                 Err(Errno::ENOTDIR) => {} // a symlink, or a file: the link check decides
@@ -573,7 +581,7 @@ pub fn resolve(root_fd: i32, path: &[u8], follow_last: bool) -> Result<At, Errno
             // returned as it is; an inner one must be a directory to go on.
             Err(e) if e == Errno::EINVAL || (e == Errno::ENOENT && is_last) => {
                 if is_last {
-                    return Ok(At::keep(&stack, depth, &name[..comp_len]));
+                    return Ok(final_at(binds, &stack, depth, &name[..comp_len]));
                 }
                 if depth + 1 >= MAX_DEPTH {
                     close_all(&stack, depth);
@@ -594,7 +602,7 @@ pub fn resolve(root_fd: i32, path: &[u8], follow_last: bool) -> Result<At, Errno
                 match fd {
                     Ok(fd) => {
                         depth += 1;
-                        stack[depth] = fd as i32;
+                        stack[depth] = if binds { mount_switch(fd as i32) } else { fd as i32 };
                     }
                     Err(e) => {
                         close_all(&stack, depth);
@@ -607,6 +615,186 @@ pub fn resolve(root_fd: i32, path: &[u8], follow_last: bool) -> Result<At, Errno
                 return Err(e);
             }
         }
+    }
+}
+
+// ------------------------------------------------------------------ container mounts (ADR-0023)
+//
+// A container's volumes and bind mounts (`LAMPARA_BINDS`: "target=source;…", targets inside
+// the container's root, sources inside the session's original root). The walk enters a
+// directory that is a mount target (same device and inode as the target in the container's
+// root) at the mount's source instead: no path bookkeeping on the walk's small stack, and it
+// holds through symlinks and `..`. Set once at the loader's start, before the guest runs.
+
+const MAX_BINDS: usize = 16;
+const BIND_PATH: usize = 512;
+static BIND_N: AtomicUsize = AtomicUsize::new(0);
+struct BindTable {
+    target: [[u8; BIND_PATH]; MAX_BINDS],
+    tlen: [usize; MAX_BINDS],
+    source: [[u8; BIND_PATH]; MAX_BINDS],
+    slen: [usize; MAX_BINDS],
+}
+struct Binds(core::cell::UnsafeCell<BindTable>);
+// SAFETY: written only by set_binds, before the guest runs; read-only afterwards.
+unsafe impl Sync for Binds {}
+static BINDS: Binds = Binds(core::cell::UnsafeCell::new(BindTable {
+    target: [[0; BIND_PATH]; MAX_BINDS],
+    tlen: [0; MAX_BINDS],
+    source: [[0; BIND_PATH]; MAX_BINDS],
+    slen: [0; MAX_BINDS],
+}));
+// Each target's (device, inode) in the container's root, found on first use (inode 0: not yet).
+static BIND_DEV: [AtomicU64; MAX_BINDS] = [const { AtomicU64::new(0) }; MAX_BINDS];
+static BIND_INO: [AtomicU64; MAX_BINDS] = [const { AtomicU64::new(0) }; MAX_BINDS];
+
+fn table() -> &'static BindTable {
+    // SAFETY: see `Binds`.
+    unsafe { &*BINDS.0.get() }
+}
+
+/// Parses `LAMPARA_BINDS`. Before the guest runs only.
+pub fn set_binds(text: &[u8]) {
+    // SAFETY: see `Binds`: no reader exists yet.
+    let t = unsafe { &mut *BINDS.0.get() };
+    let mut n = 0;
+    for item in text.split(|&b| b == b';') {
+        let Some(eq) = item.iter().position(|&b| b == b'=') else { continue };
+        let (tg, src) = (&item[..eq], &item[eq + 1..]);
+        if n == MAX_BINDS || tg.first() != Some(&b'/') || src.first() != Some(&b'/') || tg.len() >= BIND_PATH || src.len() >= BIND_PATH {
+            continue;
+        }
+        let tg = if tg.len() > 1 && tg.last() == Some(&b'/') { &tg[..tg.len() - 1] } else { tg };
+        let src = if src.len() > 1 && src.last() == Some(&b'/') { &src[..src.len() - 1] } else { src };
+        t.target[n][..tg.len()].copy_from_slice(tg);
+        t.tlen[n] = tg.len();
+        t.source[n][..src.len()].copy_from_slice(src);
+        t.slen[n] = src.len();
+        n += 1;
+    }
+    BIND_N.store(n, Ordering::Relaxed);
+}
+
+/// (device, inode) of `dir/name` (`name` may be "" with AT_EMPTY_PATH in `flags`).
+fn file_id(dir: i32, name: *const u8, flags: u32) -> Option<(u64, u64)> {
+    let mut st = [0u8; 256];
+    // SAFETY: fstatat into our buffer, with a NUL-terminated name.
+    let r = unsafe { syscall6(nr::NEWFSTATAT, dir as usize, name as usize, st.as_mut_ptr() as usize, flags as usize, 0, 0) };
+    if r != 0 {
+        return None;
+    }
+    Some((u64::from_ne_bytes(st[0..8].try_into().ok()?), u64::from_ne_bytes(st[8..16].try_into().ok()?)))
+}
+
+/// The target of mount `i` as (device, inode) in the container's root, found once.
+fn target_id(i: usize) -> Option<(u64, u64)> {
+    let ino = BIND_INO[i].load(Ordering::Relaxed);
+    if ino != 0 {
+        return Some((BIND_DEV[i].load(Ordering::Relaxed), ino));
+    }
+    let t = table();
+    let at = resolve_inner(super::config().root_fd, &t.target[i][..t.tlen[i]], true, false).ok()?;
+    let id = file_id(at.dir, at.name.as_ptr(), 0);
+    at.release();
+    let (dev, ino) = id?;
+    BIND_DEV[i].store(dev, Ordering::Relaxed);
+    BIND_INO[i].store(ino, Ordering::Relaxed);
+    Some((dev, ino))
+}
+
+/// The source directory of mount `i` (`O_PATH`), from the session's original root.
+fn source_dir(i: usize) -> Option<i32> {
+    source_open(i, O_DIRECTORY, 0)
+}
+
+/// Opens mount `i`'s source (`O_PATH | extra`), or its parent directory when `parent` > 0
+/// (`parent` is then the length of the source's path up to its last '/').
+fn source_open(i: usize, extra: u32, parent: usize) -> Option<i32> {
+    let t = table();
+    let root = super::config().origin.bytes();
+    let mut host = [0u8; 1024];
+    let (r, s) = (root.len(), if parent > 0 { parent } else { t.slen[i] });
+    if r + s + 1 > host.len() {
+        return None;
+    }
+    host[..r].copy_from_slice(root);
+    host[r..r + s].copy_from_slice(&t.source[i][..s]);
+    // SAFETY: openat on a NUL-terminated host path.
+    sys::check(unsafe {
+        syscall6(nr::OPENAT, AT_FDCWD as isize as usize, host.as_ptr() as usize, (O_PATH | O_CLOEXEC | extra) as usize, 0, 0, 0)
+    })
+    .ok()
+    .map(|fd| fd as i32)
+}
+
+fn mount_of(id: (u64, u64)) -> Option<usize> {
+    (0..BIND_N.load(Ordering::Relaxed)).find(|&i| target_id(i) == Some(id))
+}
+
+/// A directory just entered: the mount's source when it is a mount target (the target's
+/// descriptor is closed), else itself.
+fn mount_switch(fd: i32) -> i32 {
+    let Some(id) = file_id(fd, b"\0".as_ptr(), AT_EMPTY_PATH) else { return fd };
+    match mount_of(id).and_then(source_dir) {
+        Some(src) => {
+            let _ = sys::close(fd);
+            src
+        }
+        None => fd,
+    }
+}
+
+/// The walk's result for a final component: the mount's source itself when the component is a
+/// mount target (`ls /data`, `chdir("/data")`), else the component in its directory.
+fn final_at(binds: bool, stack: &[i32; MAX_DEPTH], depth: usize, name: &[u8]) -> At {
+    if binds && name.len() < NAME_MAX && name != b"." {
+        let mut z = [0u8; NAME_MAX + 1];
+        z[..name.len()].copy_from_slice(name);
+        if let Some(i) = file_id(stack[depth], z.as_ptr(), AT_SYMLINK_NOFOLLOW).and_then(mount_of) {
+            // A directory: itself. A file (`-v ./app.conf:/etc/app.conf`): its name in its
+            // source's directory, so it may be opened, replaced or removed there.
+            let at = match source_dir(i) {
+                Some(src) => Some(At::here(src, true, b".")),
+                None => {
+                    let t = table();
+                    let src = &t.source[i][..t.slen[i]];
+                    let cut = src.iter().rposition(|&b| b == b'/').unwrap_or(0);
+                    let base = &src[cut + 1..];
+                    if base.is_empty() || base.len() > NAME_MAX {
+                        None
+                    } else {
+                        source_open(i, O_DIRECTORY, cut.max(1)).map(|d| At::here(d, true, base))
+                    }
+                }
+            };
+            if let Some(at) = at {
+                for &fd in &stack[1..=depth] {
+                    let _ = sys::close(fd);
+                }
+                return at;
+            }
+        }
+    }
+    At::keep(stack, depth, name)
+}
+
+/// Appends a host path as the guest names it to `out`: inside a mount's source, the mount's
+/// target; inside the root, its guest path (`to_guest`). False if it is neither.
+pub fn push_guest(host: &[u8], out: &mut PathBuf) -> bool {
+    let t = table();
+    let root = super::config().origin.bytes();
+    for i in 0..BIND_N.load(Ordering::Relaxed) {
+        let src = &t.source[i][..t.slen[i]];
+        if host.len() >= root.len() + src.len() && host.starts_with(root) && host[root.len()..].starts_with(src) {
+            let rest = &host[root.len() + src.len()..];
+            if rest.is_empty() || rest[0] == b'/' {
+                return out.push(&t.target[i][..t.tlen[i]]).is_ok() && out.push(rest).is_ok();
+            }
+        }
+    }
+    match to_guest(super::root_path().bytes(), host) {
+        Some(g) => out.push(g).is_ok(),
+        None => false,
     }
 }
 

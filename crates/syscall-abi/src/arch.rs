@@ -120,6 +120,9 @@ pub mod nr {
     pub const FSTATFS: usize = 138;
     pub const SETXATTR: usize = 188;
     pub const LSETXATTR: usize = 189;
+    pub const FSETXATTR: usize = 190;
+    pub const CAPGET: usize = 125;
+    pub const CAPSET: usize = 126;
     pub const GETXATTR: usize = 191;
     pub const LGETXATTR: usize = 192;
     pub const LISTXATTR: usize = 194;
@@ -231,6 +234,9 @@ pub mod nr {
     pub const FSTATFS: usize = 44;
     pub const SETXATTR: usize = 5;
     pub const LSETXATTR: usize = 6;
+    pub const FSETXATTR: usize = 7;
+    pub const CAPGET: usize = 90;
+    pub const CAPSET: usize = 91;
     pub const GETXATTR: usize = 8;
     pub const LGETXATTR: usize = 9;
     pub const LISTXATTR: usize = 11;

@@ -79,6 +79,12 @@ fn cmdline_of(path: &[u8]) -> Option<u32> {
 /// A process's real command line minus the loader's: argv[0] (the loader) and its options
 /// (`--root X`, `--tramp X`, `--ids X`, `--feat X`), when argv[0] is the loader. Others are unchanged.
 fn cmdline(pid: u32, out: &mut Text) {
+    cmdline_as(pid, out, true)
+}
+
+/// The command line; with `as_given`, the program's argv[0] as it was given (`--argv0`), else
+/// the program's path (for /proc/<pid>/exe).
+fn cmdline_as(pid: u32, out: &mut Text, as_given: bool) {
     let mut path = Text::new();
     path.s(b"/proc/");
     if pid == 0 {
@@ -110,19 +116,27 @@ fn cmdline(pid: u32, out: &mut Text) {
         return;
     }
     let mut rest = args.peekable();
+    let mut argv0: Option<&[u8]> = None;
     while let Some(a) = rest.peek() {
-        if matches!(*a, b"--root" | b"--tramp" | b"--ids" | b"--feat") {
+        if *a == b"--argv0" {
+            rest.next();
+            argv0 = rest.next();
+        } else if matches!(*a, b"--root" | b"--tramp" | b"--ids" | b"--feat" | b"--origin") {
             rest.next();
             rest.next();
         } else {
             break;
         }
     }
+    let mut first = true;
     for a in rest {
         if a.is_empty() && out.len == 0 {
             continue;
         }
-        out.s(a).s(b"\0");
+        // The program's argv[0] as it was given (--argv0), in place of its path.
+        let shown = if first && as_given { argv0.unwrap_or(a) } else { a };
+        first = false;
+        out.s(shown).s(b"\0");
     }
     // The kernel's own file ends in one NUL per argument; a trailing empty split is not one.
     if raw.last() == Some(&0) && out.len >= 2 && out.buf[out.len - 2] == 0 {
@@ -134,7 +148,7 @@ fn cmdline(pid: u32, out: &mut Text) {
 /// `/proc/<pid>/exe`. Returns its length in `out`, 0 if unknown.
 pub fn program_of(pid: u32, out: &mut [u8]) -> usize {
     let mut t = Text::new();
-    cmdline(pid, &mut t);
+    cmdline_as(pid, &mut t, false);
     let first = t.bytes().split(|&b| b == 0).next().unwrap_or(&[]);
     let n = first.len().min(out.len());
     out[..n].copy_from_slice(&first[..n]);

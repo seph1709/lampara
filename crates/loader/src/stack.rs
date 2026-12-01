@@ -87,6 +87,15 @@ impl InitialStack {
         })
     }
 
+    /// The value of `name` in the environment, if set.
+    pub fn env(&self, name: &[u8]) -> Option<&[u8]> {
+        (0..self.envc).find_map(|i| {
+            // SAFETY: envp[i] for i < envc is a valid NUL-terminated string.
+            let e = unsafe { CStr::from_ptr(*self.envp.add(i)) }.to_bytes();
+            (e.len() > name.len() && e.starts_with(name) && e[name.len()] == b'=').then(|| &e[name.len() + 1..])
+        })
+    }
+
     /// Eight random bytes from the kernel (`AT_RANDOM`), for choosing session addresses.
     pub fn random(&self) -> u64 {
         const AT_RANDOM: usize = 25;
@@ -121,6 +130,7 @@ pub unsafe fn start_guest(
     program: &Image,
     interp: Option<&Image>,
     program_path: &CStr,
+    argv0: Option<&CStr>,
 ) -> ! {
     let overrides: [(usize, usize); 6] = [
         (AT_PHDR, program.phdr),
@@ -154,7 +164,10 @@ pub unsafe fn start_guest(
         };
         push(guest_argc);
         for i in first..initial.argc {
-            push(*initial.argv.add(i) as usize);
+            match argv0 {
+                Some(name) if i == first => push(name.as_ptr() as usize),
+                _ => push(*initial.argv.add(i) as usize),
+            }
         }
         push(0);
         for i in 0..initial.envc {

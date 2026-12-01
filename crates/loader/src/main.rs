@@ -51,6 +51,18 @@ unsafe extern "C" fn loader_main(sp: *const usize) -> ! {
     let initial = unsafe { InitialStack::parse(sp) };
     let page = initial.page_size();
     runtime::set_debug(initial.env_is(b"LAMPARA_DEBUG", b"1"));
+    // Container ports (ADR-0023): "80:8081,443:8443", inherited by the container's programs.
+    if let Some(map) = initial.env(b"LAMPARA_PORTS") {
+        runtime::set_port_map(map);
+    }
+    // A container's own loopback address (ADR-0023), "127.x.y.z".
+    if let Some(ip) = initial.env(b"LAMPARA_IP") {
+        runtime::set_own_ip(ip);
+    }
+    // Container mounts (ADR-0023): "target=source;…".
+    if let Some(binds) = initial.env(b"LAMPARA_BINDS") {
+        runtime::set_binds(binds);
+    }
     runtime::netlink_like_android(initial.env_is(b"LAMPARA_NETLINK_LIKE_ANDROID", b"1"));
     runtime::procfs::force(initial.env_is(b"LAMPARA_SHIM_PROC", b"1"));
 
@@ -59,6 +71,9 @@ unsafe extern "C" fn loader_main(sp: *const usize) -> ! {
     let mut root = None;
     let mut tramp = None;
     let mut features = false;
+    // The guest's argv[0] when it is not the program's path (`--argv0`): a login shell's "-bash",
+    // busybox's applet names through /proc/self/exe, `exec -a`.
+    let mut argv0 = None;
     loop {
         match initial.arg(first).map(CStr::to_bytes) {
             Some(b"--root") => {
@@ -72,6 +87,16 @@ unsafe extern "C" fn loader_main(sp: *const usize) -> ! {
                 let parsed = initial.arg(first + 1).and_then(|h| parse_hex(h.to_bytes()));
                 let Some(addr) = parsed else { diag::usage() };
                 tramp = Some(addr);
+                first += 2;
+            }
+            Some(b"--origin") => {
+                let Some(dir) = initial.arg(first + 1) else { diag::usage() };
+                runtime::set_origin(dir.to_bytes());
+                first += 2;
+            }
+            Some(b"--argv0") => {
+                let Some(name) = initial.arg(first + 1) else { diag::usage() };
+                argv0 = Some(name);
                 first += 2;
             }
             Some(b"--feat") => {
@@ -168,7 +193,7 @@ unsafe extern "C" fn loader_main(sp: *const usize) -> ! {
 
     // SAFETY: every image is fully mapped with final protections; `initial` is still the
     // live kernel stack; nothing here returns.
-    unsafe { stack::start_guest(&initial, first, &main.image, interp.as_ref(), program) }
+    unsafe { stack::start_guest(&initial, first, &main.image, interp.as_ref(), program, argv0) }
 }
 
 fn parse_hex(s: &[u8]) -> Option<usize> {

@@ -253,7 +253,17 @@ pub fn fs_root() -> bool {
     FSUID.load(Ordering::Relaxed) == 0
 }
 
+/// The guest's effective uid.
+pub fn euid() -> u32 {
+    IDS[1].load(Ordering::Relaxed)
+}
+
 /// The app's real uid: the owner of every file the guest created.
 pub fn host_uid() -> u32 {
     host(0, syscall_abi::nr::GETUID)
+}
+
+/// The app's real gid.
+pub fn host_gid() -> u32 {
+    host(1, syscall_abi::nr::GETGID)
 }

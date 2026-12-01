@@ -141,6 +141,15 @@ pub const TRAPPED_COMMON: &[usize] = &[
     // Ownership as the guest's identity sees it (identity::view_owner); the path forms
     // (newfstatat, statx) are trapped above.
     nr::FSTAT,
+    // Every sendmsg: SCM_CREDENTIALS carry the guest's ids, which the kernel refuses unless
+    // they are the app's (handler::send_with_credentials); netlink sockets' too (netlink.rs).
+    nr::SENDMSG,
+    // Setting an attribute by descriptor: the `security.` namespace as root (file
+    // capabilities; handler::xattr_as_root). Rare, so every call traps.
+    nr::FSETXATTR,
+    // Capabilities as root sees them (handler::capabilities): rare, so every call traps.
+    nr::CAPGET,
+    nr::CAPSET,
     nr::EXECVEAT,
     nr::BIND,
     nr::CONNECT,
@@ -236,7 +245,6 @@ const CONDITIONAL: &[(usize, Cond)] = &[
     (nr::GETSOCKOPT, Cond::Eq(2, SO_PEERCRED)),
     // Emulated netlink route sockets (Android 11+ refuses parts of netlink to apps).
     (nr::SENDTO, Cond::Range(0, NETLINK_FD_LO, NETLINK_FD_HI)),
-    (nr::SENDMSG, Cond::Range(0, NETLINK_FD_LO, NETLINK_FD_HI)),
     (nr::RECVFROM, Cond::Range(0, NETLINK_FD_LO, NETLINK_FD_HI)),
     (nr::RECVMSG, Cond::Range(0, NETLINK_FD_LO, NETLINK_FD_HI)),
     (nr::WRITE, Cond::Range(0, NETLINK_FD_LO, NETLINK_FD_HI)),
@@ -249,6 +257,8 @@ const CONDITIONAL: &[(usize, Cond)] = &[
     // trapping each made starting a program ~130 us slower.
     (nr::RT_SIGACTION, Cond::TrapIfEqOrSet(0, 31 /* SIGSYS */, 1)),
     (nr::RT_SIGPROCMASK, Cond::AllowIfEqOrNull(0, 1 /* SIG_UNBLOCK */, 1)),
+    // prctl's capability options (PR_CAPBSET_DROP 24 .. PR_CAP_AMBIENT 47; handler).
+    (nr::PRCTL, Cond::Range(0, 24, 48)),
 ];
 #[cfg(target_arch = "aarch64")]
 const CONDITIONAL: &[(usize, Cond)] = &[
@@ -257,7 +267,6 @@ const CONDITIONAL: &[(usize, Cond)] = &[
     (nr::SOCKET, Cond::Eq(0, AF_NETLINK)),
     (nr::GETSOCKOPT, Cond::Eq(2, SO_PEERCRED)),
     (nr::SENDTO, Cond::Range(0, NETLINK_FD_LO, NETLINK_FD_HI)),
-    (nr::SENDMSG, Cond::Range(0, NETLINK_FD_LO, NETLINK_FD_HI)),
     (nr::RECVFROM, Cond::Range(0, NETLINK_FD_LO, NETLINK_FD_HI)),
     (nr::RECVMSG, Cond::Range(0, NETLINK_FD_LO, NETLINK_FD_HI)),
     (nr::WRITE, Cond::Range(0, NETLINK_FD_LO, NETLINK_FD_HI)),
@@ -267,6 +276,8 @@ const CONDITIONAL: &[(usize, Cond)] = &[
     // Signal handlers and masks: see the x86_64 list.
     (nr::RT_SIGACTION, Cond::TrapIfEqOrSet(0, 31 /* SIGSYS */, 1)),
     (nr::RT_SIGPROCMASK, Cond::AllowIfEqOrNull(0, 1 /* SIG_UNBLOCK */, 1)),
+    // prctl's capability options (PR_CAPBSET_DROP 24 .. PR_CAP_AMBIENT 47; handler).
+    (nr::PRCTL, Cond::Range(0, 24, 48)),
 ];
 
 const MAX_TRAPPED: usize = 160;

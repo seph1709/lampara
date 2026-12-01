@@ -10,6 +10,12 @@
 //!
 //! Path calls (`open`, `stat`, `access`, ...) never get here: the runtime's own filter traps them
 //! first and serves them through the `*at` calls.
+//!
+//! On both architectures: `accept`. Bionic implements it with `accept4`, so Android's allowlist
+//! (bionic's SYSCALLS.TXT and SECCOMP_ALLOWLIST_*.TXT) has no `accept` anywhere, while glibc
+//! calls it. Xwayland's listening socket stayed readable and every refused accept was retried:
+//! "_XSERVTransSocketUNIXAccept: accept() failed" a million times in six seconds, a black
+//! desktop on the phone. Answered as `accept4(fd, addr, len, 0)`, the same call.
 
 #[cfg(target_arch = "x86_64")]
 use syscall_abi::{syscall6, Errno};
@@ -39,6 +45,8 @@ mod x86 {
     pub const SIGNALFD: usize = 282;
     pub const EVENTFD: usize = 284;
 
+    pub const ACCEPT: usize = 43;
+    pub const ACCEPT4: usize = 288;
     pub const FCNTL: usize = 72;
     pub const PPOLL: usize = 271;
     pub const PIPE2: usize = 293;
@@ -65,6 +73,7 @@ pub fn answer(number: usize, a: [usize; 6]) -> Option<isize> {
         ts[1] = (ms % 1000) * 1_000_000;
     };
     Some(match number {
+        ACCEPT => sys(ACCEPT4, [a[0], a[1], a[2], 0, 0, 0]),
         DUP2 => {
             if a[0] as u32 == a[1] as u32 {
                 // dup2(fd, fd) is fd if it is open (dup3 refuses equal descriptors).
@@ -145,8 +154,14 @@ pub fn answer(number: usize, a: [usize; 6]) -> Option<isize> {
     })
 }
 
-/// arm64 has none of the older calls.
+/// arm64 has none of x86_64's older calls; `accept` is refused as on every architecture.
 #[cfg(target_arch = "aarch64")]
-pub fn answer(_number: usize, _a: [usize; 6]) -> Option<isize> {
-    None
+pub fn answer(number: usize, a: [usize; 6]) -> Option<isize> {
+    const ACCEPT: usize = 202;
+    const ACCEPT4: usize = 242;
+    if number != ACCEPT {
+        return None;
+    }
+    // SAFETY: accept4 with the guest's own arguments and no flags: accept's exact meaning.
+    Some(unsafe { syscall_abi::syscall6(ACCEPT4, a[0], a[1], a[2], 0, 0, 0) })
 }
