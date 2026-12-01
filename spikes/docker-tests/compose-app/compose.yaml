@@ -1,0 +1,33 @@
+name: capp
+services:
+  web:
+    image: nginx:alpine
+    ports: ["18100:80"]
+    volumes:
+      - ./site:/usr/share/nginx/html:ro
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      cache:
+        condition: service_healthy
+    networks: [front, back]
+  cache:
+    image: redis:alpine
+    volumes: [redisdata:/data]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 1s
+      timeout: 3s
+      retries: 20
+    networks: [back]
+  worker:
+    image: alpine
+    command: sh -c 'while true; do echo "ping" | nc -w 1 cache 6379 >/dev/null && echo cache-up; sleep 2; done'
+    environment:
+      MODE: test
+    networks: [back]
+    restart: unless-stopped
+volumes:
+  redisdata:
+networks:
+  front:
+  back:
