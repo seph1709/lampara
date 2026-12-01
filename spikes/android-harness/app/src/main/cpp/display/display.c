@@ -1,0 +1,2146 @@
+// Lampara's display server: a Wayland compositor in plain C (libc only), so the same code
+// runs in the Android app and in the desktop test harness (spikes/display/headless.c).
+//
+// The model is a kiosk, as a phone screen wants: the focused window fills the output, its
+// popups (menus, tooltips) and subsurfaces are composed over it, other windows wait behind.
+// A whole desktop is one window: rootful Xwayland, inside which XFCE manages its own windows.
+//
+// Protocol: the wire format is decoded from the signatures in protocol.h, which gen.py makes
+// from the official XML. Implemented: wl_compositor, wl_subcompositor, wl_shm, wl_output,
+// wl_seat (pointer, keyboard), wl_data_device_manager (accepted, no clipboard yet),
+// xdg_wm_base, wp_viewporter, zxdg_output_manager_v1.
+//
+// Threads: one thread owns every structure below. Other threads (the platform's input and
+// surface callbacks) only queue commands (`cmd_push`) and wake it through an eventfd; the
+// target is swapped under `target_lock`, which rendering also holds.
+#define _GNU_SOURCE
+#include "display.h"
+#include "protocol.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+
+#define MAX_FDS 28            // per message batch, as libwayland
+#define IN_CAP (1 << 16)
+#define OUT_MAX (8 << 20)     // a client that stops reading is dropped past this
+#define MAX_ID (1u << 22)     // ids a client may use (objects are indexed by id)
+
+// ------------------------------------------------------------------ structures
+
+struct client;
+
+struct object {
+    struct client *c;
+    uint32_t id;
+    enum iface iface;
+    uint32_t version;
+    void *data;
+};
+
+union arg {
+    int32_t i;
+    uint32_t u;
+    const char *s;
+    struct { uint32_t len; const void *data; } a;
+    int h;
+};
+
+struct pool {
+    int refs;
+    int fd;
+    uint8_t *data;
+    size_t size;
+};
+
+struct buffer {
+    struct object *obj; // NULL once the client destroyed it
+    struct pool *pool;
+    int32_t offset, width, height, stride;
+    uint32_t format;
+    int holders; // surfaces holding it as pending or current
+};
+
+struct cb {
+    struct object *o;
+    struct cb *next;
+};
+
+enum role { ROLE_NONE, ROLE_XDG, ROLE_SUB, ROLE_CURSOR };
+
+struct viewport {
+    struct object *obj;
+    struct surface *s;
+    double sx, sy, sw, sh; // source, -1 when unset
+    int32_t dw, dh;        // destination, -1 when unset
+    bool changed;
+};
+
+struct subsurface;
+struct xdg;
+
+struct surface {
+    struct object *obj;
+    // pending (double-buffered) state
+    struct buffer *pend_buf;
+    bool pend_attached;
+    int32_t pend_scale;
+    struct cb *pend_frames;
+    // current state
+    struct buffer *buf;
+    int32_t scale;
+    struct cb *frames;
+    struct viewport *vp;
+    double vsx, vsy, vsw, vsh;
+    int32_t vdw, vdh;
+    enum role role;
+    struct xdg *xdg;
+    struct subsurface *sub;   // when this surface is a subsurface
+    struct subsurface *kids;  // its own subsurfaces, bottom to top
+    int x, y;                 // on the output, from the last layout
+    bool on_screen;
+    struct surface *next_frame; // in the list of surfaces with frame callbacks
+    bool in_frame_list;
+};
+
+struct subsurface {
+    struct object *obj;
+    struct surface *s, *parent;
+    int32_t x, y, px, py;
+    bool pend_pos;
+    struct subsurface *next;
+};
+
+enum xdg_kind { XDG_NONE, XDG_TOPLEVEL, XDG_POPUP };
+
+struct positioner {
+    int32_t w, h, ax, ay, aw, ah, ox, oy;
+    uint32_t anchor, gravity;
+};
+
+struct xdg {
+    struct object *obj;   // xdg_surface
+    struct object *role;  // xdg_toplevel or xdg_popup
+    struct surface *s;
+    enum xdg_kind kind;
+    bool initial_sent, acked, mapped;
+    uint32_t serial;
+    int32_t gx, gy, gw, gh, pgx, pgy, pgw, pgh;
+    bool has_geom, pend_geom;
+    // popup
+    struct xdg *parent;
+    struct positioner pos;
+    int32_t px, py;  // relative to the parent's window geometry
+    bool grab;
+    // where its window geometry starts on the output, from the last layout
+    int gsx, gsy;
+    struct xdg *next; // in the toplevel or popup list
+};
+
+struct client {
+    int fd;
+    uint8_t in[IN_CAP];
+    size_t in_len;
+    int fds_in[MAX_FDS * 4];
+    int nfds_in;
+    uint8_t *out;
+    size_t out_len, out_cap;
+    int fds_out[MAX_FDS];
+    int nfds_out;
+    struct object **objs;
+    uint32_t nobjs;
+    struct object *pointers[8], *keyboards[8], *outputs[8], *xdg_outputs[8];
+    int npointers, nkeyboards, noutputs, nxdg_outputs;
+    bool dead, want_out;
+    struct client *next;
+};
+
+// ------------------------------------------------------------------ state
+
+static int W = 1280, H = 720;
+static int epfd = -1, listen_fd = -1, wake_fd = -1, keymap_fd = -1;
+static size_t keymap_size;
+static char sock_path[108];
+static pthread_t thread;
+static volatile bool running;
+static struct client *clients;
+static uint32_t serial_counter = 1;
+static bool dirty;
+
+static struct xdg *toplevels; // bottom to top; the last mapped one is shown
+static struct xdg *popups;    // bottom to top
+static struct surface *frame_list;
+
+static pthread_mutex_t target_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct ld_target target;
+static bool have_target;
+
+// pointer and keyboard
+static double ptr_x, ptr_y;
+static struct surface *ptr_focus, *ptr_grab;
+static int buttons_down;
+static struct surface *kb_focus;
+static uint32_t keys_down[64];
+static int nkeys_down;
+static uint32_t mods_depressed, mods_locked;
+static int window_count;
+static long frame_count;
+
+static uint32_t next_serial(void) { return serial_counter++; }
+
+static uint32_t now_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint32_t)(t.tv_sec * 1000 + t.tv_nsec / 1000000);
+}
+
+static int32_t to_fixed(double d) { return (int32_t)lround(d * 256.0); }
+static double from_fixed(int32_t f) { return f / 256.0; }
+
+// ------------------------------------------------------------------ sending
+
+static bool out_reserve(struct client *c, size_t n) {
+    if (c->out_len + n <= c->out_cap) return true;
+    size_t cap = c->out_cap ? c->out_cap : 4096;
+    while (cap < c->out_len + n) cap *= 2;
+    if (cap > OUT_MAX) {
+        c->dead = true;
+        return false;
+    }
+    uint8_t *p = realloc(c->out, cap);
+    if (!p) {
+        c->dead = true;
+        return false;
+    }
+    c->out = p;
+    c->out_cap = cap;
+    return true;
+}
+
+// An event: sig letters as in protocol.h; 'a' takes (uint32_t len, const void *data), 'h' an fd
+// (duplicated, so the caller keeps its own).
+static void sendv(struct client *c, uint32_t id, uint32_t opcode, const char *sig, va_list ap) {
+    if (c->dead) return;
+    uint8_t msg[4096];
+    size_t n = 8;
+    for (const char *p = sig; *p; p++) {
+        switch (*p) {
+        case '?':
+            break;
+        case 'i': case 'u': case 'f': case 'o': case 'n': {
+            uint32_t v = va_arg(ap, uint32_t);
+            memcpy(msg + n, &v, 4);
+            n += 4;
+            break;
+        }
+        case 's': {
+            const char *s = va_arg(ap, const char *);
+            uint32_t len = s ? (uint32_t)strlen(s) + 1 : 0;
+            uint32_t padded = (len + 3) & ~3u;
+            if (n + 4 + padded > sizeof msg) return;
+            memcpy(msg + n, &len, 4);
+            n += 4;
+            memset(msg + n, 0, padded);
+            if (s) memcpy(msg + n, s, len);
+            n += padded;
+            break;
+        }
+        case 'a': {
+            uint32_t len = va_arg(ap, uint32_t);
+            const void *d = va_arg(ap, const void *);
+            uint32_t padded = (len + 3) & ~3u;
+            if (n + 4 + padded > sizeof msg) return;
+            memcpy(msg + n, &len, 4);
+            n += 4;
+            memset(msg + n, 0, padded);
+            if (len) memcpy(msg + n, d, len);
+            n += padded;
+            break;
+        }
+        case 'h': {
+            int fd = va_arg(ap, int);
+            if (c->nfds_out < MAX_FDS) {
+                int d = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+                if (d >= 0) c->fds_out[c->nfds_out++] = d;
+            }
+            break;
+        }
+        }
+    }
+    uint32_t h1 = id, h2 = ((uint32_t)n << 16) | opcode;
+    memcpy(msg, &h1, 4);
+    memcpy(msg + 4, &h2, 4);
+    if (!out_reserve(c, n)) return;
+    memcpy(c->out + c->out_len, msg, n);
+    c->out_len += n;
+}
+
+static void send_event(struct client *c, uint32_t id, uint32_t opcode, const char *sig, ...) {
+    va_list ap;
+    va_start(ap, sig);
+    sendv(c, id, opcode, sig, ap);
+    va_end(ap);
+}
+
+static void ev(struct object *o, uint32_t opcode, const char *sig, ...) {
+    if (!o) return;
+    va_list ap;
+    va_start(ap, sig);
+    sendv(o->c, o->id, opcode, sig, ap);
+    va_end(ap);
+}
+
+static void post_error(struct client *c, uint32_t obj, uint32_t code, const char *msg) {
+    send_event(c, 1, WL_DISPLAY_EVT_ERROR, "ous", obj, code, msg);
+    c->dead = true;
+}
+
+static void flush(struct client *c) {
+    while (c->out_len > 0) {
+        struct iovec iov = {c->out, c->out_len};
+        struct msghdr m = {0};
+        m.msg_iov = &iov;
+        m.msg_iovlen = 1;
+        char cbuf[CMSG_SPACE(sizeof(int) * MAX_FDS)];
+        if (c->nfds_out) {
+            m.msg_control = cbuf;
+            m.msg_controllen = CMSG_SPACE(sizeof(int) * c->nfds_out);
+            struct cmsghdr *h = CMSG_FIRSTHDR(&m);
+            h->cmsg_level = SOL_SOCKET;
+            h->cmsg_type = SCM_RIGHTS;
+            h->cmsg_len = CMSG_LEN(sizeof(int) * c->nfds_out);
+            memcpy(CMSG_DATA(h), c->fds_out, sizeof(int) * c->nfds_out);
+        }
+        ssize_t w = sendmsg(c->fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN) break;
+            c->dead = true;
+            return;
+        }
+        for (int i = 0; i < c->nfds_out; i++) close(c->fds_out[i]);
+        c->nfds_out = 0;
+        memmove(c->out, c->out + w, c->out_len - (size_t)w);
+        c->out_len -= (size_t)w;
+    }
+    bool want = c->out_len > 0;
+    if (want != c->want_out) {
+        struct epoll_event e = {.events = EPOLLIN | (want ? EPOLLOUT : 0), .data.ptr = c};
+        epoll_ctl(epfd, EPOLL_CTL_MOD, c->fd, &e);
+        c->want_out = want;
+    }
+}
+
+// ------------------------------------------------------------------ objects
+
+static struct object *get_obj(struct client *c, uint32_t id) {
+    return id < c->nobjs ? c->objs[id] : NULL;
+}
+
+static struct object *new_obj(struct client *c, uint32_t id, enum iface iface, uint32_t version, void *data) {
+    if (id == 0 || id >= MAX_ID) {
+        post_error(c, 1, WL_DISPLAY_ERROR_INVALID_OBJECT, "invalid new id");
+        return NULL;
+    }
+    if (id >= c->nobjs) {
+        uint32_t n = c->nobjs ? c->nobjs : 64;
+        while (n <= id) n *= 2;
+        struct object **p = realloc(c->objs, n * sizeof *p);
+        if (!p) {
+            c->dead = true;
+            return NULL;
+        }
+        memset(p + c->nobjs, 0, (n - c->nobjs) * sizeof *p);
+        c->objs = p;
+        c->nobjs = n;
+    }
+    if (c->objs[id]) {
+        post_error(c, 1, WL_DISPLAY_ERROR_INVALID_OBJECT, "id already in use");
+        return NULL;
+    }
+    struct object *o = calloc(1, sizeof *o);
+    if (!o) {
+        c->dead = true;
+        return NULL;
+    }
+    o->c = c;
+    o->id = id;
+    o->iface = iface;
+    o->version = version;
+    o->data = data;
+    c->objs[id] = o;
+    return o;
+}
+
+static void remove_from(struct object **arr, int *n, struct object *o) {
+    for (int i = 0; i < *n; i++) {
+        if (arr[i] == o) {
+            arr[i] = arr[--*n];
+            return;
+        }
+    }
+}
+
+static void destroy_data(struct object *o);
+
+// Destroys an object the client made, and tells it the id is free again.
+static void destroy_obj(struct object *o) {
+    struct client *c = o->c;
+    destroy_data(o);
+    if (o->id < c->nobjs) c->objs[o->id] = NULL;
+    if (o->id < 0xff000000u) send_event(c, 1, WL_DISPLAY_EVT_DELETE_ID, "u", o->id);
+    free(o);
+}
+
+// ------------------------------------------------------------------ buffers
+
+static void pool_unref(struct pool *p) {
+    if (--p->refs > 0) return;
+    if (p->data) munmap(p->data, p->size);
+    close(p->fd);
+    free(p);
+}
+
+static void buffer_hold(struct buffer *b) {
+    if (b) b->holders++;
+}
+
+static void buffer_drop(struct buffer *b) {
+    if (!b) return;
+    if (--b->holders == 0 && !b->obj) {
+        pool_unref(b->pool);
+        free(b);
+    }
+}
+
+static const uint8_t *buffer_pixels(struct buffer *b) {
+    struct pool *p = b->pool;
+    if (!p->data || (size_t)b->offset + (size_t)b->stride * (size_t)b->height > p->size) return NULL;
+    return p->data + b->offset;
+}
+
+// ------------------------------------------------------------------ surfaces and windows
+
+static void list_remove(struct xdg **list, struct xdg *x) {
+    for (struct xdg **p = list; *p; p = &(*p)->next) {
+        if (*p == x) {
+            *p = x->next;
+            x->next = NULL;
+            return;
+        }
+    }
+}
+
+static void list_append(struct xdg **list, struct xdg *x) {
+    list_remove(list, x);
+    struct xdg **p = list;
+    while (*p) p = &(*p)->next;
+    *p = x;
+}
+
+static struct xdg *shown_toplevel(void) {
+    struct xdg *top = NULL;
+    for (struct xdg *t = toplevels; t; t = t->next) {
+        if (t->mapped) top = t;
+    }
+    return top;
+}
+
+static void count_windows(void) {
+    int n = 0;
+    for (struct xdg *t = toplevels; t; t = t->next) n += t->mapped;
+    __atomic_store_n(&window_count, n, __ATOMIC_RELAXED);
+}
+
+static void update_keyboard_focus(void);
+static void pointer_refocus(void);
+
+static void surface_forget(struct surface *s) {
+    if (ptr_focus == s) ptr_focus = NULL;
+    if (ptr_grab == s) ptr_grab = NULL;
+    if (kb_focus == s) kb_focus = NULL;
+    for (struct surface **p = &frame_list; *p; p = &(*p)->next_frame) {
+        if (*p == s) {
+            *p = s->next_frame;
+            break;
+        }
+    }
+    s->in_frame_list = false;
+}
+
+static void send_popup_done(struct xdg *p) {
+    if (p->role) ev(p->role, XDG_POPUP_EVT_POPUP_DONE, "");
+}
+
+static void xdg_unmap(struct xdg *x) {
+    if (x->kind == XDG_POPUP) {
+        // Its child popups go with it.
+        for (struct xdg *q = popups; q;) {
+            struct xdg *n = q->next;
+            if (q->parent == x) {
+                send_popup_done(q);
+                q->parent = NULL;
+                list_remove(&popups, q);
+                q->mapped = false;
+            }
+            q = n;
+        }
+        list_remove(&popups, x);
+    } else {
+        list_remove(&toplevels, x);
+        // Popups of a toplevel that goes away are dismissed.
+        for (struct xdg *q = popups; q;) {
+            struct xdg *n = q->next;
+            if (q->parent == x) {
+                send_popup_done(q);
+                q->parent = NULL;
+                list_remove(&popups, q);
+                q->mapped = false;
+            }
+            q = n;
+        }
+    }
+    x->mapped = false;
+    dirty = true;
+    count_windows();
+    update_keyboard_focus();
+    pointer_refocus();
+}
+
+static void send_toplevel_configure(struct xdg *x) {
+    uint32_t states[2] = {XDG_TOPLEVEL_STATE_MAXIMIZED, XDG_TOPLEVEL_STATE_ACTIVATED};
+    if (x->role->version >= 4) ev(x->role, XDG_TOPLEVEL_EVT_CONFIGURE_BOUNDS, "ii", W, H);
+    ev(x->role, XDG_TOPLEVEL_EVT_CONFIGURE, "iia", W, H, (uint32_t)sizeof states, states);
+    x->serial = next_serial();
+    ev(x->obj, XDG_SURFACE_EVT_CONFIGURE, "u", x->serial);
+}
+
+// Where a popup goes, relative to its parent's window geometry (xdg_positioner), slid back
+// inside the output when it would leave it.
+static void place_popup(struct xdg *p) {
+    struct positioner *q = &p->pos;
+    int x = q->ax + q->aw / 2, y = q->ay + q->ah / 2;
+    switch (q->anchor) {
+    case XDG_POSITIONER_ANCHOR_TOP: y = q->ay; break;
+    case XDG_POSITIONER_ANCHOR_BOTTOM: y = q->ay + q->ah; break;
+    case XDG_POSITIONER_ANCHOR_LEFT: x = q->ax; break;
+    case XDG_POSITIONER_ANCHOR_RIGHT: x = q->ax + q->aw; break;
+    case XDG_POSITIONER_ANCHOR_TOP_LEFT: x = q->ax; y = q->ay; break;
+    case XDG_POSITIONER_ANCHOR_BOTTOM_LEFT: x = q->ax; y = q->ay + q->ah; break;
+    case XDG_POSITIONER_ANCHOR_TOP_RIGHT: x = q->ax + q->aw; y = q->ay; break;
+    case XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT: x = q->ax + q->aw; y = q->ay + q->ah; break;
+    }
+    switch (q->gravity) {
+    case XDG_POSITIONER_GRAVITY_NONE: x -= q->w / 2; y -= q->h / 2; break;
+    case XDG_POSITIONER_GRAVITY_TOP: x -= q->w / 2; y -= q->h; break;
+    case XDG_POSITIONER_GRAVITY_BOTTOM: x -= q->w / 2; break;
+    case XDG_POSITIONER_GRAVITY_LEFT: x -= q->w; y -= q->h / 2; break;
+    case XDG_POSITIONER_GRAVITY_RIGHT: y -= q->h / 2; break;
+    case XDG_POSITIONER_GRAVITY_TOP_LEFT: x -= q->w; y -= q->h; break;
+    case XDG_POSITIONER_GRAVITY_BOTTOM_LEFT: x -= q->w; break;
+    case XDG_POSITIONER_GRAVITY_TOP_RIGHT: y -= q->h; break;
+    case XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT: break;
+    }
+    x += q->ox;
+    y += q->oy;
+    // The parent's geometry on the output: the shown toplevel's is at 0,0; a popup's is where
+    // it was placed.
+    int bx = 0, by = 0;
+    for (struct xdg *a = p->parent; a && a->kind == XDG_POPUP; a = a->parent) {
+        bx += a->px;
+        by += a->py;
+    }
+    int sx = bx + x, sy = by + y;
+    if (sx + q->w > W) sx = W - q->w;
+    if (sy + q->h > H) sy = H - q->h;
+    if (sx < 0) sx = 0;
+    if (sy < 0) sy = 0;
+    p->px = sx - bx;
+    p->py = sy - by;
+}
+
+static void send_popup_configure(struct xdg *p) {
+    place_popup(p);
+    ev(p->role, XDG_POPUP_EVT_CONFIGURE, "iiii", p->px, p->py, p->pos.w, p->pos.h);
+    p->serial = next_serial();
+    ev(p->obj, XDG_SURFACE_EVT_CONFIGURE, "u", p->serial);
+}
+
+static void frame_list_add(struct surface *s) {
+    if (s->in_frame_list) return;
+    s->next_frame = frame_list;
+    frame_list = s;
+    s->in_frame_list = true;
+}
+
+static void surface_commit(struct surface *s) {
+    if (s->pend_attached) {
+        struct buffer *old = s->buf;
+        s->buf = s->pend_buf; // the pending hold moves to current
+        s->pend_buf = NULL;
+        s->pend_attached = false;
+        if (old && old != s->buf) {
+            if (old->obj) ev(old->obj, WL_BUFFER_EVT_RELEASE, "");
+            buffer_drop(old);
+        } else if (old) {
+            buffer_drop(old); // the same buffer attached again: one hold is enough
+        }
+    }
+    s->scale = s->pend_scale > 0 ? s->pend_scale : 1;
+    if (s->vp && s->vp->changed) {
+        s->vsx = s->vp->sx;
+        s->vsy = s->vp->sy;
+        s->vsw = s->vp->sw;
+        s->vsh = s->vp->sh;
+        s->vdw = s->vp->dw;
+        s->vdh = s->vp->dh;
+        s->vp->changed = false;
+    }
+    if (s->pend_frames) {
+        struct cb **end = &s->frames;
+        while (*end) end = &(*end)->next;
+        *end = s->pend_frames;
+        s->pend_frames = NULL;
+        frame_list_add(s);
+    }
+    for (struct subsurface *k = s->kids; k; k = k->next) {
+        if (k->pend_pos) {
+            k->x = k->px;
+            k->y = k->py;
+            k->pend_pos = false;
+        }
+    }
+    struct xdg *x = s->xdg;
+    if (x && x->role) {
+        if (x->pend_geom) {
+            x->gx = x->pgx;
+            x->gy = x->pgy;
+            x->gw = x->pgw;
+            x->gh = x->pgh;
+            x->has_geom = true;
+            x->pend_geom = false;
+        }
+        if (!x->initial_sent) {
+            x->initial_sent = true;
+            if (x->kind == XDG_TOPLEVEL) send_toplevel_configure(x);
+            else send_popup_configure(x);
+        } else if (x->acked && s->buf && !x->mapped) {
+            x->mapped = true;
+            if (x->kind == XDG_TOPLEVEL) list_append(&toplevels, x);
+            else list_append(&popups, x);
+            count_windows();
+            update_keyboard_focus();
+            pointer_refocus();
+        } else if (!s->buf && x->mapped) {
+            // Unmapped: mapping again starts over with an initial commit.
+            xdg_unmap(x);
+            x->initial_sent = x->acked = false;
+        }
+    }
+    dirty = true;
+}
+
+// ------------------------------------------------------------------ drawing
+
+static inline uint32_t to_rgba(uint32_t p) { // ARGB8888 (memory B G R A) to memory R G B A
+    return (p & 0xff00ff00u) | ((p >> 16) & 0xffu) | ((p & 0xffu) << 16);
+}
+
+static inline uint32_t blend(uint32_t src, uint32_t dst) { // premultiplied over
+    uint32_t a = src >> 24;
+    if (a == 255) return src;
+    if (a == 0) return dst;
+    uint32_t inv = 255 - a;
+    uint32_t rb = (dst & 0x00ff00ffu) * inv;
+    uint32_t ag = ((dst >> 8) & 0x00ff00ffu) * inv;
+    rb = ((rb + 0x00800080u + ((rb >> 8) & 0x00ff00ffu)) >> 8) & 0x00ff00ffu;
+    ag = ((ag + 0x00800080u + ((ag >> 8) & 0x00ff00ffu)) >> 8) & 0x00ff00ffu;
+    return src + (rb | (ag << 8));
+}
+
+static void surface_size(struct surface *s, int *w, int *h) {
+    struct buffer *b = s->buf;
+    if (!b) {
+        *w = *h = 0;
+        return;
+    }
+    if (s->vdw > 0 && s->vdh > 0) {
+        *w = s->vdw;
+        *h = s->vdh;
+    } else if (s->vsw > 0 && s->vsh > 0) {
+        *w = (int)s->vsw;
+        *h = (int)s->vsh;
+    } else {
+        *w = b->width / s->scale;
+        *h = b->height / s->scale;
+    }
+}
+
+static void draw_surface(struct surface *s, uint32_t *fb, int stride) {
+    struct buffer *b = s->buf;
+    if (!b) return;
+    const uint8_t *px = buffer_pixels(b);
+    if (!px) return;
+    int dw, dh;
+    surface_size(s, &dw, &dh);
+    if (dw <= 0 || dh <= 0) return;
+    // Source rectangle in buffer pixels.
+    double sx = 0, sy = 0, sw = b->width, sh = b->height;
+    if (s->vsw > 0 && s->vsh > 0) {
+        sx = s->vsx * s->scale;
+        sy = s->vsy * s->scale;
+        sw = s->vsw * s->scale;
+        sh = s->vsh * s->scale;
+    }
+    bool opaque = b->format == WL_SHM_FORMAT_XRGB8888;
+    int x0 = s->x < 0 ? 0 : s->x, y0 = s->y < 0 ? 0 : s->y;
+    int x1 = s->x + dw > W ? W : s->x + dw, y1 = s->y + dh > H ? H : s->y + dh;
+    if (x0 >= x1 || y0 >= y1) return;
+    bool unscaled = sw == dw && sh == dh;
+    for (int y = y0; y < y1; y++) {
+        int by = unscaled ? (int)sy + (y - s->y) : (int)(sy + (y - s->y + 0.5) * sh / dh);
+        if (by < 0 || by >= b->height) continue;
+        const uint32_t *row = (const uint32_t *)(px + (size_t)by * b->stride);
+        uint32_t *out = fb + (size_t)y * stride;
+        if (unscaled) {
+            const uint32_t *in = row + (int)sx + (x0 - s->x);
+            if (opaque) {
+                for (int x = x0; x < x1; x++) out[x] = to_rgba(*in++) | 0xff000000u;
+            } else {
+                for (int x = x0; x < x1; x++) out[x] = blend(to_rgba(*in++), out[x]);
+            }
+        } else {
+            for (int x = x0; x < x1; x++) {
+                int bx = (int)(sx + (x - s->x + 0.5) * sw / dw);
+                if (bx < 0 || bx >= b->width) continue;
+                uint32_t p = to_rgba(row[bx]);
+                out[x] = opaque ? p | 0xff000000u : blend(p, out[x]);
+            }
+        }
+    }
+}
+
+// Positions on the output: the shown toplevel's window geometry at 0,0, popups where placed,
+// subsurfaces relative to their parents.
+static void layout_tree(struct surface *s, int x, int y) {
+    s->x = x;
+    s->y = y;
+    s->on_screen = true;
+    for (struct subsurface *k = s->kids; k; k = k->next) layout_tree(k->s, x + k->x, y + k->y);
+}
+
+static void clear_on_screen(void) {
+    for (struct client *c = clients; c; c = c->next) {
+        for (uint32_t i = 0; i < c->nobjs; i++) {
+            struct object *o = c->objs[i];
+            if (o && o->iface == IF_WL_SURFACE) ((struct surface *)o->data)->on_screen = false;
+        }
+    }
+}
+
+static void layout(void) {
+    clear_on_screen();
+    struct xdg *top = shown_toplevel();
+    if (top) {
+        top->gsx = top->gsy = 0;
+        layout_tree(top->s, top->has_geom ? -top->gx : 0, top->has_geom ? -top->gy : 0);
+    }
+    for (struct xdg *p = popups; p; p = p->next) {
+        if (!p->mapped) continue;
+        int bx = 0, by = 0;
+        for (struct xdg *a = p; a && a->kind == XDG_POPUP; a = a->parent) {
+            bx += a->px;
+            by += a->py;
+        }
+        p->gsx = bx;
+        p->gsy = by;
+        layout_tree(p->s, bx - (p->has_geom ? p->gx : 0), by - (p->has_geom ? p->gy : 0));
+    }
+}
+
+static void draw_tree(struct surface *s, uint32_t *fb, int stride) {
+    draw_surface(s, fb, stride);
+    for (struct subsurface *k = s->kids; k; k = k->next) draw_tree(k->s, fb, stride);
+}
+
+static void send_frame_done(void) {
+    uint32_t t = now_ms();
+    for (struct surface *s = frame_list; s; s = s->next_frame) {
+        s->in_frame_list = false;
+        for (struct cb *f = s->frames; f;) {
+            struct cb *n = f->next;
+            ev(f->o, WL_CALLBACK_EVT_DONE, "u", t);
+            destroy_obj(f->o);
+            free(f);
+            f = n;
+        }
+        s->frames = NULL;
+    }
+    frame_list = NULL;
+}
+
+static uint32_t last_frame_done;
+
+static void render(void) {
+    dirty = false;
+    layout();
+    pthread_mutex_lock(&target_lock);
+    if (have_target) {
+        int stride = 0;
+        uint32_t *fb = target.lock(target.ctx, W, H, &stride);
+        if (fb) {
+            for (int y = 0; y < H; y++) {
+                uint32_t *row = fb + (size_t)y * stride;
+                for (int x = 0; x < W; x++) row[x] = 0xff201c1au; // the desktop behind: near black
+            }
+            struct xdg *top = shown_toplevel();
+            if (top) draw_tree(top->s, fb, stride);
+            for (struct xdg *p = popups; p; p = p->next) {
+                if (p->mapped) draw_tree(p->s, fb, stride);
+            }
+            target.post(target.ctx);
+            __atomic_add_fetch(&frame_count, 1, __ATOMIC_RELAXED);
+        }
+    }
+    pthread_mutex_unlock(&target_lock);
+    if (have_target) {
+        send_frame_done();
+        last_frame_done = now_ms();
+    }
+}
+
+// ------------------------------------------------------------------ input
+
+static bool tree_hit(struct surface *s, double x, double y, struct surface **hit) {
+    // Topmost first: subsurfaces above their parent, last above first.
+    struct subsurface *k[64];
+    int n = 0;
+    for (struct subsurface *q = s->kids; q && n < 64; q = q->next) k[n++] = q;
+    for (int i = n - 1; i >= 0; i--) {
+        if (tree_hit(k[i]->s, x, y, hit)) return true;
+    }
+    int w, h;
+    surface_size(s, &w, &h);
+    if (s->buf && x >= s->x && y >= s->y && x < s->x + w && y < s->y + h) {
+        *hit = s;
+        return true;
+    }
+    return false;
+}
+
+static struct surface *surface_at(double x, double y) {
+    layout();
+    struct xdg *ps[64];
+    int n = 0;
+    for (struct xdg *p = popups; p && n < 64; p = p->next) {
+        if (p->mapped) ps[n++] = p;
+    }
+    struct surface *hit = NULL;
+    for (int i = n - 1; i >= 0; i--) {
+        if (tree_hit(ps[i]->s, x, y, &hit)) return hit;
+    }
+    struct xdg *top = shown_toplevel();
+    if (top && tree_hit(top->s, x, y, &hit)) return hit;
+    return NULL;
+}
+
+static void pointer_send(struct client *c, uint32_t op, const char *sig, ...) {
+    for (int i = 0; i < c->npointers; i++) {
+        va_list ap;
+        va_start(ap, sig);
+        sendv(c, c->pointers[i]->id, op, sig, ap);
+        va_end(ap);
+    }
+}
+
+static void pointer_frame(struct client *c) {
+    for (int i = 0; i < c->npointers; i++) {
+        if (c->pointers[i]->version >= 5) ev(c->pointers[i], WL_POINTER_EVT_FRAME, "");
+    }
+}
+
+static void pointer_enter(struct surface *s) {
+    if (ptr_focus == s) return;
+    if (ptr_focus) {
+        struct client *c = ptr_focus->obj->c;
+        pointer_send(c, WL_POINTER_EVT_LEAVE, "uo", next_serial(), ptr_focus->obj->id);
+        pointer_frame(c);
+    }
+    ptr_focus = s;
+    if (s) {
+        struct client *c = s->obj->c;
+        pointer_send(c, WL_POINTER_EVT_ENTER, "uoff", next_serial(), s->obj->id,
+                     to_fixed(ptr_x - s->x), to_fixed(ptr_y - s->y));
+        pointer_frame(c);
+    }
+}
+
+static void pointer_refocus(void) {
+    if (ptr_grab) return;
+    pointer_enter(surface_at(ptr_x, ptr_y));
+}
+
+static void pointer_motion(double x, double y) {
+    ptr_x = x;
+    ptr_y = y;
+    struct surface *s = ptr_grab ? ptr_grab : surface_at(x, y);
+    if (ptr_grab) layout();
+    pointer_enter(s);
+    if (!s) return;
+    struct client *c = s->obj->c;
+    pointer_send(c, WL_POINTER_EVT_MOTION, "uff", now_ms(), to_fixed(x - s->x), to_fixed(y - s->y));
+    pointer_frame(c);
+}
+
+static bool in_popup_chain(struct surface *s) {
+    for (struct xdg *p = popups; p; p = p->next) {
+        if (!p->mapped) continue;
+        // s belongs to this popup's tree?
+        for (struct surface *q = s; q;) {
+            if (q == p->s) return true;
+            q = q->sub ? q->sub->parent : NULL;
+        }
+    }
+    return false;
+}
+
+static void dismiss_popups(void) {
+    // Topmost first, as a grab chain ends.
+    for (;;) {
+        struct xdg *last = NULL;
+        for (struct xdg *p = popups; p; p = p->next) {
+            if (p->mapped && p->grab) last = p;
+        }
+        if (!last) break;
+        send_popup_done(last);
+        list_remove(&popups, last);
+        last->mapped = false;
+    }
+    dirty = true;
+    update_keyboard_focus();
+}
+
+static void pointer_button(int button, int pressed) {
+    struct surface *s = ptr_grab ? ptr_grab : surface_at(ptr_x, ptr_y);
+    if (pressed && buttons_down == 0) {
+        bool grabbing = false;
+        for (struct xdg *p = popups; p; p = p->next) grabbing |= p->mapped && p->grab;
+        if (grabbing && (!s || !in_popup_chain(s))) {
+            dismiss_popups();
+            s = surface_at(ptr_x, ptr_y);
+            pointer_enter(s);
+            if (!s) return;
+        }
+    }
+    if (pressed) {
+        if (buttons_down++ == 0) ptr_grab = s;
+    } else if (buttons_down > 0 && --buttons_down == 0) {
+        ptr_grab = NULL;
+    }
+    pointer_enter(s);
+    if (s) {
+        struct client *c = s->obj->c;
+        pointer_send(c, WL_POINTER_EVT_BUTTON, "uuuu", next_serial(), now_ms(), (uint32_t)button,
+                     pressed ? WL_POINTER_BUTTON_STATE_PRESSED : WL_POINTER_BUTTON_STATE_RELEASED);
+        pointer_frame(c);
+    }
+    if (!pressed && buttons_down == 0) pointer_refocus();
+}
+
+static void pointer_axis(double dx, double dy) {
+    struct surface *s = ptr_grab ? ptr_grab : surface_at(ptr_x, ptr_y);
+    pointer_enter(s);
+    if (!s) return;
+    struct client *c = s->obj->c;
+    uint32_t t = now_ms();
+    for (int i = 0; i < c->npointers; i++) {
+        struct object *p = c->pointers[i];
+        if (p->version >= 5) ev(p, WL_POINTER_EVT_AXIS_SOURCE, "u", WL_POINTER_AXIS_SOURCE_WHEEL);
+        if (dy != 0) ev(p, WL_POINTER_EVT_AXIS, "uuf", t, WL_POINTER_AXIS_VERTICAL_SCROLL, to_fixed(dy));
+        if (dx != 0) ev(p, WL_POINTER_EVT_AXIS, "uuf", t, WL_POINTER_AXIS_HORIZONTAL_SCROLL, to_fixed(dx));
+    }
+    pointer_frame(c);
+}
+
+static struct surface *keyboard_target(void) {
+    struct xdg *last = NULL;
+    for (struct xdg *p = popups; p; p = p->next) {
+        if (p->mapped && p->grab) last = p;
+    }
+    if (last) return last->s;
+    struct xdg *top = shown_toplevel();
+    return top ? top->s : NULL;
+}
+
+static void keyboard_send(struct client *c, uint32_t op, const char *sig, ...) {
+    for (int i = 0; i < c->nkeyboards; i++) {
+        va_list ap;
+        va_start(ap, sig);
+        sendv(c, c->keyboards[i]->id, op, sig, ap);
+        va_end(ap);
+    }
+}
+
+static void update_keyboard_focus(void) {
+    struct surface *s = keyboard_target();
+    if (s == kb_focus) return;
+    if (kb_focus) keyboard_send(kb_focus->obj->c, WL_KEYBOARD_EVT_LEAVE, "uo", next_serial(), kb_focus->obj->id);
+    kb_focus = s;
+    if (s) {
+        struct client *c = s->obj->c;
+        keyboard_send(c, WL_KEYBOARD_EVT_ENTER, "uoa", next_serial(), s->obj->id,
+                      (uint32_t)(nkeys_down * sizeof(uint32_t)), keys_down);
+        keyboard_send(c, WL_KEYBOARD_EVT_MODIFIERS, "uuuuu", next_serial(), mods_depressed, 0u, mods_locked, 0u);
+    }
+}
+
+// The XKB real modifiers of Lampara's keymap (pc+us): Shift, Lock, Control, Mod1 (Alt),
+// Mod2 (NumLock), Mod4 (Super).
+static uint32_t modifier_of(int key) {
+    switch (key) {
+    case 42: case 54: return 1;    // Shift
+    case 29: case 97: return 4;    // Control
+    case 56: case 100: return 8;   // Alt
+    case 125: case 126: return 64; // Super
+    default: return 0;
+    }
+}
+
+static void key_event(int key, int pressed) {
+    if (pressed) {
+        bool have = false;
+        for (int i = 0; i < nkeys_down; i++) have |= keys_down[i] == (uint32_t)key;
+        if (!have && nkeys_down < 64) keys_down[nkeys_down++] = (uint32_t)key;
+    } else {
+        for (int i = 0; i < nkeys_down; i++) {
+            if (keys_down[i] == (uint32_t)key) {
+                keys_down[i] = keys_down[--nkeys_down];
+                break;
+            }
+        }
+    }
+    uint32_t old_dep = mods_depressed, old_lock = mods_locked;
+    uint32_t m = modifier_of(key);
+    if (m) {
+        // Depressed while any key of that modifier is down.
+        mods_depressed = 0;
+        for (int i = 0; i < nkeys_down; i++) mods_depressed |= modifier_of((int)keys_down[i]);
+    }
+    if (key == 58 && pressed) mods_locked ^= 2; // Caps Lock
+    update_keyboard_focus();
+    if (!kb_focus) return;
+    struct client *c = kb_focus->obj->c;
+    keyboard_send(c, WL_KEYBOARD_EVT_KEY, "uuuu", next_serial(), now_ms(), (uint32_t)key,
+                  pressed ? WL_KEYBOARD_KEY_STATE_PRESSED : WL_KEYBOARD_KEY_STATE_RELEASED);
+    if (mods_depressed != old_dep || mods_locked != old_lock) {
+        keyboard_send(c, WL_KEYBOARD_EVT_MODIFIERS, "uuuuu", next_serial(), mods_depressed, 0u, mods_locked, 0u);
+    }
+}
+
+// ------------------------------------------------------------------ globals
+
+struct global {
+    enum iface iface;
+};
+
+static const struct global GLOBALS[] = {
+    {IF_WL_COMPOSITOR}, {IF_WL_SUBCOMPOSITOR}, {IF_WL_SHM}, {IF_WL_OUTPUT}, {IF_WL_SEAT},
+    {IF_WL_DATA_DEVICE_MANAGER}, {IF_XDG_WM_BASE}, {IF_WP_VIEWPORTER}, {IF_ZXDG_OUTPUT_MANAGER_V1},
+};
+#define NGLOBALS (sizeof GLOBALS / sizeof GLOBALS[0])
+
+static void send_output(struct object *o) {
+    int mm_w = W * 254 / 1600, mm_h = H * 254 / 1600; // about 160 logical pixels an inch
+    ev(o, WL_OUTPUT_EVT_GEOMETRY, "iiiiissi", 0, 0, mm_w, mm_h, WL_OUTPUT_SUBPIXEL_UNKNOWN, "Lampara", "Display",
+       WL_OUTPUT_TRANSFORM_NORMAL);
+    ev(o, WL_OUTPUT_EVT_MODE, "uiii", WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED, W, H, 60000);
+    if (o->version >= 2) ev(o, WL_OUTPUT_EVT_SCALE, "i", 1);
+    if (o->version >= 4) {
+        ev(o, WL_OUTPUT_EVT_NAME, "s", "LAMPARA-1");
+        ev(o, WL_OUTPUT_EVT_DESCRIPTION, "s", "Lampara display");
+    }
+    if (o->version >= 2) ev(o, WL_OUTPUT_EVT_DONE, "");
+}
+
+static void send_xdg_output(struct object *x) {
+    ev(x, ZXDG_OUTPUT_V1_EVT_LOGICAL_POSITION, "ii", 0, 0);
+    ev(x, ZXDG_OUTPUT_V1_EVT_LOGICAL_SIZE, "ii", W, H);
+    if (x->version >= 2) {
+        ev(x, ZXDG_OUTPUT_V1_EVT_NAME, "s", "LAMPARA-1");
+        ev(x, ZXDG_OUTPUT_V1_EVT_DESCRIPTION, "s", "Lampara display");
+    }
+    if (x->version < 3) ev(x, ZXDG_OUTPUT_V1_EVT_DONE, "");
+}
+
+static void bind_global(struct client *c, uint32_t name, const char *iface, uint32_t version, uint32_t id) {
+    if (name < 1 || name > NGLOBALS) {
+        post_error(c, 2, WL_DISPLAY_ERROR_INVALID_OBJECT, "no such global");
+        return;
+    }
+    enum iface f = GLOBALS[name - 1].iface;
+    if (strcmp(iface, IFACES[f].name) != 0 || version == 0 || version > (uint32_t)IFACES[f].version) {
+        post_error(c, 2, WL_DISPLAY_ERROR_INVALID_OBJECT, "bad interface or version for global");
+        return;
+    }
+    struct object *o = new_obj(c, id, f, version, NULL);
+    if (!o) return;
+    switch (f) {
+    case IF_WL_SHM:
+        ev(o, WL_SHM_EVT_FORMAT, "u", WL_SHM_FORMAT_ARGB8888);
+        ev(o, WL_SHM_EVT_FORMAT, "u", WL_SHM_FORMAT_XRGB8888);
+        break;
+    case IF_WL_OUTPUT:
+        if (c->noutputs < 8) c->outputs[c->noutputs++] = o;
+        send_output(o);
+        break;
+    case IF_WL_SEAT:
+        ev(o, WL_SEAT_EVT_CAPABILITIES, "u", WL_SEAT_CAPABILITY_POINTER | WL_SEAT_CAPABILITY_KEYBOARD);
+        if (version >= 2) ev(o, WL_SEAT_EVT_NAME, "s", "seat0");
+        break;
+    default:
+        break;
+    }
+}
+
+// ------------------------------------------------------------------ requests
+
+static void req_display(struct client *c, struct object *o, int op, union arg *a) {
+    (void)o;
+    if (op == WL_DISPLAY_REQ_SYNC) {
+        struct object *cb = new_obj(c, a[0].u, IF_WL_CALLBACK, 1, NULL);
+        if (!cb) return;
+        ev(cb, WL_CALLBACK_EVT_DONE, "u", next_serial());
+        destroy_obj(cb);
+    } else if (op == WL_DISPLAY_REQ_GET_REGISTRY) {
+        struct object *r = new_obj(c, a[0].u, IF_WL_REGISTRY, 1, NULL);
+        if (!r) return;
+        for (uint32_t i = 0; i < NGLOBALS; i++) {
+            enum iface f = GLOBALS[i].iface;
+            ev(r, WL_REGISTRY_EVT_GLOBAL, "usu", i + 1, IFACES[f].name, (uint32_t)IFACES[f].version);
+        }
+    }
+}
+
+static struct surface *surface_of(struct client *c, uint32_t id) {
+    struct object *o = get_obj(c, id);
+    return o && o->iface == IF_WL_SURFACE ? o->data : NULL;
+}
+
+static void req_surface(struct client *c, struct object *o, int op, union arg *a) {
+    struct surface *s = o->data;
+    switch (op) {
+    case WL_SURFACE_REQ_DESTROY:
+        destroy_obj(o);
+        break;
+    case WL_SURFACE_REQ_ATTACH: {
+        struct buffer *b = NULL;
+        if (a[0].u) {
+            struct object *bo = get_obj(c, a[0].u);
+            if (!bo || bo->iface != IF_WL_BUFFER) {
+                post_error(c, o->id, WL_DISPLAY_ERROR_INVALID_OBJECT, "not a buffer");
+                return;
+            }
+            b = bo->data;
+        }
+        buffer_hold(b);
+        buffer_drop(s->pend_buf);
+        s->pend_buf = b;
+        s->pend_attached = true;
+        break;
+    }
+    case WL_SURFACE_REQ_FRAME: {
+        struct object *cbo = new_obj(c, a[0].u, IF_WL_CALLBACK, 1, NULL);
+        if (!cbo) return;
+        struct cb *f = calloc(1, sizeof *f);
+        if (!f) return;
+        f->o = cbo;
+        struct cb **end = &s->pend_frames;
+        while (*end) end = &(*end)->next;
+        *end = f;
+        break;
+    }
+    case WL_SURFACE_REQ_COMMIT:
+        surface_commit(s);
+        break;
+    case WL_SURFACE_REQ_SET_BUFFER_SCALE:
+        if (a[0].i < 1) {
+            post_error(c, o->id, WL_SURFACE_ERROR_INVALID_SCALE, "scale below 1");
+            return;
+        }
+        s->pend_scale = a[0].i;
+        break;
+    default: // damage, regions, transform, offset: the whole surface is drawn each frame
+        break;
+    }
+}
+
+static void req_shm(struct client *c, struct object *o, int op, union arg *a) {
+    if (o->iface == IF_WL_SHM) {
+        if (op != WL_SHM_REQ_CREATE_POOL) return;
+        int fd = a[1].h;
+        a[1].h = -1; // taken
+        if (a[2].i <= 0) {
+            close(fd);
+            post_error(c, o->id, WL_SHM_ERROR_INVALID_STRIDE, "bad pool size");
+            return;
+        }
+        struct pool *p = calloc(1, sizeof *p);
+        if (!p) {
+            close(fd);
+            return;
+        }
+        p->refs = 1;
+        p->fd = fd;
+        p->size = (size_t)a[2].i;
+        p->data = mmap(NULL, p->size, PROT_READ, MAP_SHARED, fd, 0);
+        if (p->data == MAP_FAILED) {
+            p->data = NULL;
+            pool_unref(p);
+            post_error(c, o->id, WL_SHM_ERROR_INVALID_FD, "cannot map the pool");
+            return;
+        }
+        if (!new_obj(c, a[0].u, IF_WL_SHM_POOL, 1, p)) pool_unref(p);
+        return;
+    }
+    struct pool *p = o->data;
+    switch (op) {
+    case WL_SHM_POOL_REQ_CREATE_BUFFER: {
+        int32_t off = a[1].i, w = a[2].i, h = a[3].i, stride = a[4].i;
+        uint32_t fmt = a[5].u;
+        if (fmt != WL_SHM_FORMAT_ARGB8888 && fmt != WL_SHM_FORMAT_XRGB8888) {
+            post_error(c, o->id, WL_SHM_ERROR_INVALID_FORMAT, "format not offered");
+            return;
+        }
+        if (w <= 0 || h <= 0 || stride < w * 4 || off < 0 ||
+            (size_t)off + (size_t)stride * (size_t)h > p->size) {
+            post_error(c, o->id, WL_SHM_ERROR_INVALID_STRIDE, "buffer outside the pool");
+            return;
+        }
+        struct buffer *b = calloc(1, sizeof *b);
+        if (!b) return;
+        b->pool = p;
+        p->refs++;
+        b->offset = off;
+        b->width = w;
+        b->height = h;
+        b->stride = stride;
+        b->format = fmt;
+        b->obj = new_obj(c, a[0].u, IF_WL_BUFFER, 1, b);
+        if (!b->obj) {
+            pool_unref(p);
+            free(b);
+        }
+        break;
+    }
+    case WL_SHM_POOL_REQ_DESTROY:
+        destroy_obj(o);
+        break;
+    case WL_SHM_POOL_REQ_RESIZE: {
+        if (a[0].i < 0 || (size_t)a[0].i < p->size) {
+            post_error(c, o->id, WL_SHM_ERROR_INVALID_STRIDE, "pools only grow");
+            return;
+        }
+        void *m = mmap(NULL, (size_t)a[0].i, PROT_READ, MAP_SHARED, p->fd, 0);
+        if (m == MAP_FAILED) {
+            post_error(c, o->id, WL_SHM_ERROR_INVALID_FD, "cannot map the pool");
+            return;
+        }
+        munmap(p->data, p->size);
+        p->data = m;
+        p->size = (size_t)a[0].i;
+        break;
+    }
+    }
+}
+
+static struct object *seat_device(struct client *c, uint32_t id, enum iface f, uint32_t version) {
+    return new_obj(c, id, f, version, NULL);
+}
+
+static void req_seat(struct client *c, struct object *o, int op, union arg *a) {
+    switch (o->iface) {
+    case IF_WL_SEAT:
+        if (op == WL_SEAT_REQ_GET_POINTER) {
+            struct object *p = seat_device(c, a[0].u, IF_WL_POINTER, o->version);
+            if (p && c->npointers < 8) c->pointers[c->npointers++] = p;
+        } else if (op == WL_SEAT_REQ_GET_KEYBOARD) {
+            struct object *k = seat_device(c, a[0].u, IF_WL_KEYBOARD, o->version);
+            if (!k) return;
+            if (c->nkeyboards < 8) c->keyboards[c->nkeyboards++] = k;
+            ev(k, WL_KEYBOARD_EVT_KEYMAP, "uhu", WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, keymap_fd, (uint32_t)keymap_size);
+            if (k->version >= 4) ev(k, WL_KEYBOARD_EVT_REPEAT_INFO, "ii", 30, 400);
+            if (kb_focus && kb_focus->obj->c == c) {
+                ev(k, WL_KEYBOARD_EVT_ENTER, "uoa", next_serial(), kb_focus->obj->id,
+                   (uint32_t)(nkeys_down * sizeof(uint32_t)), keys_down);
+                ev(k, WL_KEYBOARD_EVT_MODIFIERS, "uuuuu", next_serial(), mods_depressed, 0u, mods_locked, 0u);
+            }
+        } else if (op == WL_SEAT_REQ_GET_TOUCH) {
+            seat_device(c, a[0].u, IF_WL_TOUCH, o->version);
+        } else if (op == WL_SEAT_REQ_RELEASE) {
+            destroy_obj(o);
+        }
+        break;
+    case IF_WL_POINTER:
+        if (op == WL_POINTER_REQ_SET_CURSOR) {
+            struct surface *s = a[1].u ? surface_of(c, a[1].u) : NULL;
+            if (s && s->role == ROLE_NONE) s->role = ROLE_CURSOR; // not drawn: a touch screen
+        } else if (op == WL_POINTER_REQ_RELEASE) {
+            destroy_obj(o);
+        }
+        break;
+    case IF_WL_KEYBOARD:
+    case IF_WL_TOUCH:
+        if (op == 0) destroy_obj(o); // release
+        break;
+    default:
+        break;
+    }
+}
+
+static void req_xdg(struct client *c, struct object *o, int op, union arg *a) {
+    switch (o->iface) {
+    case IF_XDG_WM_BASE:
+        if (op == XDG_WM_BASE_REQ_DESTROY) {
+            destroy_obj(o);
+        } else if (op == XDG_WM_BASE_REQ_CREATE_POSITIONER) {
+            struct positioner *p = calloc(1, sizeof *p);
+            if (p && !new_obj(c, a[0].u, IF_XDG_POSITIONER, o->version, p)) free(p);
+        } else if (op == XDG_WM_BASE_REQ_GET_XDG_SURFACE) {
+            struct surface *s = surface_of(c, a[1].u);
+            if (!s || s->role != ROLE_NONE || s->buf) {
+                post_error(c, o->id, XDG_WM_BASE_ERROR_ROLE, "surface already has a role or a buffer");
+                return;
+            }
+            struct xdg *x = calloc(1, sizeof *x);
+            if (!x) return;
+            x->s = s;
+            x->obj = new_obj(c, a[0].u, IF_XDG_SURFACE, o->version, x);
+            if (!x->obj) {
+                free(x);
+                return;
+            }
+            s->role = ROLE_XDG;
+            s->xdg = x;
+        }
+        break;
+    case IF_XDG_POSITIONER: {
+        struct positioner *p = o->data;
+        switch (op) {
+        case XDG_POSITIONER_REQ_DESTROY: destroy_obj(o); break;
+        case XDG_POSITIONER_REQ_SET_SIZE: p->w = a[0].i; p->h = a[1].i; break;
+        case XDG_POSITIONER_REQ_SET_ANCHOR_RECT: p->ax = a[0].i; p->ay = a[1].i; p->aw = a[2].i; p->ah = a[3].i; break;
+        case XDG_POSITIONER_REQ_SET_ANCHOR: p->anchor = a[0].u; break;
+        case XDG_POSITIONER_REQ_SET_GRAVITY: p->gravity = a[0].u; break;
+        case XDG_POSITIONER_REQ_SET_OFFSET: p->ox = a[0].i; p->oy = a[1].i; break;
+        default: break;
+        }
+        break;
+    }
+    case IF_XDG_SURFACE: {
+        struct xdg *x = o->data;
+        switch (op) {
+        case XDG_SURFACE_REQ_DESTROY:
+            destroy_obj(o);
+            break;
+        case XDG_SURFACE_REQ_GET_TOPLEVEL:
+            if (x->role) {
+                post_error(c, o->id, XDG_SURFACE_ERROR_ALREADY_CONSTRUCTED, "role already given");
+                return;
+            }
+            x->kind = XDG_TOPLEVEL;
+            x->role = new_obj(c, a[0].u, IF_XDG_TOPLEVEL, o->version, x);
+            if (x->role && x->role->version >= 5) {
+                uint32_t caps[1] = {XDG_TOPLEVEL_WM_CAPABILITIES_FULLSCREEN};
+                ev(x->role, XDG_TOPLEVEL_EVT_WM_CAPABILITIES, "a", (uint32_t)sizeof caps, caps);
+            }
+            break;
+        case XDG_SURFACE_REQ_GET_POPUP: {
+            if (x->role) {
+                post_error(c, o->id, XDG_SURFACE_ERROR_ALREADY_CONSTRUCTED, "role already given");
+                return;
+            }
+            struct object *po = get_obj(c, a[2].u);
+            struct object *pa = a[1].u ? get_obj(c, a[1].u) : NULL;
+            if (!po || po->iface != IF_XDG_POSITIONER) {
+                post_error(c, o->id, XDG_WM_BASE_ERROR_INVALID_POSITIONER, "not a positioner");
+                return;
+            }
+            x->kind = XDG_POPUP;
+            x->pos = *(struct positioner *)po->data;
+            x->parent = pa && pa->iface == IF_XDG_SURFACE ? pa->data : NULL;
+            x->role = new_obj(c, a[0].u, IF_XDG_POPUP, o->version, x);
+            break;
+        }
+        case XDG_SURFACE_REQ_SET_WINDOW_GEOMETRY:
+            x->pgx = a[0].i;
+            x->pgy = a[1].i;
+            x->pgw = a[2].i;
+            x->pgh = a[3].i;
+            x->pend_geom = true;
+            break;
+        case XDG_SURFACE_REQ_ACK_CONFIGURE:
+            x->acked = true;
+            break;
+        }
+        break;
+    }
+    case IF_XDG_TOPLEVEL:
+        if (op == XDG_TOPLEVEL_REQ_DESTROY) destroy_obj(o);
+        // Titles, sizes, maximize and fullscreen requests: every window fills the output.
+        break;
+    case IF_XDG_POPUP: {
+        struct xdg *x = o->data;
+        if (op == XDG_POPUP_REQ_DESTROY) {
+            destroy_obj(o);
+        } else if (op == XDG_POPUP_REQ_GRAB) {
+            x->grab = true;
+        } else if (op == XDG_POPUP_REQ_REPOSITION) {
+            struct object *po = get_obj(c, a[0].u);
+            if (po && po->iface == IF_XDG_POSITIONER) x->pos = *(struct positioner *)po->data;
+            ev(o, XDG_POPUP_EVT_REPOSITIONED, "u", a[1].u);
+            send_popup_configure(x);
+        }
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+static void req_other(struct client *c, struct object *o, int op, union arg *a) {
+    switch (o->iface) {
+    case IF_WL_REGISTRY:
+        if (op == WL_REGISTRY_REQ_BIND) bind_global(c, a[0].u, a[1].s, a[2].u, a[3].u);
+        break;
+    case IF_WL_COMPOSITOR:
+        if (op == WL_COMPOSITOR_REQ_CREATE_SURFACE) {
+            struct surface *s = calloc(1, sizeof *s);
+            if (!s) return;
+            s->scale = s->pend_scale = 1;
+            s->vsw = s->vsh = -1;
+            s->vdw = s->vdh = -1;
+            s->obj = new_obj(c, a[0].u, IF_WL_SURFACE, o->version, s);
+            if (!s->obj) free(s);
+        } else if (op == WL_COMPOSITOR_REQ_CREATE_REGION) {
+            new_obj(c, a[0].u, IF_WL_REGION, 1, NULL);
+        }
+        break;
+    case IF_WL_REGION:
+        if (op == WL_REGION_REQ_DESTROY) destroy_obj(o);
+        break;
+    case IF_WL_BUFFER:
+        if (op == WL_BUFFER_REQ_DESTROY) destroy_obj(o);
+        break;
+    case IF_WL_OUTPUT:
+        if (op == WL_OUTPUT_REQ_RELEASE) destroy_obj(o);
+        break;
+    case IF_WL_SUBCOMPOSITOR:
+        if (op == WL_SUBCOMPOSITOR_REQ_DESTROY) {
+            destroy_obj(o);
+        } else if (op == WL_SUBCOMPOSITOR_REQ_GET_SUBSURFACE) {
+            struct surface *s = surface_of(c, a[1].u), *parent = surface_of(c, a[2].u);
+            if (!s || !parent || s == parent || s->role != ROLE_NONE) {
+                post_error(c, o->id, WL_SUBCOMPOSITOR_ERROR_BAD_SURFACE, "bad subsurface");
+                return;
+            }
+            struct subsurface *k = calloc(1, sizeof *k);
+            if (!k) return;
+            k->s = s;
+            k->parent = parent;
+            k->obj = new_obj(c, a[0].u, IF_WL_SUBSURFACE, 1, k);
+            if (!k->obj) {
+                free(k);
+                return;
+            }
+            s->role = ROLE_SUB;
+            s->sub = k;
+            struct subsurface **end = &parent->kids;
+            while (*end) end = &(*end)->next;
+            *end = k;
+        }
+        break;
+    case IF_WL_SUBSURFACE: {
+        struct subsurface *k = o->data;
+        if (op == WL_SUBSURFACE_REQ_DESTROY) {
+            destroy_obj(o);
+        } else if (op == WL_SUBSURFACE_REQ_SET_POSITION && k->parent) {
+            k->px = a[0].i;
+            k->py = a[1].i;
+            k->pend_pos = true;
+        } else if ((op == WL_SUBSURFACE_REQ_PLACE_ABOVE || op == WL_SUBSURFACE_REQ_PLACE_BELOW) && k->parent) {
+            // Reorder among the siblings: above or below the named sibling (the parent itself
+            // counts as below every child here).
+            struct surface *ref = surface_of(c, a[0].u);
+            struct subsurface **p;
+            for (p = &k->parent->kids; *p; p = &(*p)->next) {
+                if (*p == k) {
+                    *p = k->next;
+                    break;
+                }
+            }
+            k->next = NULL;
+            struct subsurface **at = &k->parent->kids;
+            if (ref && ref != k->parent) {
+                for (struct subsurface **q = &k->parent->kids; *q; q = &(*q)->next) {
+                    if ((*q)->s == ref) {
+                        at = op == WL_SUBSURFACE_REQ_PLACE_ABOVE ? &(*q)->next : q;
+                        break;
+                    }
+                }
+            } else if (op == WL_SUBSURFACE_REQ_PLACE_ABOVE) {
+                while (*at) at = &(*at)->next;
+            }
+            k->next = *at;
+            *at = k;
+            dirty = true;
+        }
+        break;
+    }
+    case IF_WL_DATA_DEVICE_MANAGER:
+        if (op == WL_DATA_DEVICE_MANAGER_REQ_CREATE_DATA_SOURCE) new_obj(c, a[0].u, IF_WL_DATA_SOURCE, o->version, NULL);
+        else if (op == WL_DATA_DEVICE_MANAGER_REQ_GET_DATA_DEVICE) new_obj(c, a[0].u, IF_WL_DATA_DEVICE, o->version, NULL);
+        break;
+    case IF_WL_DATA_SOURCE:
+        if (op == WL_DATA_SOURCE_REQ_DESTROY) destroy_obj(o);
+        break;
+    case IF_WL_DATA_DEVICE:
+        if (op == WL_DATA_DEVICE_REQ_RELEASE) destroy_obj(o);
+        break;
+    case IF_WL_DATA_OFFER:
+        if (op == WL_DATA_OFFER_REQ_DESTROY) destroy_obj(o);
+        break;
+    case IF_WP_VIEWPORTER:
+        if (op == WP_VIEWPORTER_REQ_DESTROY) {
+            destroy_obj(o);
+        } else if (op == WP_VIEWPORTER_REQ_GET_VIEWPORT) {
+            struct surface *s = surface_of(c, a[1].u);
+            if (!s || s->vp) {
+                post_error(c, o->id, WP_VIEWPORTER_ERROR_VIEWPORT_EXISTS, "surface already has a viewport");
+                return;
+            }
+            struct viewport *v = calloc(1, sizeof *v);
+            if (!v) return;
+            v->s = s;
+            v->sx = v->sy = 0;
+            v->sw = v->sh = -1;
+            v->dw = v->dh = -1;
+            v->obj = new_obj(c, a[0].u, IF_WP_VIEWPORT, 1, v);
+            if (!v->obj) {
+                free(v);
+                return;
+            }
+            s->vp = v;
+        }
+        break;
+    case IF_WP_VIEWPORT: {
+        struct viewport *v = o->data;
+        if (op == WP_VIEWPORT_REQ_DESTROY) {
+            destroy_obj(o);
+        } else if (op == WP_VIEWPORT_REQ_SET_SOURCE) {
+            v->sx = from_fixed(a[0].i);
+            v->sy = from_fixed(a[1].i);
+            v->sw = from_fixed(a[2].i);
+            v->sh = from_fixed(a[3].i);
+            v->changed = true;
+        } else if (op == WP_VIEWPORT_REQ_SET_DESTINATION) {
+            v->dw = a[0].i;
+            v->dh = a[1].i;
+            v->changed = true;
+        }
+        break;
+    }
+    case IF_ZXDG_OUTPUT_MANAGER_V1:
+        if (op == ZXDG_OUTPUT_MANAGER_V1_REQ_DESTROY) {
+            destroy_obj(o);
+        } else if (op == ZXDG_OUTPUT_MANAGER_V1_REQ_GET_XDG_OUTPUT) {
+            struct object *x = new_obj(c, a[0].u, IF_ZXDG_OUTPUT_V1, o->version, NULL);
+            if (!x) return;
+            if (c->nxdg_outputs < 8) c->xdg_outputs[c->nxdg_outputs++] = x;
+            send_xdg_output(x);
+            struct object *out = get_obj(c, a[1].u);
+            if (x->version >= 3 && out && out->iface == IF_WL_OUTPUT && out->version >= 2) ev(out, WL_OUTPUT_EVT_DONE, "");
+        }
+        break;
+    case IF_ZXDG_OUTPUT_V1:
+        if (op == ZXDG_OUTPUT_V1_REQ_DESTROY) destroy_obj(o);
+        break;
+    default:
+        break;
+    }
+}
+
+// What an object owns goes when it does.
+static void destroy_data(struct object *o) {
+    struct client *c = o->c;
+    switch (o->iface) {
+    case IF_WL_SURFACE: {
+        struct surface *s = o->data;
+        surface_forget(s);
+        if (s->xdg) {
+            s->xdg->s = NULL;
+            if (s->xdg->mapped) xdg_unmap(s->xdg);
+        }
+        if (s->sub) {
+            struct subsurface *k = s->sub;
+            if (k->parent) {
+                for (struct subsurface **p = &k->parent->kids; *p; p = &(*p)->next) {
+                    if (*p == k) {
+                        *p = k->next;
+                        break;
+                    }
+                }
+            }
+            k->s = NULL;
+            k->parent = NULL;
+        }
+        for (struct subsurface *k = s->kids; k; k = k->next) k->parent = NULL;
+        if (s->vp) s->vp->s = NULL;
+        buffer_drop(s->pend_buf);
+        buffer_drop(s->buf);
+        for (struct cb *f = s->pend_frames; f;) {
+            struct cb *n = f->next;
+            free(f);
+            f = n;
+        }
+        for (struct cb *f = s->frames; f;) {
+            struct cb *n = f->next;
+            free(f);
+            f = n;
+        }
+        free(s);
+        dirty = true;
+        break;
+    }
+    case IF_WL_BUFFER: {
+        struct buffer *b = o->data;
+        b->obj = NULL;
+        if (b->holders == 0) {
+            pool_unref(b->pool);
+            free(b);
+        }
+        break;
+    }
+    case IF_WL_SHM_POOL:
+        pool_unref(o->data);
+        break;
+    case IF_XDG_SURFACE: {
+        struct xdg *x = o->data;
+        if (x->mapped) xdg_unmap(x);
+        if (x->s) {
+            x->s->xdg = NULL;
+            x->s->role = ROLE_NONE;
+        }
+        if (x->role) x->role->data = NULL;
+        for (struct xdg *p = popups; p; p = p->next) {
+            if (p->parent == x) p->parent = NULL;
+        }
+        free(x);
+        break;
+    }
+    case IF_XDG_TOPLEVEL:
+    case IF_XDG_POPUP: {
+        struct xdg *x = o->data;
+        if (x) {
+            if (x->mapped) xdg_unmap(x);
+            x->role = NULL;
+            x->initial_sent = x->acked = false;
+            x->kind = XDG_NONE;
+        }
+        break;
+    }
+    case IF_XDG_POSITIONER:
+        free(o->data);
+        break;
+    case IF_WL_SUBSURFACE: {
+        struct subsurface *k = o->data;
+        if (k->parent) {
+            for (struct subsurface **p = &k->parent->kids; *p; p = &(*p)->next) {
+                if (*p == k) {
+                    *p = k->next;
+                    break;
+                }
+            }
+        }
+        if (k->s) {
+            k->s->sub = NULL;
+            k->s->role = ROLE_NONE;
+        }
+        free(k);
+        dirty = true;
+        break;
+    }
+    case IF_WP_VIEWPORT: {
+        struct viewport *v = o->data;
+        if (v->s) {
+            v->s->vp = NULL;
+            v->s->vsw = v->s->vsh = -1;
+            v->s->vdw = v->s->vdh = -1;
+        }
+        free(v);
+        break;
+    }
+    case IF_WL_POINTER:
+        remove_from(c->pointers, &c->npointers, o);
+        break;
+    case IF_WL_KEYBOARD:
+        remove_from(c->keyboards, &c->nkeyboards, o);
+        break;
+    case IF_WL_OUTPUT:
+        remove_from(c->outputs, &c->noutputs, o);
+        break;
+    case IF_ZXDG_OUTPUT_V1:
+        remove_from(c->xdg_outputs, &c->nxdg_outputs, o);
+        break;
+    default:
+        break;
+    }
+}
+
+static void dispatch(struct client *c, struct object *o, int op, union arg *a) {
+    switch (o->iface) {
+    case IF_WL_DISPLAY: req_display(c, o, op, a); break;
+    case IF_WL_SURFACE: req_surface(c, o, op, a); break;
+    case IF_WL_SHM: case IF_WL_SHM_POOL: req_shm(c, o, op, a); break;
+    case IF_WL_SEAT: case IF_WL_POINTER: case IF_WL_KEYBOARD: case IF_WL_TOUCH: req_seat(c, o, op, a); break;
+    case IF_XDG_WM_BASE: case IF_XDG_POSITIONER: case IF_XDG_SURFACE: case IF_XDG_TOPLEVEL: case IF_XDG_POPUP:
+        req_xdg(c, o, op, a);
+        break;
+    default: req_other(c, o, op, a); break;
+    }
+}
+
+// ------------------------------------------------------------------ reading
+
+// Decodes the complete messages in the client's buffer and dispatches them.
+static void process(struct client *c) {
+    size_t at = 0;
+    while (!c->dead && c->in_len - at >= 8) {
+        uint32_t id, h2;
+        memcpy(&id, c->in + at, 4);
+        memcpy(&h2, c->in + at + 4, 4);
+        uint32_t size = h2 >> 16, op = h2 & 0xffff;
+        if (size < 8 || (size & 3)) {
+            post_error(c, 1, WL_DISPLAY_ERROR_INVALID_METHOD, "bad message size");
+            break;
+        }
+        if (c->in_len - at < size) break;
+        struct object *o = get_obj(c, id);
+        if (!o) {
+            // A request to an object already destroyed here (a race the protocol allows):
+            // skipped. Its fds cannot be told apart, so the client is told it erred.
+            post_error(c, 1, WL_DISPLAY_ERROR_INVALID_OBJECT, "no such object");
+            break;
+        }
+        const struct iface_info *info = &IFACES[o->iface];
+        if ((int)op >= info->nrequests) {
+            post_error(c, id, WL_DISPLAY_ERROR_INVALID_METHOD, "no such request");
+            break;
+        }
+        union arg args[20];
+        int nargs = 0, fds_used = 0;
+        const uint8_t *p = c->in + at + 8, *end = c->in + at + size;
+        bool ok = true, nullable = false;
+        for (const char *s = info->requests[op]; *s && ok; s++) {
+            if (*s == '?') {
+                nullable = true;
+                continue;
+            }
+            bool may_be_null = nullable;
+            nullable = false;
+            if (nargs >= 20) {
+                ok = false;
+                break;
+            }
+            union arg *v = &args[nargs++];
+            switch (*s) {
+            case 'i': case 'u': case 'f': case 'o': case 'n':
+                if (end - p < 4) {
+                    ok = false;
+                    break;
+                }
+                memcpy(&v->u, p, 4);
+                p += 4;
+                break;
+            case 's': case 'a': {
+                uint32_t len;
+                if (end - p < 4) {
+                    ok = false;
+                    break;
+                }
+                memcpy(&len, p, 4);
+                p += 4;
+                uint32_t padded = (len + 3) & ~3u;
+                if ((uint32_t)(end - p) < padded) {
+                    ok = false;
+                    break;
+                }
+                if (*s == 's') {
+                    if (len && p[len - 1] != 0) {
+                        ok = false;
+                        break;
+                    }
+                    v->s = len ? (const char *)p : NULL;
+                    if (!v->s && !may_be_null) v->s = "";
+                } else {
+                    v->a.len = len;
+                    v->a.data = p;
+                }
+                p += padded;
+                break;
+            }
+            case 'h':
+                if (fds_used >= c->nfds_in) {
+                    ok = false;
+                    break;
+                }
+                v->h = c->fds_in[fds_used++];
+                break;
+            }
+        }
+        if (!ok) {
+            post_error(c, id, WL_DISPLAY_ERROR_INVALID_METHOD, "malformed request");
+            break;
+        }
+        // The fds are the handler's now (it closes what it does not keep).
+        memmove(c->fds_in, c->fds_in + fds_used, (size_t)(c->nfds_in - fds_used) * sizeof(int));
+        c->nfds_in -= fds_used;
+        dispatch(c, o, (int)op, args);
+        // An fd argument the handler did not take is closed.
+        int k = 0;
+        for (const char *s = info->requests[op]; *s; s++) {
+            if (*s == '?') continue;
+            if (*s == 'h' && args[k].h >= 0) close(args[k].h);
+            k++;
+        }
+        at += size;
+    }
+    memmove(c->in, c->in + at, c->in_len - at);
+    c->in_len -= at;
+}
+
+static void client_read(struct client *c) {
+    for (;;) {
+        if (c->in_len == IN_CAP) {
+            post_error(c, 1, WL_DISPLAY_ERROR_INVALID_METHOD, "message too large");
+            return;
+        }
+        struct iovec iov = {c->in + c->in_len, IN_CAP - c->in_len};
+        char cbuf[CMSG_SPACE(sizeof(int) * MAX_FDS)];
+        struct msghdr m = {0};
+        m.msg_iov = &iov;
+        m.msg_iovlen = 1;
+        m.msg_control = cbuf;
+        m.msg_controllen = sizeof cbuf;
+        ssize_t n = recvmsg(c->fd, &m, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno != EAGAIN) c->dead = true;
+            return;
+        }
+        if (n == 0) {
+            c->dead = true;
+            return;
+        }
+        for (struct cmsghdr *h = CMSG_FIRSTHDR(&m); h; h = CMSG_NXTHDR(&m, h)) {
+            if (h->cmsg_level != SOL_SOCKET || h->cmsg_type != SCM_RIGHTS) continue;
+            int count = (int)((h->cmsg_len - CMSG_LEN(0)) / sizeof(int));
+            int *fds = (int *)CMSG_DATA(h);
+            for (int i = 0; i < count; i++) {
+                if (c->nfds_in < (int)(sizeof c->fds_in / sizeof c->fds_in[0])) c->fds_in[c->nfds_in++] = fds[i];
+                else close(fds[i]);
+            }
+        }
+        c->in_len += (size_t)n;
+        process(c);
+        if (c->dead) return;
+    }
+}
+
+static void client_destroy(struct client *c) {
+    // Surfaces before what they hold; then everything else.
+    for (uint32_t i = 0; i < c->nobjs; i++) {
+        struct object *o = c->objs[i];
+        if (o && (o->iface == IF_XDG_POPUP || o->iface == IF_XDG_TOPLEVEL)) {
+            destroy_data(o);
+            free(o);
+            c->objs[i] = NULL;
+        }
+    }
+    for (uint32_t i = 0; i < c->nobjs; i++) {
+        struct object *o = c->objs[i];
+        if (o && o->iface == IF_XDG_SURFACE) {
+            destroy_data(o);
+            free(o);
+            c->objs[i] = NULL;
+        }
+    }
+    for (uint32_t i = 0; i < c->nobjs; i++) {
+        struct object *o = c->objs[i];
+        if (o && (o->iface == IF_WL_SUBSURFACE || o->iface == IF_WP_VIEWPORT)) {
+            destroy_data(o);
+            free(o);
+            c->objs[i] = NULL;
+        }
+    }
+    for (uint32_t i = 0; i < c->nobjs; i++) {
+        struct object *o = c->objs[i];
+        if (o && o->iface == IF_WL_SURFACE) {
+            destroy_data(o);
+            free(o);
+            c->objs[i] = NULL;
+        }
+    }
+    for (uint32_t i = 0; i < c->nobjs; i++) {
+        struct object *o = c->objs[i];
+        if (o) {
+            destroy_data(o);
+            free(o);
+        }
+    }
+    free(c->objs);
+    for (int i = 0; i < c->nfds_in; i++) close(c->fds_in[i]);
+    for (int i = 0; i < c->nfds_out; i++) close(c->fds_out[i]);
+    epoll_ctl(epfd, EPOLL_CTL_DEL, c->fd, NULL);
+    close(c->fd);
+    free(c->out);
+    for (struct client **p = &clients; *p; p = &(*p)->next) {
+        if (*p == c) {
+            *p = c->next;
+            break;
+        }
+    }
+    free(c);
+    dirty = true;
+    update_keyboard_focus();
+    pointer_refocus();
+}
+
+static void client_new(int fd) {
+    struct client *c = calloc(1, sizeof *c);
+    if (!c) {
+        close(fd);
+        return;
+    }
+    c->fd = fd;
+    if (!new_obj(c, 1, IF_WL_DISPLAY, 1, NULL)) {
+        close(fd);
+        free(c);
+        return;
+    }
+    struct epoll_event e = {.events = EPOLLIN, .data.ptr = c};
+    if (epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &e) < 0) {
+        close(fd);
+        free(c->objs[1]);
+        free(c->objs);
+        free(c);
+        return;
+    }
+    c->next = clients;
+    clients = c;
+}
+
+// ------------------------------------------------------------------ commands from other threads
+
+enum cmd_kind { CMD_MOTION, CMD_BUTTON, CMD_AXIS, CMD_KEY, CMD_RESIZE, CMD_CLOSE, CMD_REDRAW };
+
+struct cmd {
+    enum cmd_kind kind;
+    double a, b;
+};
+
+static pthread_mutex_t cmd_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct cmd cmds[1024];
+static int ncmds;
+
+static void cmd_push(enum cmd_kind k, double a, double b) {
+    pthread_mutex_lock(&cmd_lock);
+    if (ncmds < 1024) cmds[ncmds++] = (struct cmd){k, a, b};
+    pthread_mutex_unlock(&cmd_lock);
+    uint64_t one = 1;
+    if (wake_fd >= 0) (void)!write(wake_fd, &one, sizeof one);
+}
+
+static void run_commands(void) {
+    struct cmd local[1024];
+    pthread_mutex_lock(&cmd_lock);
+    int n = ncmds;
+    memcpy(local, cmds, (size_t)n * sizeof local[0]);
+    ncmds = 0;
+    pthread_mutex_unlock(&cmd_lock);
+    for (int i = 0; i < n; i++) {
+        struct cmd *m = &local[i];
+        switch (m->kind) {
+        case CMD_MOTION: pointer_motion(m->a, m->b); break;
+        case CMD_BUTTON: pointer_button((int)m->a, (int)m->b); break;
+        case CMD_AXIS: pointer_axis(m->a, m->b); break;
+        case CMD_KEY: key_event((int)m->a, (int)m->b); break;
+        case CMD_REDRAW: dirty = true; break;
+        case CMD_RESIZE:
+            if ((int)m->a == W && (int)m->b == H) break;
+            W = (int)m->a;
+            H = (int)m->b;
+            for (struct client *c = clients; c; c = c->next) {
+                for (int k = 0; k < c->noutputs; k++) send_output(c->outputs[k]);
+                for (int k = 0; k < c->nxdg_outputs; k++) send_xdg_output(c->xdg_outputs[k]);
+            }
+            for (struct xdg *t = toplevels; t; t = t->next) {
+                if (t->role) send_toplevel_configure(t);
+            }
+            dirty = true;
+            break;
+        case CMD_CLOSE: {
+            struct xdg *top = shown_toplevel();
+            if (top && top->role) ev(top->role, XDG_TOPLEVEL_EVT_CLOSE, "");
+            break;
+        }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ the loop
+
+static void *loop(void *unused) {
+    (void)unused;
+    struct epoll_event evs[32];
+    while (running) {
+        // Frame callbacks wait for a screen; without one they are answered ten times a
+        // second, so programs neither stall nor spin.
+        int timeout = -1;
+        if (!have_target && frame_list) {
+            int left = 100 - (int)(now_ms() - last_frame_done);
+            timeout = left < 0 ? 0 : left;
+        }
+        int n = epoll_wait(epfd, evs, 32, timeout);
+        if (n < 0 && errno != EINTR) break;
+        for (int i = 0; i < n; i++) {
+            void *p = evs[i].data.ptr;
+            if (p == &listen_fd) {
+                int fd = accept4(listen_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+                if (fd >= 0) client_new(fd);
+            } else if (p == &wake_fd) {
+                uint64_t v;
+                (void)!read(wake_fd, &v, sizeof v);
+                run_commands();
+            } else {
+                struct client *c = p;
+                if (evs[i].events & EPOLLIN) client_read(c);
+                if (evs[i].events & (EPOLLHUP | EPOLLERR)) c->dead = true;
+            }
+        }
+        if (dirty) render();
+        if (!have_target && frame_list && now_ms() - last_frame_done >= 100) {
+            send_frame_done();
+            last_frame_done = now_ms();
+        }
+        for (struct client *c = clients; c;) {
+            struct client *next = c->next;
+            flush(c);
+            if (c->dead) client_destroy(c);
+            c = next;
+        }
+    }
+    return NULL;
+}
+
+// ------------------------------------------------------------------ the API
+
+int ld_start(const char *path, int width, int height, const char *keymap, size_t keymap_len) {
+    if (running) return -EBUSY;
+    // A server started again after ld_stop begins with nothing from the last one.
+    clients = NULL;
+    toplevels = popups = NULL;
+    frame_list = NULL;
+    ptr_focus = ptr_grab = kb_focus = NULL;
+    buttons_down = nkeys_down = 0;
+    mods_depressed = mods_locked = 0;
+    ncmds = 0;
+    dirty = false;
+    __atomic_store_n(&window_count, 0, __ATOMIC_RELAXED);
+    if (strlen(path) >= sizeof sock_path) return -ENAMETOOLONG;
+    W = width > 0 ? width : 1280;
+    H = height > 0 ? height : 720;
+    // The keymap, in a file the clients map: next to the socket, unlinked at once.
+    char kpath[sizeof sock_path + 16];
+    snprintf(kpath, sizeof kpath, "%s.keymap", path);
+    unlink(kpath);
+    keymap_fd = open(kpath, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (keymap_fd < 0) return -errno;
+    unlink(kpath);
+    keymap_size = keymap_len + 1;
+    if (write(keymap_fd, keymap, keymap_len) != (ssize_t)keymap_len || write(keymap_fd, "", 1) != 1) {
+        int e = errno;
+        close(keymap_fd);
+        return -e;
+    }
+    listen_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (listen_fd < 0) return -errno;
+    struct sockaddr_un a = {.sun_family = AF_UNIX};
+    strcpy(a.sun_path, path);
+    strcpy(sock_path, path);
+    unlink(path);
+    if (bind(listen_fd, (struct sockaddr *)&a, sizeof a) < 0 || listen(listen_fd, 16) < 0) {
+        int e = errno;
+        close(listen_fd);
+        close(keymap_fd);
+        return -e;
+    }
+    chmod(path, 0700);
+    epfd = epoll_create1(EPOLL_CLOEXEC);
+    wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    struct epoll_event e1 = {.events = EPOLLIN, .data.ptr = &listen_fd};
+    struct epoll_event e2 = {.events = EPOLLIN, .data.ptr = &wake_fd};
+    epoll_ctl(epfd, EPOLL_CTL_ADD, listen_fd, &e1);
+    epoll_ctl(epfd, EPOLL_CTL_ADD, wake_fd, &e2);
+    running = true;
+    if (pthread_create(&thread, NULL, loop, NULL) != 0) {
+        running = false;
+        return -EAGAIN;
+    }
+    return 0;
+}
+
+void ld_stop(void) {
+    if (!running) return;
+    running = false;
+    cmd_push(CMD_REDRAW, 0, 0);
+    pthread_join(thread, NULL);
+    while (clients) client_destroy(clients);
+    close(listen_fd);
+    close(wake_fd);
+    close(epfd);
+    close(keymap_fd);
+    unlink(sock_path);
+    listen_fd = wake_fd = epfd = keymap_fd = -1;
+    __atomic_store_n(&window_count, 0, __ATOMIC_RELAXED);
+}
+
+void ld_set_target(const struct ld_target *t) {
+    pthread_mutex_lock(&target_lock);
+    if (t) target = *t;
+    have_target = t != NULL;
+    pthread_mutex_unlock(&target_lock);
+    cmd_push(CMD_REDRAW, 0, 0);
+}
+
+void ld_resize(int width, int height) { cmd_push(CMD_RESIZE, width, height); }
+void ld_pointer_motion(double x, double y) { cmd_push(CMD_MOTION, x, y); }
+void ld_pointer_button(int button, int pressed) { cmd_push(CMD_BUTTON, button, pressed); }
+void ld_pointer_axis(double dx, double dy) { cmd_push(CMD_AXIS, dx, dy); }
+void ld_key(int key, int pressed) { cmd_push(CMD_KEY, key, pressed); }
+void ld_close_focused(void) { cmd_push(CMD_CLOSE, 0, 0); }
+int ld_window_count(void) { return __atomic_load_n(&window_count, __ATOMIC_RELAXED); }
+long ld_frame_count(void) { return __atomic_load_n(&frame_count, __ATOMIC_RELAXED); }
