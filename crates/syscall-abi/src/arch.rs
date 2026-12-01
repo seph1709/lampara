@@ -122,6 +122,7 @@ pub mod nr {
     pub const LSETXATTR: usize = 189;
     pub const FSETXATTR: usize = 190;
     pub const CAPGET: usize = 125;
+    pub const SETSOCKOPT: usize = 54;
     pub const CAPSET: usize = 126;
     pub const GETXATTR: usize = 191;
     pub const LGETXATTR: usize = 192;
@@ -236,6 +237,7 @@ pub mod nr {
     pub const LSETXATTR: usize = 6;
     pub const FSETXATTR: usize = 7;
     pub const CAPGET: usize = 90;
+    pub const SETSOCKOPT: usize = 208;
     pub const CAPSET: usize = 91;
     pub const GETXATTR: usize = 8;
     pub const LGETXATTR: usize = 9;

@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdint.h>
+#include <regex.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -304,4 +305,23 @@ int labels_match(const struct json *filters, const struct json *labels) {
         if (!have || (eq && strcmp(have, eq + 1))) return 0;
     }
     return 1;
+}
+
+// Docker's name filters: each value a regular expression (as moby's filters.Match); 1 when
+// none is given. A value that is no valid expression matches as a substring.
+int filter_regex(const struct json *filters, const char *key, const char *value) {
+    const char *v[32];
+    int n = filter_values(filters, key, v, 32);
+    if (!n) return 1;
+    for (int i = 0; i < n; i++) {
+        regex_t re;
+        if (regcomp(&re, v[i], REG_EXTENDED | REG_NOSUB) == 0) {
+            int hit = !regexec(&re, value, 0, NULL, 0);
+            regfree(&re);
+            if (hit) return 1;
+        } else if (strstr(value, v[i])) {
+            return 1;
+        }
+    }
+    return 0;
 }

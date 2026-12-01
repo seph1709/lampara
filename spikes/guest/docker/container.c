@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <grp.h>
 #include <poll.h>
+#include <regex.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -102,6 +103,7 @@ static void save(struct container *c) {
     json_quote(&b, c->nets ? c->nets : "{}");
     buf_puts(&b, ",\"HealthcheckJSON\":");
     json_quote(&b, c->healthcheck ? c->healthcheck : "");
+    buf_printf(&b, ",\"Pid\":%d", c->running ? c->pid : 0);
     buf_puts(&b, ",\"StopSignal\":");
     json_quote(&b, c->stopsignal);
     buf_puts(&b, ",\"Restart\":");
@@ -156,6 +158,7 @@ static struct container *load_one(const char *id) {
     c->finished = (time_t)json_num(j, "Finished", 0);
     c->exit_code = (int)json_num(j, "ExitCode", 0);
     c->running = (int)json_num(j, "Running", 0);
+    c->pid = (pid_t)json_num(j, "Pid", 0);
     struct json *cfg = json_get(j, "Config");
     if (cfg) {
         struct buf b = {0};
@@ -168,6 +171,64 @@ static struct container *load_one(const char *id) {
     return c;
 }
 
+// The session id of a process (from /proc/<pid>/stat), or -1.
+static pid_t session_of(pid_t pid) {
+    char path[64], text[1024];
+    snprintf(path, sizeof path, "/proc/%d/stat", pid);
+    FILE *f = fopen(path, "re");
+    if (!f) return -1;
+    size_t n = fread(text, 1, sizeof text - 1, f);
+    fclose(f);
+    text[n] = 0;
+    char *p = strrchr(text, ')');
+    int ppid, pgrp, sid;
+    char st;
+    if (!p || sscanf(p + 2, "%c %d %d %d", &st, &ppid, &pgrp, &sid) != 4) return -1;
+    return (pid_t)sid;
+}
+
+int engine_stopping;
+
+// The engine is stopping (SIGTERM: `systemctl stop docker`): its containers stop too, as
+// Docker's, and keep their running state, so restart policies bring them back when it starts.
+void containers_shutdown(void) {
+    pthread_mutex_lock(&big_lock);
+    engine_stopping = 1;
+    struct container *was[512];
+    int n = 0;
+    for (struct container *c = all; c && n < 512; c = c->next) {
+        if (c->removing || !c->running) continue;
+        was[n++] = c;
+        int sig = c->stopsignal[0] ? sig_number(c->stopsignal) : SIGTERM;
+        if (c->frozen) kill(-c->pid, SIGCONT);
+        kill(-c->pid, sig);
+        kill(c->pid, sig);
+    }
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_sec += 8;
+    for (;;) {
+        int left = 0;
+        for (int i = 0; i < n; i++) left += was[i]->running;
+        if (!left) break;
+        if (pthread_cond_timedwait(&changed, &big_lock, &until) == ETIMEDOUT) {
+            for (int i = 0; i < n; i++)
+                if (was[i]->running) {
+                    kill(-was[i]->pid, SIGKILL);
+                    kill(was[i]->pid, SIGKILL);
+                }
+            until.tv_sec += 2;
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        was[i]->running = 1;  // "running when the engine stopped"
+        was[i]->pid = 0;
+        save(was[i]);
+    }
+    pthread_mutex_unlock(&big_lock);
+    log_engine("stopped (%d containers stopped with it)", n);
+}
+
 void containers_load(void) {
     mkdirs(DATA "/containers");
     DIR *d = opendir(DATA "/containers");
@@ -178,7 +239,15 @@ void containers_load(void) {
         if (strlen(e->d_name) != 64) continue;
         struct container *c = load_one(e->d_name);
         if (!c) continue;
-        // Running when the engine last stopped: its processes ended with the app.
+        // Running when the engine last stopped: its processes ended with the app, or, when
+        // the engine alone was stopped without stopping them, they are still there, holding
+        // its address and ports (a new container given that address could not bind). Those
+        // go: the container's first program is its session's leader.
+        if (c->running && c->pid > 0 && session_of(c->pid) == c->pid) {
+            kill(-c->pid, SIGKILL);
+            kill(c->pid, SIGKILL);
+            log_engine("stopped %s's processes left from before", c->name);
+        }
         if (c->running) {
             c->running = 0;
             c->exit_code = 255;
@@ -861,6 +930,14 @@ int container_create(const char *name, struct json *body, struct buf *out, char 
     pthread_mutex_unlock(&create_lock);
 
     pthread_mutex_lock(&big_lock);
+    struct container *dup2 = container_find(c->name);
+    if (dup2 && !strcmp(dup2->name, c->name)) {
+        // Another create of the same name finished first (compose and scripts create in parallel).
+        snprintf(err, errn, "Conflict. The container name \"/%s\" is already in use by container \"%s\". You have to remove (or rename) that container to be able to reuse that name.", c->name, dup2->id);
+        pthread_mutex_unlock(&big_lock);
+        remove_tree(dir);
+        return 409;
+    }
     if (!strncmp(c->netmode, "container:", 10)) {
         struct container *o = container_find(c->netmode + 10);
         if (o) snprintf(c->ip, sizeof c->ip, "%s", o->ip);
@@ -1019,6 +1096,10 @@ pid_t container_launch(struct container *c, char **argv, char **env, const char 
             for (int i = 0; env && env[i]; i++) putenv(env[i]);
             setenv("HOSTNAME", c->hostname[0] ? c->hostname : "localhost", 0);
             if (c->ip[0]) setenv("LAMPARA_IP", c->ip, 1);
+            // The container's init is no process 1 here: tini (n8n, many images) reaps its
+            // descendants as a subreaper instead, which an app may be (prctl), and stops
+            // warning that zombie reaping won't work.
+            setenv("TINI_SUBREAPER", "1", 0);
             if (tty) setenv("TERM", "xterm", 0);
             if (c->ports[0]) setenv("LAMPARA_PORTS", c->ports, 1);
             if (c->binds && c->binds[0]) setenv("LAMPARA_BINDS", c->binds, 1);
@@ -1161,11 +1242,11 @@ static void *supervise(void *arg) {
     char code[48];
     snprintf(code, sizeof code, "\"exitCode\":\"%d\"", c->exit_code);
     event_container(c, "die", code);
-    int again = !c->removing && !c->paused &&
+    int again = !engine_stopping && !c->removing && !c->paused &&
                 (!strcmp(c->restart, "always") || !strcmp(c->restart, "unless-stopped") ||
                  (!strcmp(c->restart, "on-failure") && c->exit_code != 0));
     pthread_cond_broadcast(&changed);
-    if (c->auto_remove && !again) {
+    if (c->auto_remove && !again && !engine_stopping) {
         char e[256];
         container_remove(c, 1, 1, e, sizeof e);
     } else if (again) {
@@ -1547,11 +1628,21 @@ static int container_matches(struct container *c, const struct json *f) {
     const char *state = c->frozen ? "paused" : c->running ? "running" : c->started ? "exited" : "created";
     char idq[66];
     if (!filter_match(f, "status", state)) return 0;
-    if (!filter_match(f, "name", c->name)) {
-        // Docker matches names as a substring pattern.
+    {
+        // Docker matches names as regular expressions, against "/name" ("^dupe$", "web-1").
         const char *vals[32];
-        int n = filter_values(f, "name", vals, 32), hit = 0;
-        for (int i = 0; i < n; i++) hit |= strstr(c->name, vals[i][0] == '/' ? vals[i] + 1 : vals[i]) != NULL;
+        int n = filter_values(f, "name", vals, 32), hit = !n;
+        char slashed[140];
+        snprintf(slashed, sizeof slashed, "/%s", c->name);
+        for (int i = 0; i < n && !hit; i++) {
+            regex_t re;
+            if (regcomp(&re, vals[i], REG_EXTENDED | REG_NOSUB) == 0) {
+                hit = !regexec(&re, slashed, 0, NULL, 0) || !regexec(&re, c->name, 0, NULL, 0);
+                regfree(&re);
+            } else {
+                hit = strstr(c->name, vals[i][0] == '/' ? vals[i] + 1 : vals[i]) != NULL;
+            }
+        }
         if (!hit) return 0;
     }
     const char *ids[32];

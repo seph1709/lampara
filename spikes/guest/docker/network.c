@@ -205,11 +205,8 @@ static void network_json(struct network *n, int with_containers, struct buf *out
 static int network_matches(struct network *n, const struct json *f) {
     if (!f) return 1;
     const char *v[32];
-    int k = filter_values(f, "name", v, 32), hit = !k;
-    for (int i = 0; i < k; i++) hit |= strstr(n->name, v[i]) != NULL;
-    if (!hit) return 0;
-    k = filter_values(f, "id", v, 32);
-    hit = !k;
+    if (!filter_regex(f, "name", n->name)) return 0;
+    int k = filter_values(f, "id", v, 32), hit = !k;
     for (int i = 0; i < k; i++) hit |= !strncmp(n->id, v[i], strlen(v[i]));
     if (!hit) return 0;
     if (!filter_match(f, "driver", n->driver)) return 0;
@@ -548,7 +545,7 @@ void hosts_refresh(void) {
 // ------------------------------------------------------------------ published ports
 
 struct proxy {
-    int lfd, port;          // listening; the container's port
+    int lfd, port, outside; // listening; the container's port; the system's
     char ip[16];            // the container's address
     pthread_t thread;
     struct proxy *next;
@@ -670,6 +667,25 @@ static void *accept_loop(void *arg) {
 static int listen_on(const char *host_ip, int port, char *err, size_t errn) {
     int fd;
     int one = 1;
+    // Taken by another program? A probe without SO_REUSEPORT on loopback (or the given
+    // address) meets any listener there or on every address, and none on a container's own
+    // address. Without it, a system server that sets SO_REUSEPORT itself would share the
+    // port with the proxy silently, each taking some of the connections.
+    {
+        int probe = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        struct sockaddr_in pa = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port)};
+        const char *at = host_ip && *host_ip && strcmp(host_ip, "0.0.0.0") && strcmp(host_ip, "::") ? host_ip : "127.0.0.1";
+        if (probe >= 0 && inet_pton(AF_INET, at, &pa.sin_addr) == 1 && bind(probe, (struct sockaddr *)&pa, sizeof pa) != 0 && errno == EADDRINUSE) {
+            close(probe);
+            errno = EADDRINUSE;
+            snprintf(err, errn, "driver failed programming external connectivity on endpoint: Bind for %s:%d failed: port is already allocated. "
+                                "Lampara: another program holds it. A server in your system on a port below 1024 moves to that port plus "
+                                "8000 on Android (80 -> 8080): see `systemctl list-units --type=service` and `curl -sI http://127.0.0.1:%d`, "
+                                "or publish on another port.", host_ip && *host_ip ? host_ip : "0.0.0.0", port, port);
+            return -1;
+        }
+        if (probe >= 0) close(probe);
+    }
     if (!host_ip || !*host_ip || !strcmp(host_ip, "0.0.0.0") || !strcmp(host_ip, "::")) {
         // Every address, IPv4 and IPv6.
         fd = socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -677,6 +693,8 @@ static int listen_on(const char *host_ip, int port, char *err, size_t errn) {
             int zero = 0;
             setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof zero);
             setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+            // With the container's own socket at its address (the runtime sets it there too).
+            setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
             struct sockaddr_in6 a = {.sin6_family = AF_INET6, .sin6_port = htons((uint16_t)port), .sin6_addr = in6addr_any};
             if (bind(fd, (struct sockaddr *)&a, sizeof a) == 0 && listen(fd, 512) == 0) return fd;
             close(fd);
@@ -689,6 +707,7 @@ static int listen_on(const char *host_ip, int port, char *err, size_t errn) {
         return -1;
     }
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
     struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port)};
     if (inet_pton(AF_INET, host_ip, &a.sin_addr) != 1 || bind(fd, (struct sockaddr *)&a, sizeof a) != 0 || listen(fd, 512) != 0) {
         int used = errno == EADDRINUSE;
@@ -726,6 +745,20 @@ int proxy_start(struct container *c, char *err, size_t errn) {
         if (type && strcmp(type, "tcp")) continue;
         int inside = (int)json_num(p, "PrivatePort", 0), outside = (int)json_num(p, "PublicPort", 0);
         if (inside <= 0 || outside <= 0) continue;
+        // SO_REUSEPORT would let two of the engine's own listeners share a port: published
+        // ports are checked against the other running containers first, as Docker's.
+        for (struct container *o = containers_head(); o; o = o->next) {
+            if (o == c || !o->running || o->removing || !o->proxies) continue;
+            for (struct proxy *q = o->proxies; q; q = q->next) {
+                if (q->outside == outside) {
+                    snprintf(err, errn, "driver failed programming external connectivity on endpoint: Bind for %s:%d failed: port is already allocated",
+                             json_str(p, "IP") ? json_str(p, "IP") : "0.0.0.0", outside);
+                    json_free(ports);
+                    proxy_stop(c);
+                    return -1;
+                }
+            }
+        }
         int lfd = listen_on(json_str(p, "IP"), outside, err, errn);
         if (lfd < 0) {
             json_free(ports);
@@ -735,6 +768,7 @@ int proxy_start(struct container *c, char *err, size_t errn) {
         struct proxy *px = calloc(1, sizeof *px);
         px->lfd = lfd;
         px->port = inside;
+        px->outside = outside;
         snprintf(px->ip, sizeof px->ip, "%s", c->ip);
         pthread_create(&px->thread, NULL, accept_loop, px);
         px->next = c->proxies;

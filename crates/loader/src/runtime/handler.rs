@@ -1771,6 +1771,13 @@ fn own_address<'a>(fd: usize, number: usize, raw: &[u8], out: &'a mut [u8; 128])
     let own = own.to_ne_bytes();
     let family = u16::from_ne_bytes([raw[0], raw[1]]);
     let bind = number == nr::BIND;
+    // A bind to port 0 is a client choosing its local end before it sends (musl's resolver
+    // binds every query's socket to any:0): left alone. On the container's loopback address
+    // it could reach nothing outside ("can't connect to remote host (1.1.1.1): Invalid
+    // argument"): no DNS, no internet in any container.
+    if bind && raw.len() >= 4 && raw[2] == 0 && raw[3] == 0 {
+        return None;
+    }
     if family == 2 && raw.len() >= 16 {
         let a = &raw[4..8];
         let any = a == [0, 0, 0, 0];
@@ -1994,7 +2001,20 @@ unsafe fn unix_address(number: usize, a: [usize; 6]) -> isize {
         // A container's own address in place of "any" and loopback (then the rules below).
         let mut own = [0u8; 128];
         let raw: &[u8] = match own_address(a[0], number, raw, &mut own) {
-            Some(r) => r,
+            Some(r) => {
+                if number == nr::BIND {
+                    // Beside the engine's proxy for a port published as itself (`-p 5678:5678`):
+                    // it listens on every address at that port, which includes this one. Both
+                    // set SO_REUSEPORT (one app user, so the kernel allows it), and connections
+                    // to this exact address come here; others go to the proxy. Without it n8n
+                    // stopped on "port 5678 is already in use".
+                    const SOL_SOCKET: usize = 1;
+                    const SO_REUSEPORT: usize = 15;
+                    let one: u32 = 1;
+                    let _ = sys6(nr::SETSOCKOPT, [a[0], SOL_SOCKET, SO_REUSEPORT, &one as *const u32 as usize, 4, 0]);
+                }
+                r
+            }
             None => raw,
         };
         let a = [a[0], raw.as_ptr() as usize, raw.len(), a[3], a[4], a[5]];

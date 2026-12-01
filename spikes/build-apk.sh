@@ -42,8 +42,7 @@ for abi in "${!TARGET[@]}"; do
   "$cc" -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-format-truncation -static -s \
     -o "$MAIN/assets/guest/$abi/lampara-svc" "$ROOT/spikes/guest/lampara_svc.c"
   # The Docker engine (spikes/guest/docker, ADR-0023).
-  "$cc" -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-format-truncation -static -s \
-    -o "$MAIN/assets/guest/$abi/lampara-docker" "$ROOT"/spikes/guest/docker/*.c
+  "$ROOT/spikes/guest/docker/build-engine.sh" "$cc" "$MAIN/assets/guest/$abi/lampara-docker"
   rm -rf "$tmp"
 done
 
