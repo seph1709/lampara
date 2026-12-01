@@ -361,6 +361,27 @@ public class ConsoleTest {
     }
 
     @Test
+    public void darkThemeIsChosenInSettingsAndKeepsTheSession() throws Exception {
+        UbuntuActivity a = launch();
+        assertTrue("light by default", Theme.light);
+        TerminalSession before = a.session();
+        a.getSharedPreferences("lampara", android.content.Context.MODE_PRIVATE).edit()
+                .putBoolean(UbuntuActivity.KEY_DARK, true).commit();
+        // As the Settings switch does: a new screen, which adopts the running session.
+        ActivityController<UbuntuActivity> c = Robolectric.buildActivity(UbuntuActivity.class);
+        c.setup().visible();
+        idle();
+        UbuntuActivity b = c.get();
+        assertFalse("dark after the switch", Theme.light);
+        assertTrue("the same shell, not a new one", b.session() == before);
+        layout(b);
+        feed(b, "root@localhost:~# ls --color\r\n\033[1;34mbin\033[0m  \033[32mrun.sh\033[0m  \033[31merr.log\033[0m\r\nroot@localhost:~# ");
+        shot(b, "7-dark");
+        openMenu(b);
+        shot(b, "8-dark-menu");
+    }
+
+    @Test
     public void rendersRealPrograms() throws Exception {
         UbuntuActivity a = launch();
         a.clear();

@@ -1,37 +1,45 @@
 # Design
 
 The Lampara console (`spikes/android-harness/.../UbuntuActivity.java`). Mode: Operate. Look:
-"catalog sleeve" (seed `fab0842b9905b82b`): every command is a numbered catalog entry whose
-state is read from a strip of coded colour blocks.
+a modern developer tool (VS Code, Warp): neutral surfaces, subtle borders, one accent, plain
+type. Light by default; dark in Settings (Appearance, Dark theme), which recreates the screen
+while the sessions run on.
 
-## Tokens (`Theme.java`)
+## Tokens (`Theme.java`, set by `Theme.apply(light)` before the screen is built)
 
-| Token | Value | Use |
-|---|---|---|
-| GROUND | `#090909` | screen, status and navigation bars |
-| SURFACE | `#111111` | extra-keys row, floating jump button |
-| HAIRLINE | white 18% | dividers between bar, output, input, keys |
-| HAIRLINE_STRONG | white 43% | outline of floating controls |
-| INK | `#F2F2F2` | commands, input, icons |
-| OUTPUT | `#CECECE` | program output (one step quieter than what was typed) |
-| DIM | `#8C8C8C` | entry numbers, cwd, exit line, hints (6.4:1 on ground) |
-| CODE_IDLE | `#404040` | unlit strip blocks |
-| CODE_RUNNING | `#E8C21B` | running |
-| CODE_OK | INK | done, exit 0 |
-| CODE_FAILED | `#DE4030` | failed, non-zero exit line |
-| CODE_SYSTEM | `#3462D6` | Lampara's own messages; selection highlight |
+| Token | Light | Dark | Use |
+|---|---|---|---|
+| GROUND | `#FFFFFF` | `#111214` | terminal background |
+| SURFACE | `#F6F7F9` | `#18191C` | top bar, extra keys, system bars |
+| RAISED | `#FFFFFF` | `#202125` | menus and dialogs |
+| HAIRLINE | `#DEE1E6` | `#2E3035` | dividers |
+| HAIRLINE_STRONG | `#C4C9D0` | `#484B52` | panel borders, floating controls |
+| INK | `#1F2328` | `#E6E8EB` | commands, labels, icons |
+| OUTPUT | `#24292F` | `#CCCFD4` | program output |
+| DIM | `#616972` | `#8E949D` | details, cwd, headings (4.5:1 or more) |
+| CODE_RUNNING | `#D4A72C` | `#E3B341` | running |
+| CODE_OK | `#1A7F37` | `#3FB950` | done, exit 0 |
+| CODE_FAILED | `#CF222E` | `#F85149` | failed, destructive actions |
+| CODE_SYSTEM | `#0969DA` | `#388BFD` | the accent: Lampara's messages, selection, switches |
 
 Each code colour means one thing everywhere. Don't use them for decoration.
 
 ## Type
 
-- Archivo variable (bundled, SIL OFL), `wdth 125, wght 380`, tracked +0.22em caps: the
-  wordmark and the entry numbers only.
-- System monospace for everything a terminal shows: output 13sp, input 15sp.
+- The system sans for the interface: the wordmark (15sp medium), panel titles (16sp medium),
+  rows (15sp, details 12.5sp), group headings (12sp medium, DIM). Plain case, no tracking.
+- System monospace for everything a terminal shows and for the extra keys.
+
+## Panels (`Sheet.java`)
+
+Menus and dialogs are one component: a raised panel with a 1px border, 10dp radius and a
+soft shadow. The menu drops from its button (288dp wide); everything else is a dialog centred
+over a light scrim. They appear and go at once: no slide, no fade. Rows are 48dp touch
+targets; groups are set off by a divider and a small heading.
 
 ## Structure
 
-The top bar (56dp) holds the LAMPARA wordmark, the current directory and the menu. Below it,
+The top bar (56dp) holds the Lampara wordmark, the current directory and the menu. Below it,
 in order:
 
 1. a hairline;
@@ -51,16 +59,16 @@ xterm-compatible emulator.
 - **Grid:** system monospace, 13sp by default, pinch to change. Default text is OUTPUT on
   GROUND.
 - **Palette:**
-  - The 16 ANSI colours are tuned to the code colours: red is CODE_FAILED, yellow is
-    CODE_RUNNING, white is OUTPUT, and bright white is INK.
+  - The 16 ANSI colours come from the theme (`Theme.ANSI`): GitHub's light and dark
+    terminal palettes, each readable on its own ground.
   - 256-colour and 24-bit colours are drawn as given.
 - **Cursor:** a solid INK block with its character in GROUND.
 - **Top bar:** the five-block code strip shows the last command's state from the shell's
-  OSC 133 marks: a yellow block travels while it runs, white means done, red means failed. The
+  OSC 133 marks: a yellow block travels while it runs, green means done, red means failed. The
   directory comes from OSC 7. The pulse stops when the system animator scale is 0.
-- **Extra keys** (48dp): ESC, CTRL and ALT (armed for the next key and shown in
-  CODE_RUNNING while armed), TAB, drawn arrows, the shell symbols, HOME, END, PGUP and PGDN.
-  Named keys use the wide caps; symbols use mono.
+- **Extra keys** (two 44dp rows): Esc, Ctrl and Alt (armed for the next key and filled in
+  the accent while armed), Tab, drawn arrows, the shell symbols, Home, End, PgUp and PgDn,
+  all in monospace.
 
 ## Scrolling
 

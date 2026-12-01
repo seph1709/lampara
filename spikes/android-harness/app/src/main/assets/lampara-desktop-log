@@ -1,0 +1,26 @@
+#!/bin/sh
+# Follows the Linux desktop's logs as they are written: the app's start-up output (desktop.sh),
+# Xwayland, the XFCE session and its D-Bus. Ctrl-C stops following; the desktop keeps running.
+# With -n, prints the last lines once and returns (for a quick look or to copy).
+RUN=/tmp/.lampara-display
+if [ ! -d "$RUN" ]; then
+    echo "lampara-desktop-log: no desktop has run in this system yet" >&2
+    exit 1
+fi
+cd "$RUN" || exit 1
+set --  "$@"
+files=""
+for f in desktop.log xwayland.log session.log bus.log; do
+    [ -f "$f" ] && files="$files $f"
+done
+if [ -z "$files" ]; then
+    echo "lampara-desktop-log: no logs yet in $RUN" >&2
+    exit 1
+fi
+if [ "${1:-}" = "-n" ]; then
+    # shellcheck disable=SC2086
+    exec tail -n 40 $files
+fi
+echo "Following the desktop's logs (Ctrl-C to stop):"
+# shellcheck disable=SC2086
+exec tail -n 40 -F $files
