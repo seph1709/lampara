@@ -182,8 +182,9 @@ public class ConsoleTest {
     @Test
     public void developerOptionsAreHiddenUntilTheTitleIsTappedSevenTimes() throws Exception {
         UbuntuActivity a = launch();
+        a.hideHome(); // the terminal, as opened from Home
         assertFalse(a.developerMode());
-        TextView title = find(a.getWindow().getDecorView(), "Lampara");
+        TextView title = findText(a.getWindow().getDecorView(), "Ubuntu"); // the system's name, in the top bar
         assertTrue("title shown", title != null);
         openMenu(a);
         assertTrue("no developer entries for users", textView(a, "Health check") == null);
@@ -243,6 +244,7 @@ public class ConsoleTest {
     @Test
     public void aSecondSessionShowsTheCountAndTheList() throws Exception {
         UbuntuActivity a = launch();
+        a.hideHome(); // the terminal, as opened from Home
         assertTrue("no count with one session", find(a.getWindow().getDecorView(), "2") == null
                 || find(a.getWindow().getDecorView(), "2").getVisibility() != View.VISIBLE);
         TerminalSession first = a.session();
@@ -256,6 +258,24 @@ public class ConsoleTest {
         assertTrue("a sheet lists the sessions", textView(a, "Sessions") != null);
         tapRow(a, "Ubuntu 24.04 LTS"); // the first session's row
         assertTrue("the first session is shown again", a.session() == first);
+    }
+
+    @Test
+    public void theAppOpensOnHomeAndBackFromATerminalReturnsThere() throws Exception {
+        UbuntuActivity a = launch();
+        assertTrue("Home first", a.homeShown());
+        assertTrue("its installed system", textView(a, "Your systems") != null && textView(a, "Ubuntu 24.04 LTS") != null);
+        assertTrue("systems to add", textView(a, "Add a system") != null);
+        TextView open = textView(a, "Open terminal");
+        if (open == null) open = textView(a, "Start");
+        assertTrue("open its terminal", open != null);
+        open.performClick();
+        idle();
+        assertFalse("the terminal", a.homeShown());
+        a.onBackPressed();
+        idle();
+        assertTrue("Back returns to Home", a.homeShown());
+        assertTrue("the session runs on", a.session() != null);
     }
 
     private static TextView findByDescriptionPrefix(View v, String prefix) {
