@@ -1,0 +1,422 @@
+package dev.lampara.spike;
+
+import android.app.Activity;
+import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
+import android.os.Bundle;
+import android.text.InputType;
+import android.view.Gravity;
+import android.view.InputDevice;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
+import android.view.SurfaceHolder;
+import android.view.SurfaceView;
+import android.view.View;
+import android.view.ViewConfiguration;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.view.inputmethod.BaseInputConnection;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+
+/**
+ * The Linux desktop, full screen: the display server's frames on a SurfaceView (its buffer is
+ * the desktop's own resolution; the system scales it to the screen), and the phone's input
+ * turned into a pointer and keyboard.
+ *
+ * <p>Touch works as a touch screen does: a tap clicks where the finger is, a drag drags (a
+ * selection, a window, a scroll bar), a long press is a right click, two fingers scroll. A
+ * mouse and a hardware keyboard work as on a computer. Two small buttons: the on-screen
+ * keyboard, and back to the terminal (the desktop keeps running).
+ */
+public final class DisplayActivity extends Activity implements SurfaceHolder.Callback {
+    private DesktopView view;
+    private TextView status;
+    private android.widget.ScrollView statusBox;
+    private long openedAt;
+    private float scaleX = 1, scaleY = 1; // desktop pixels per view pixel
+
+    @Override
+    protected void onCreate(Bundle state) {
+        super.onCreate(state);
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(Color.BLACK);
+        view = new DesktopView(this);
+        view.getHolder().addCallback(this);
+        root.addView(view, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        root.addView(statusView(), new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
+        root.addView(controls(), new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.END));
+        setContentView(root);
+        immersive();
+        view.requestFocus();
+    }
+
+    private void immersive() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            WindowInsetsController c = getWindow().getInsetsController();
+            if (c != null) {
+                c.hide(WindowInsets.Type.systemBars());
+                c.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+            }
+        } else {
+            getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                    | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
+        }
+    }
+
+    /**
+     * What the screen shows until the desktop has a window: that it is starting (with the
+     * frames drawn so far, which tell a session still starting from a screen not drawing), or
+     * why it stopped, from its logs, as selectable text to copy.
+     */
+    private View statusView() {
+        status = new TextView(this);
+        status.setTextColor(Color.rgb(220, 220, 220));
+        status.setTypeface(Theme.MONO);
+        status.setTextSize(12);
+        status.setTextIsSelectable(true);
+        int p = Theme.dp(this, 24);
+        status.setPadding(p, p, p, p);
+        statusBox = new android.widget.ScrollView(this);
+        statusBox.addView(status);
+        return statusBox;
+    }
+
+    private final Runnable tick = new Runnable() {
+        @Override
+        public void run() {
+            int windows = Display.windowCount();
+            long secs = (android.os.SystemClock.uptimeMillis() - openedAt) / 1000;
+            if (windows > 0) {
+                statusBox.setVisibility(View.GONE);
+            } else {
+                statusBox.setVisibility(View.VISIBLE);
+                boolean alive = Display.sessionAlive();
+                StringBuilder t = new StringBuilder();
+                if (alive) {
+                    t.append("Starting the desktop\u2026 ").append(secs).append(" s\n");
+                    t.append("(the first start takes longest)\n");
+                } else {
+                    t.append("The desktop stopped. Go back to the terminal and choose Desktop to start it again.\n");
+                }
+                t.append("frames drawn: ").append(Display.frameCount()).append("\n\n");
+                if (!alive || secs >= 40) t.append(Display.logs());
+                status.setText(t);
+            }
+            view.postDelayed(this, 1000);
+        }
+    };
+
+    /**
+     * The close button: the desktop ends completely (its programs with it), or is kept
+     * running behind the terminal. The back gesture keeps it running.
+     */
+    private void confirmClose() {
+        new Sheet(this, "Close the desktop?")
+                .text("Its programs end; unsaved work in them is lost. Open it again any time from the menu.")
+                .danger("Close the desktop", null, () -> {
+                    view.removeCallbacks(tick);
+                    new Thread(Display::close, "close-desktop").start();
+                    finish();
+                })
+                .row("Keep it running", "Back to the terminal; the desktop stays as it is", this::finish)
+                .show();
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    @android.annotation.SuppressLint("GestureBackNavigation")
+    public void onBackPressed() {
+        if (Sheet.back()) return;
+        super.onBackPressed(); // back to the terminal; the desktop keeps running
+    }
+
+    /** Keyboard and close, small and see-through in a corner. */
+    private View controls() {
+        LinearLayout bar = new LinearLayout(this);
+        int pad = Theme.dp(this, 6);
+        bar.setPadding(pad, pad, pad, pad);
+        bar.addView(control("⌨", "Keyboard", v -> {
+            InputMethodManager im = getSystemService(InputMethodManager.class);
+            view.requestFocus();
+            im.toggleSoftInput(InputMethodManager.SHOW_FORCED, 0);
+        }));
+        bar.addView(control("✕", "Close the desktop", v -> confirmClose()));
+        return bar;
+    }
+
+    private TextView control(String glyph, String description, View.OnClickListener l) {
+        TextView t = new TextView(this);
+        t.setText(glyph);
+        t.setTextColor(Color.WHITE);
+        t.setTextSize(16);
+        t.setGravity(Gravity.CENTER);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.argb(110, 0, 0, 0));
+        bg.setCornerRadius(Theme.dp(this, 8));
+        t.setBackground(bg);
+        t.setContentDescription(description);
+        t.setOnClickListener(l);
+        int s = Theme.dp(this, 40);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(s, s);
+        lp.leftMargin = Theme.dp(this, 6);
+        t.setLayoutParams(lp);
+        t.setFocusable(false);
+        return t;
+    }
+
+    @Override
+    public void surfaceCreated(SurfaceHolder holder) {}
+
+    @Override
+    public void surfaceChanged(SurfaceHolder holder, int format, int w, int h) {
+        scaleX = Display.width / (float) Math.max(1, w);
+        scaleY = Display.height / (float) Math.max(1, h);
+        Display.setSurface(holder.getSurface());
+    }
+
+    @Override
+    public void surfaceDestroyed(SurfaceHolder holder) {
+        Display.setSurface(null);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        immersive();
+        if (openedAt == 0) openedAt = android.os.SystemClock.uptimeMillis();
+        view.removeCallbacks(tick);
+        view.post(tick);
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        view.removeCallbacks(tick);
+    }
+
+    // ------------------------------------------------------------------ touch and mouse
+
+    private float downX, downY;
+    private boolean pending, dragging, scrolling;
+    private float lastScrollY, lastScrollX;
+    private final Runnable longPress = () -> {
+        if (!pending) return;
+        pending = false;
+        Display.button(Display.BTN_RIGHT, true);
+        Display.button(Display.BTN_RIGHT, false);
+        view.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
+    };
+
+    private void moveTo(float x, float y) {
+        Display.motion(x * scaleX, y * scaleY);
+    }
+
+    boolean touch(MotionEvent e) {
+        if (e.isFromSource(InputDevice.SOURCE_MOUSE)) return mouse(e);
+        int slop = ViewConfiguration.get(this).getScaledTouchSlop();
+        switch (e.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN:
+                downX = e.getX();
+                downY = e.getY();
+                pending = true;
+                dragging = scrolling = false;
+                moveTo(downX, downY);
+                view.postDelayed(longPress, ViewConfiguration.getLongPressTimeout());
+                return true;
+            case MotionEvent.ACTION_POINTER_DOWN:
+                // A second finger: scrolling, not a click or a drag.
+                view.removeCallbacks(longPress);
+                if (dragging) Display.button(Display.BTN_LEFT, false);
+                pending = dragging = false;
+                scrolling = true;
+                lastScrollX = avgX(e);
+                lastScrollY = avgY(e);
+                return true;
+            case MotionEvent.ACTION_MOVE:
+                if (scrolling) {
+                    float x = avgX(e), y = avgY(e);
+                    // Content follows the fingers: dragging up scrolls down.
+                    float dy = (lastScrollY - y) * scaleY, dx = (lastScrollX - x) * scaleX;
+                    if (Math.abs(dy) >= 1 || Math.abs(dx) >= 1) {
+                        Display.axis(dx, dy);
+                        lastScrollX = x;
+                        lastScrollY = y;
+                    }
+                    return true;
+                }
+                if (pending && Math.hypot(e.getX() - downX, e.getY() - downY) > slop) {
+                    view.removeCallbacks(longPress);
+                    pending = false;
+                    dragging = true;
+                    Display.button(Display.BTN_LEFT, true);
+                }
+                if (dragging) moveTo(e.getX(), e.getY());
+                return true;
+            case MotionEvent.ACTION_UP:
+                view.removeCallbacks(longPress);
+                if (pending) {
+                    Display.button(Display.BTN_LEFT, true);
+                    Display.button(Display.BTN_LEFT, false);
+                } else if (dragging) {
+                    moveTo(e.getX(), e.getY());
+                    Display.button(Display.BTN_LEFT, false);
+                }
+                pending = dragging = scrolling = false;
+                return true;
+            case MotionEvent.ACTION_CANCEL:
+                view.removeCallbacks(longPress);
+                if (dragging) Display.button(Display.BTN_LEFT, false);
+                pending = dragging = scrolling = false;
+                return true;
+            default:
+                return true;
+        }
+    }
+
+    private static float avgX(MotionEvent e) {
+        float s = 0;
+        for (int i = 0; i < e.getPointerCount(); i++) s += e.getX(i);
+        return s / e.getPointerCount();
+    }
+
+    private static float avgY(MotionEvent e) {
+        float s = 0;
+        for (int i = 0; i < e.getPointerCount(); i++) s += e.getY(i);
+        return s / e.getPointerCount();
+    }
+
+    private static int buttonCode(int androidButton) {
+        switch (androidButton) {
+            case MotionEvent.BUTTON_SECONDARY: return Display.BTN_RIGHT;
+            case MotionEvent.BUTTON_TERTIARY: return Display.BTN_MIDDLE;
+            default: return Display.BTN_LEFT;
+        }
+    }
+
+    private boolean mouse(MotionEvent e) {
+        switch (e.getActionMasked()) {
+            case MotionEvent.ACTION_HOVER_MOVE:
+            case MotionEvent.ACTION_MOVE:
+            case MotionEvent.ACTION_DOWN:
+            case MotionEvent.ACTION_UP:
+                moveTo(e.getX(), e.getY());
+                return true;
+            case MotionEvent.ACTION_BUTTON_PRESS:
+                moveTo(e.getX(), e.getY());
+                Display.button(buttonCode(e.getActionButton()), true);
+                return true;
+            case MotionEvent.ACTION_BUTTON_RELEASE:
+                moveTo(e.getX(), e.getY());
+                Display.button(buttonCode(e.getActionButton()), false);
+                return true;
+            case MotionEvent.ACTION_SCROLL:
+                moveTo(e.getX(), e.getY());
+                Display.axis(-e.getAxisValue(MotionEvent.AXIS_HSCROLL) * 15, -e.getAxisValue(MotionEvent.AXIS_VSCROLL) * 15);
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    // ------------------------------------------------------------------ keyboard
+
+    /**
+     * A key to the desktop: a hardware keyboard's scan code is already a Linux key code;
+     * the on-screen keyboard's keys are looked up, Shift added where the character needs it.
+     */
+    boolean keyEvent(KeyEvent e) {
+        int action = e.getAction();
+        if (e.getKeyCode() == KeyEvent.KEYCODE_BACK && e.getScanCode() == 0) return false; // the back gesture
+        if (action == KeyEvent.ACTION_MULTIPLE && e.getCharacters() != null) {
+            typeText(e.getCharacters());
+            return true;
+        }
+        if (action != KeyEvent.ACTION_DOWN && action != KeyEvent.ACTION_UP) return false;
+        boolean down = action == KeyEvent.ACTION_DOWN;
+        int code = e.getScanCode() > 0 && e.getDevice() != null && !e.getDevice().isVirtual() ? e.getScanCode() : Keys.linuxKey(e.getKeyCode());
+        if (code <= 0) {
+            int ch = e.getUnicodeChar();
+            if (down && ch > 0) typeText(String.valueOf((char) ch));
+            return ch > 0;
+        }
+        boolean shift = e.isShiftPressed() && e.getScanCode() == 0;
+        if (down && shift) Display.key(Keys.SHIFT, true);
+        Display.key(code, down);
+        if (down && shift) Display.key(Keys.SHIFT, false);
+        return true;
+    }
+
+    void typeText(CharSequence s) {
+        for (int i = 0; i < s.length(); i++) {
+            int[] k = Keys.forChar(s.charAt(i));
+            if (k == null) continue;
+            if (k[1] != 0) Display.key(Keys.SHIFT, true);
+            Display.key(k[0], true);
+            Display.key(k[0], false);
+            if (k[1] != 0) Display.key(Keys.SHIFT, false);
+        }
+    }
+
+    /** The surface view, which also takes the keyboard's input. */
+    final class DesktopView extends SurfaceView {
+        DesktopView(Activity a) {
+            super(a);
+            setFocusable(true);
+            setFocusableInTouchMode(true);
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent e) {
+            return touch(e);
+        }
+
+        @Override
+        public boolean onGenericMotionEvent(MotionEvent e) {
+            return (e.isFromSource(InputDevice.SOURCE_MOUSE) && mouse(e)) || super.onGenericMotionEvent(e);
+        }
+
+        @Override
+        public boolean dispatchKeyEvent(KeyEvent e) {
+            return keyEvent(e) || super.dispatchKeyEvent(e);
+        }
+
+        @Override
+        public boolean onCheckIsTextEditor() {
+            return true;
+        }
+
+        @Override
+        public InputConnection onCreateInputConnection(EditorInfo out) {
+            // Raw keys, no suggestions: a desktop is not a text field.
+            out.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD;
+            out.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN | EditorInfo.IME_FLAG_NO_EXTRACT_UI;
+            return new BaseInputConnection(this, false) {
+                @Override
+                public boolean commitText(CharSequence text, int newCursorPosition) {
+                    typeText(text);
+                    return true;
+                }
+
+                @Override
+                public boolean deleteSurroundingText(int before, int after) {
+                    for (int i = 0; i < Math.max(1, before); i++) {
+                        Display.key(Keys.BACKSPACE, true);
+                        Display.key(Keys.BACKSPACE, false);
+                    }
+                    return true;
+                }
+
+                @Override
+                public boolean sendKeyEvent(KeyEvent e) {
+                    return keyEvent(e);
+                }
+            };
+        }
+    }
+}

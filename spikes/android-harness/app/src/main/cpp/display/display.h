@@ -1,0 +1,42 @@
+// Lampara's display server: a small Wayland compositor that Linux programs inside a
+// distribution draw to. The pixels come over shared memory (wl_shm); the server composes the
+// focused window, its popups and subsurfaces into one frame, which the platform shows (an
+// Android Surface, or a memory buffer in the desktop test harness). X11 programs and whole
+// desktops (XFCE) run through rootful Xwayland, which is one window here.
+//
+// One thread runs the server; the functions below may be called from any thread.
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+
+// Where frames go. lock() returns a frame to draw into, `*stride` pixels per row, its pixels
+// in memory order R, G, B, A (Android's RGBA_8888), or NULL when there is no screen now.
+struct ld_target {
+    void *ctx;
+    uint32_t *(*lock)(void *ctx, int width, int height, int *stride);
+    void (*post)(void *ctx);
+};
+
+// Starts the server listening on the Unix socket `path` (a host path), for an output of
+// width x height logical pixels. `keymap` is an XKB keymap (text) for the keyboard.
+// Returns 0, or -errno.
+int ld_start(const char *path, int width, int height, const char *keymap, size_t keymap_len);
+void ld_stop(void);
+
+// The screen: frames are drawn to `t` from now on (NULL: none, as while in the background).
+void ld_set_target(const struct ld_target *t);
+void ld_resize(int width, int height);
+
+// Input, in logical pixels. Buttons are Linux input codes (BTN_LEFT 0x110, BTN_RIGHT 0x111,
+// BTN_MIDDLE 0x112); keys are Linux input key codes (KEY_A 30, ...).
+void ld_pointer_motion(double x, double y);
+void ld_pointer_button(int button, int pressed);
+void ld_pointer_axis(double dx, double dy); // scroll, in pixels: positive is down / right
+void ld_key(int key, int pressed);
+
+// Asks the focused window to close (xdg_toplevel.close).
+void ld_close_focused(void);
+
+// Number of mapped windows, and of frames shown so far, for the platform's status.
+int ld_window_count(void);
+long ld_frame_count(void);
