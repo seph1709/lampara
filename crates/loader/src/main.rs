@@ -194,7 +194,12 @@ unsafe extern "C" fn loader_main(sp: *const usize) -> ! {
                 random: initial.random(),
             },
         };
-        if let Err(e) = runtime::start(session, fd, loader_path.as_cstr(), program, page) {
+        // An Android program: its interpreter is Android's linker, a host path (ADR-0024).
+        let android = main
+            .interp
+            .as_ref()
+            .is_some_and(|i| runtime::is_host_path(i.as_cstr().to_bytes()));
+        if let Err(e) = runtime::start(session, fd, loader_path.as_cstr(), program, android, page) {
             fail("cannot start the guest runtime", Some(program), Some(e));
         }
     }

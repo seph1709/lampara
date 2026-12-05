@@ -51,8 +51,12 @@ pub struct Config {
     pub origin: PathBuf,
     /// Host path of the loader executable, for re-entering it on `execve`.
     pub loader: PathBuf,
-    /// The guest path of the running program, answered for `/proc/self/exe`.
+    /// The guest path of the running program, answered for `/proc/self/exe` (its host path
+    /// for an Android program).
     pub exe: PathBuf,
+    /// An Android program (its interpreter is Android's linker, ADR-0024): it sees host paths
+    /// for itself and its descriptors, as Android's linker needs to choose its namespaces.
+    pub android: bool,
     /// Page address of the session trampoline.
     pub trampoline: usize,
 }
@@ -71,6 +75,12 @@ unsafe impl Sync for Chroot {}
 static CHROOT: Chroot = Chroot(UnsafeCell::new(None));
 
 /// The host path of the process's root: the session's, or where `chroot` moved it.
+/// Whether this process moved its root (`chroot`, a container).
+pub fn chrooted() -> bool {
+    // SAFETY: see `Chroot`.
+    unsafe { &*CHROOT.0.get() }.is_some()
+}
+
 pub fn root_path() -> &'static PathBuf {
     // SAFETY: see `Chroot`.
     match unsafe { &*CHROOT.0.get() } {
@@ -348,11 +358,19 @@ pub fn park_root_fd(fd: i32) -> Result<i32, Errno> {
 /// Programs find their files relative to it (`$ORIGIN` in library paths: Java's
 /// `libjli.so`, Electron apps, VS Code's server): given the path as typed
 /// (`/usr/bin/javac`, a symlink), they looked in the wrong place.
-fn resolved_exe(root_fd: i32, exe: &CStr, root: &PathBuf) -> Result<PathBuf, Errno> {
+///
+/// An Android program (`android`: its interpreter is Android's linker, ADR-0024) gets its host
+/// path instead: Android's linker chooses the library namespaces it may load from by the
+/// program's path (`dir.system = /data` in /linkerconfig), and a distribution path matched no
+/// rule, so the phone's Vulkan loader could not reach the ART module's libnativeloader.so.
+fn resolved_exe(root_fd: i32, exe: &CStr, root: &PathBuf, android: bool) -> Result<PathBuf, Errno> {
     if let Ok(fd) = open_in_root(root_fd, exe, O_PATH | O_CLOEXEC, 0) {
         let mut host = PathBuf::new();
         let found = path::fd_path(fd, &mut host);
         let _ = sys::close(fd);
+        if found.is_ok() && android {
+            return Ok(host);
+        }
         if found.is_ok() {
             if let Some(guest) = path::to_guest(root.bytes(), host.bytes()) {
                 let mut out = PathBuf::new();
@@ -362,6 +380,12 @@ fn resolved_exe(root_fd: i32, exe: &CStr, root: &PathBuf) -> Result<PathBuf, Err
         }
     }
     PathBuf::from_cstr(exe)
+}
+
+/// Whether `path` names Android's own system (a host tree: /system, /apex...), as an Android
+/// program's interpreter does.
+pub fn is_host_path(path: &[u8]) -> bool {
+    path::place(path) == path::Place::Host
 }
 
 /// How this process joins the runtime.
@@ -380,6 +404,7 @@ pub fn start(
     root_fd: i32,
     loader_path: &CStr,
     exe: &CStr,
+    android: bool,
     page: usize,
 ) -> Result<(), Errno> {
     let trampoline = match session {
@@ -389,7 +414,7 @@ pub fn start(
 
     let mut root = PathBuf::new();
     path::fd_path(root_fd, &mut root)?;
-    let exe = resolved_exe(root_fd, exe, &root)?;
+    let exe = resolved_exe(root_fd, exe, &root, android)?;
     let mut origin = PathBuf::new();
     // SAFETY: written by set_origin before start, single-threaded.
     match unsafe { &*ORIGIN.0.get() } {
@@ -402,6 +427,7 @@ pub fn start(
         origin,
         loader: PathBuf::from_cstr(loader_path)?,
         exe,
+        android,
         trampoline,
     };
     // SAFETY: single-threaded, before the handler exists (see `Global`).

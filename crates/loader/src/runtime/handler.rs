@@ -1554,6 +1554,10 @@ fn proc_link(host_path: usize, guest_path: &[u8], buf: usize, size: usize) -> is
                 return copy_out(prog.bytes(), buf, size, false);
             }
         }
+    } else if config().android {
+        // An Android program sees host paths (ADR-0024): its linker resolves its own path
+        // through /proc/self/fd to choose its library namespaces.
+        return copy_out(link, buf, size, false);
     } else {
         // Inside the root or a container's mount: the guest's name for it.
         let mut g = PathBuf::new();
@@ -3440,7 +3444,12 @@ unsafe fn exec(path_ptr: usize, how: Named, argv_ptr: usize, envp: usize, ctx: *
             }
         }
         match place(b) {
-            Place::Host => Ok(false), // a host program (Android's own tools)
+            // A host program (Android's own tools in /system, /vendor, /apex: ADR-0024) runs
+            // through the loader too. Run by the kernel, it kept the runtime's filter (a filter
+            // outlives execve) but not its SIGSYS handler: its first trapped call killed it
+            // ("Bad system call"). Its interpreter, /system/bin/linker64, is a host path the
+            // same way.
+            Place::Host => s.program.push(b).map(|_| true),
             Place::Root => s.program.push(b).map(|_| true),
             Place::Relative => {
                 // The working directory as a guest path, built in `tmp`.

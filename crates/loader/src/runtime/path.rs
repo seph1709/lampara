@@ -46,6 +46,7 @@ impl PathBuf {
             let b = unsafe { src.add(p.len).read_volatile() };
             if b == 0 {
                 p.redirect_cgroup();
+                p.unhost();
                 return Ok(p);
             }
             if p.len + 1 >= PATH_MAX {
@@ -53,6 +54,27 @@ impl PathBuf {
             }
             p.buf[p.len] = b;
             p.len += 1;
+        }
+    }
+
+    /// An Android program's own view (ADR-0024): it names the distribution by its host path
+    /// (/data/data/<app>/files/<distro>/...), as /proc/self/exe and /proc/self/fd show it to
+    /// it; that prefix is the rootfs itself.
+    fn unhost(&mut self) {
+        if !super::configured() || !super::config().android || super::chrooted() {
+            return;
+        }
+        let root = super::config().root.bytes();
+        let n = root.len();
+        if n < 2 || !self.bytes().starts_with(root) || !matches!(self.bytes().get(n), None | Some(b'/')) {
+            return;
+        }
+        if self.len == n {
+            self.buf[0] = b'/';
+            self.len = 1;
+        } else {
+            self.buf.copy_within(n..self.len, 0);
+            self.len -= n;
         }
     }
 
@@ -185,6 +207,14 @@ pub fn place(path: &[u8]) -> Place {
     }
     for tree in HOST_TREES {
         if path.starts_with(tree) && matches!(path.get(tree.len()), None | Some(b'/')) {
+            return Place::Host;
+        }
+    }
+    // An Android program resolves its own host path (its linker's realpath, ADR-0024): the
+    // directories above the rootfs (/data, /data/data, ...) are the host's.
+    if super::configured() && super::config().android && !super::chrooted() {
+        let root = super::config().root.bytes();
+        if path.len() > 1 && root.starts_with(path) && root.get(path.len()) == Some(&b'/') {
             return Place::Host;
         }
     }
