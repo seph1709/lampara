@@ -29,6 +29,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use syscall_abi::consts::*;
 use syscall_abi::{self as sys, nr, syscall6, Errno};
 
+pub use handler::open_program;
 pub use path::{open_in_root, probe, PathBuf};
 
 /// Signal number of `SIGSYS` on both supported architectures.
@@ -194,6 +195,22 @@ pub fn set_own_ip(text: &[u8]) {
 /// A container's mounts (`LAMPARA_BINDS`, "target=source;…"; path.rs).
 pub fn set_binds(text: &[u8]) {
     path::set_binds(text);
+}
+
+/// The cgroup view (`LAMPARA_CGROUP`; path.rs).
+pub fn set_cgroup(text: &[u8]) {
+    path::set_cgroup(text);
+}
+
+/// A container's read-only paths (`LAMPARA_RO`, "path=ro;path=rw;…"; path.rs).
+pub fn set_read_only(text: &[u8]) {
+    path::set_read_only(text);
+}
+
+/// A container's own hostname (`LAMPARA_HOSTNAME`): what uname answers it, as in its own UTS
+/// namespace on Docker.
+pub fn set_hostname(text: &[u8]) {
+    handler::set_hostname(text);
 }
 
 /// Reports platform-blocked syscalls on stderr (`LAMPARA_DEBUG=1`).

@@ -248,7 +248,8 @@ unsafe fn dispatch(number: usize, a: [usize; 6], ctx: *mut u8) -> isize {
                 nr::RMDIR => Some(unlinkat([CWD, a[0], AT_REMOVEDIR as usize, 0, 0, 0])),
                 nr::UNLINK => Some(unlinkat([CWD, a[0], 0, 0, 0, 0])),
                 nr::CHMOD => Some(fchmodat([CWD, a[0], a[1], 0, 0, 0], false)),
-                nr::CHOWN | nr::LCHOWN => Some(0), // ownership is faked (see identity.rs)
+                nr::CHOWN => Some(chown_at(CWD, a[0], a[1], a[2], 0)),
+                nr::LCHOWN => Some(chown_at(CWD, a[0], a[1], a[2], AT_SYMLINK_NOFOLLOW as usize)),
                 nr::MKNOD => Some(mknodat([CWD, a[0], a[1], a[2], 0, 0])),
                 nr::LINK => Some(linkat([CWD, a[0], CWD, a[1], 0, 0])),
                 nr::SYMLINK => Some(symlinkat([a[0], CWD, a[1], 0, 0, 0])),
@@ -313,16 +314,19 @@ unsafe fn dispatch(number: usize, a: [usize; 6], ctx: *mut u8) -> isize {
             nr::SENDTO | nr::WRITE => super::netlink::send(number, a).unwrap_or_else(|| pass(number, a)),
             nr::SENDMSG => super::netlink::send(number, a).unwrap_or_else(|| send_with_credentials(a)),
             nr::GETDENTS64 => fd_dir_entries(a),
+            nr::IOCTL => terminal_ioctl(a),
             nr::RECVFROM | nr::RECVMSG | nr::READ => super::netlink::recv(number, a).unwrap_or_else(|| pass(number, a)),
             nr::FSTAT => {
                 let r = pass(nr::FSTAT, a);
                 if r == 0 {
-                    own(a[1], STAT_UID);
+                    let mode = ((a[1] + STAT_MODE) as *const u32).read_unaligned();
+                    own(a[1], STAT_UID, special_mode(mode), || stored_owner(a[0] as i32));
                     add_links(a[1], false);
                 }
                 r
             }
             nr::STATFS => statfs(a),
+            nr::UNAME => uname(a),
             nr::GETXATTR | nr::LISTXATTR | nr::REMOVEXATTR => via_fd_link(number, a, false, number),
             nr::SETXATTR => xattr_as_root(via_fd_link(number, a, false, number), a[1]),
             nr::FSETXATTR => xattr_as_root(pass(nr::FSETXATTR, a), a[1]),
@@ -340,7 +344,9 @@ unsafe fn dispatch(number: usize, a: [usize; 6], ctx: *mut u8) -> isize {
             nr::UNLINKAT => unlinkat(a),
             nr::FCHMODAT => fchmodat(a, false),
             nr::FCHMODAT2 => fchmodat(a, true),
-            nr::FCHOWNAT | nr::FCHOWN => 0, // ownership is faked (see identity.rs)
+            // Recorded owners (see chown_fd).
+            nr::FCHOWNAT => chown_at(a[0], a[1], a[2], a[3], a[4]),
+            nr::FCHOWN => chown_fd(a[0] as i32, a[1] as u32, a[2] as u32),
             nr::UTIMENSAT => utimensat(a),
             // renameat has four arguments: a fifth register holds leftovers, never flags
             // (glibc's rename() on arm64 is renameat; reading a[4] gave EINVAL on a phone).
@@ -511,7 +517,36 @@ fn host_cwd(out: &mut PathBuf) -> Result<(), Errno> {
     out.push(&host[..n.saturating_sub(1)])
 }
 
+/// `openat`; a normal user's new file is recorded as theirs (record_creator). Whether the open
+/// creates the file: tried first with O_EXCL (one more call only when the file exists).
 unsafe fn open_at(dirfd: usize, ptr: usize, flags: usize, mode: usize) -> isize {
+    let writes = flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC) as usize != 0;
+    // SAFETY: forwarded.
+    if writes && unsafe { refused_ro(dirfd, ptr) } {
+        return err(Errno::EROFS);
+    }
+    let creates = flags & O_CREAT as usize != 0 && flags & O_TMPFILE_BITS == 0;
+    if !creates || identity::fs_root() || !owners_on() {
+        // SAFETY: forwarded.
+        return unsafe { open_at_inner(dirfd, ptr, flags, mode) };
+    }
+    // SAFETY: forwarded.
+    let r = unsafe { open_at_inner(dirfd, ptr, flags | O_EXCL as usize, mode) };
+    if r >= 0 {
+        record_creator(r as i32);
+        return r;
+    }
+    if r != err(Errno::EEXIST) || flags & O_EXCL as usize != 0 {
+        return r;
+    }
+    // SAFETY: forwarded.
+    unsafe { open_at_inner(dirfd, ptr, flags, mode) }
+}
+
+/// O_TMPFILE's own bit (it includes O_DIRECTORY): such a file has no name to record yet.
+const O_TMPFILE_BITS: usize = 0o20_000_000;
+
+unsafe fn open_at_inner(dirfd: usize, ptr: usize, flags: usize, mode: usize) -> isize {
     // One name: the kernel's own open, kept from following a final symlink (which would
     // resolve against Android's root); a symlink (ELOOP) takes the full route. Not for O_PATH:
     // with O_NOFOLLOW it opens the link itself instead of failing.
@@ -734,7 +769,12 @@ unsafe fn stat_at(ptr: usize, buf: usize, flags: usize, a: [usize; 6]) -> isize 
         if r == 0 && !(link && !nofollow) {
             // SAFETY: as above.
             unsafe {
-                own(buf, STAT_UID);
+                let mode = ((buf + STAT_MODE) as *const u32).read_unaligned();
+                if mode_is_sock_or_fifo(mode) {
+                    own(buf, STAT_UID, false, || special_owner(a[0], ptr));
+                } else {
+                    own(buf, STAT_UID, special_mode(mode), || owner_by_name(a[0], ptr));
+                }
                 add_links(buf, false);
             }
             return 0;
@@ -746,8 +786,9 @@ unsafe fn stat_at(ptr: usize, buf: usize, flags: usize, a: [usize; 6]) -> isize 
     }
     // SAFETY: the guest passed these pointers as arguments of the trapped call.
     unsafe {
+        let stored = core::cell::Cell::new(None);
         let r = with_opath(a[0], ptr, nofollow, nr::NEWFSTATAT, a, |fd| {
-            syscall6(
+            let r = syscall6(
                 nr::NEWFSTATAT,
                 fd as usize,
                 EMPTY.as_ptr() as usize,
@@ -755,10 +796,19 @@ unsafe fn stat_at(ptr: usize, buf: usize, flags: usize, a: [usize; 6]) -> isize 
                 rest | AT_EMPTY_PATH as usize,
                 0,
                 0,
-            )
+            );
+            if r == 0 && owners_on() {
+                stored.set(stored_owner(fd));
+            }
+            r
         });
         if r == 0 {
-            own(buf, STAT_UID);
+            let mode = ((buf + STAT_MODE) as *const u32).read_unaligned();
+            if mode_is_sock_or_fifo(mode) {
+                own(buf, STAT_UID, false, || special_owner(a[0], ptr));
+            } else {
+                own(buf, STAT_UID, special_mode(mode), || stored.get());
+            }
             add_links(buf, false);
         }
         r
@@ -792,6 +842,328 @@ fn owned_mode(fd: i32) -> Option<u32> {
     (word(STAT_UID) == identity::host_uid()).then(|| word(STAT_MODE))
 }
 
+// ---------------------------------------------------------------- recorded owners
+//
+// To the kernel every file is the app's. The owner a guest gives a file (chown) is recorded in
+// an extended attribute of its own, `user.lampara.owner` ("uid:gid"), and shown by stat; a file
+// without one is root's, as a distribution's files are. A normal user's new files and
+// directories are recorded as theirs. Without this a normal user saw every file as their own
+// (`ls -l /usr/bin/sudo`: "joseph"; sudo-check tools: "/etc/sudoers is owned by joseph") and
+// chown changed nothing. Recording starts with a system's first chown (the marker
+// /.lampara/owners): a system that never had one keeps the view below (identity::view_owner).
+// Symlinks, FIFOs and sockets cannot hold a user attribute: they show as root's.
+
+const OWNER_XATTR: &[u8] = b"user.lampara.owner\0";
+const OWNERS_MARK: &[u8] = b".lampara/owners\0";
+/// 0 not looked at yet, 1 off, 2 on (per process: a process started before the first chown
+/// keeps the earlier view).
+static OWNERS: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+fn owners_on() -> bool {
+    use core::sync::atomic::Ordering::Relaxed;
+    match OWNERS.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => {
+            let on = sys6(nr::FACCESSAT, [config().root_fd as usize, OWNERS_MARK.as_ptr() as usize, 0, 0, 0, 0]) == 0;
+            OWNERS.store(if on { 2 } else { 1 }, Relaxed);
+            on
+        }
+    }
+}
+
+fn owners_enable() {
+    if owners_on() {
+        return;
+    }
+    let fd = sys6(nr::OPENAT, [config().root_fd as usize, OWNERS_MARK.as_ptr() as usize, (O_CREAT | O_WRONLY | O_CLOEXEC) as usize, 0o644, 0, 0]);
+    if fd >= 0 {
+        let _ = sys::close(fd as i32);
+        OWNERS.store(2, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The owner recorded on the file `fd` refers to (any descriptor, O_PATH included).
+fn stored_owner(fd: i32) -> Option<(u32, u32)> {
+    let mut link = PathBuf::new();
+    fd_link(fd, &mut link).ok()?;
+    let mut v = [0u8; 24];
+    let n = sys6(nr::GETXATTR, [link.as_ptr(), OWNER_XATTR.as_ptr() as usize, v.as_mut_ptr() as usize, v.len(), 0, 0]);
+    if n <= 0 {
+        return None;
+    }
+    parse_owner(&v[..n as usize])
+}
+
+/// "uid:gid".
+fn parse_owner(text: &[u8]) -> Option<(u32, u32)> {
+    let colon = text.iter().position(|&b| b == b':')?;
+    let num = |t: &[u8]| -> Option<u32> {
+        if t.is_empty() || t.len() > 10 || !t.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        u32::try_from(t.iter().fold(0u64, |v, &b| v * 10 + (b - b'0') as u64)).ok()
+    };
+    Some((num(&text[..colon])?, num(&text[colon + 1..])?))
+}
+
+fn store_owner(fd: i32, uid: u32, gid: u32) -> isize {
+    let mut link = PathBuf::new();
+    if let Err(e) = fd_link(fd, &mut link) {
+        return err(e);
+    }
+    let mut v = [0u8; 24];
+    let mut n = 0;
+    for (k, x) in [uid, gid].into_iter().enumerate() {
+        if k == 1 {
+            v[n] = b':';
+            n += 1;
+        }
+        n += u16_dec_u32(x, &mut v[n..]);
+    }
+    sys6(nr::SETXATTR, [link.as_ptr(), OWNER_XATTR.as_ptr() as usize, v.as_ptr() as usize, n, 0, 0])
+}
+
+fn u16_dec_u32(mut x: u32, out: &mut [u8]) -> usize {
+    let mut d = [0u8; 10];
+    let mut k = 0;
+    loop {
+        d[k] = b'0' + (x % 10) as u8;
+        k += 1;
+        x /= 10;
+        if x == 0 {
+            break;
+        }
+    }
+    for i in 0..k {
+        out[i] = d[k - 1 - i];
+    }
+    k
+}
+
+/// Sockets and FIFOs hold no user attribute: their owner is recorded on their directory, as
+/// `user.lampara.owner.<name>` (the engine gives /run/docker.sock to the docker group, as
+/// dockerd does).
+fn mode_is_sock_or_fifo(mode: u32) -> bool {
+    matches!(mode & 0o170000, 0o140000 | 0o010000)
+}
+
+/// The directory of the guest path `dirfd`/`ptr` (O_PATH) and its last name, in `attr` as
+/// "user.lampara.owner.<name>".
+unsafe fn special_place(dirfd: usize, ptr: usize, attr: &mut [u8; 320]) -> Option<i32> {
+    // SAFETY: forwarded.
+    let p = unsafe { rooted_at(dirfd, ptr) }.ok()??;
+    let b = p.bytes();
+    let slash = b.iter().rposition(|&c| c == b'/')?;
+    let (dir, name) = (&b[..slash.max(1)], &b[slash + 1..]);
+    let prefix = b"user.lampara.owner.";
+    if name.is_empty() || prefix.len() + name.len() + 1 > attr.len() {
+        return None;
+    }
+    attr[..prefix.len()].copy_from_slice(prefix);
+    attr[prefix.len()..prefix.len() + name.len()].copy_from_slice(name);
+    attr[prefix.len() + name.len()] = 0;
+    let mut d = PathBuf::new();
+    d.push(dir).ok()?;
+    opath(&d, false).ok()
+}
+
+unsafe fn special_owner(dirfd: usize, ptr: usize) -> Option<(u32, u32)> {
+    let mut attr = [0u8; 320];
+    // SAFETY: forwarded.
+    let fd = unsafe { special_place(dirfd, ptr, &mut attr) }?;
+    let mut link = PathBuf::new();
+    let mut v = [0u8; 24];
+    let n = if fd_link(fd, &mut link).is_ok() {
+        sys6(nr::GETXATTR, [link.as_ptr(), attr.as_ptr() as usize, v.as_mut_ptr() as usize, v.len(), 0, 0])
+    } else {
+        -1
+    };
+    let _ = sys::close(fd);
+    if n <= 0 {
+        return None;
+    }
+    parse_owner(&v[..n as usize])
+}
+
+/// chown of a socket or FIFO: recorded on its directory. Root's only (a user's own sockets
+/// are theirs already, by default root's view: rare enough to leave).
+unsafe fn chown_special(dirfd: usize, ptr: usize, uid: u32, gid: u32) -> isize {
+    if !identity::fs_root() {
+        return 0;
+    }
+    let cur = unsafe { special_owner(dirfd, ptr) }.unwrap_or((0, 0));
+    let (u, g) = (if uid == u32::MAX { cur.0 } else { uid }, if gid == u32::MAX { cur.1 } else { gid });
+    let mut attr = [0u8; 320];
+    // SAFETY: forwarded.
+    let Some(fd) = (unsafe { special_place(dirfd, ptr, &mut attr) }) else { return 0 };
+    owners_enable();
+    let mut link = PathBuf::new();
+    if fd_link(fd, &mut link).is_ok() {
+        let mut v = [0u8; 24];
+        let mut n = u16_dec_u32(u, &mut v);
+        v[n] = b':';
+        n += 1;
+        n += u16_dec_u32(g, &mut v[n..]);
+        let _ = sys6(nr::SETXATTR, [link.as_ptr(), attr.as_ptr() as usize, v.as_ptr() as usize, n, 0, 0]);
+    }
+    let _ = sys::close(fd);
+    0
+}
+
+/// A normal user's new file or directory is theirs (root's need no record: that is the default).
+fn record_creator(fd: i32) {
+    if identity::fs_root() || !owners_on() {
+        return;
+    }
+    let (u, g) = identity::fs_ids();
+    let _ = store_owner(fd, u, g);
+}
+
+fn mode_is_regular_or_dir(mode: u32) -> bool {
+    matches!(mode & 0o170000, 0o100000 | 0o040000)
+}
+
+/// `chown` on the file `fd` refers to: the owner recorded, the set-user-ID bit (and set-group-ID
+/// with group execute) cleared on a regular file, as Linux does on every chown. Root may give a
+/// file to anyone; a normal user only regroup their own. The phone's own files (not the app's)
+/// and files that cannot hold the record keep the earlier answer: success, nothing changed.
+fn chown_fd(fd: i32, uid: u32, gid: u32) -> isize {
+    let mut st = [0u8; 256];
+    if sys6(nr::NEWFSTATAT, [fd as usize, EMPTY.as_ptr() as usize, st.as_mut_ptr() as usize, AT_EMPTY_PATH as usize, 0, 0]) != 0 {
+        return 0;
+    }
+    let word = |off: usize| u32::from_ne_bytes([st[off], st[off + 1], st[off + 2], st[off + 3]]);
+    let mode = word(STAT_MODE);
+    if word(STAT_UID) != identity::host_uid() || !mode_is_regular_or_dir(mode) {
+        return 0;
+    }
+    let cur = if owners_on() { stored_owner(fd).unwrap_or((0, 0)) } else { (0, 0) };
+    let new_u = if uid == u32::MAX { cur.0 } else { uid };
+    let new_g = if gid == u32::MAX { cur.1 } else { gid };
+    if !identity::fs_root() {
+        let (me, _) = identity::fs_ids();
+        if cur.0 != me || new_u != cur.0 {
+            return err(Errno::EPERM);
+        }
+    }
+    owners_enable();
+    if store_owner(fd, new_u, new_g) < 0 {
+        return 0; // no extended attributes here: as before, the change is not kept
+    }
+    if mode & 0o170000 == 0o100000 && (uid != u32::MAX || gid != u32::MAX) && mode & 0o6000 != 0 {
+        let mut m = mode & !0o4000;
+        if mode & 0o010 != 0 {
+            m &= !0o2000;
+        }
+        let _ = chmod_fd(fd, m);
+    }
+    0
+}
+
+/// Terminal requests (the filter traps TCGETS 0x5401 .. 0x545F alone: isatty, window size,
+/// settings, the controlling process group). On something that is not a terminal (a pipe, a
+/// file, /dev/null, a socket) Linux answers ENOTTY, which programs expect and pass over:
+/// shells, su, init programs, `isatty` callers that check errno. Android's policy refuses
+/// these requests to apps there with EACCES instead, which they take as a failure: tini, the
+/// init of many container images, stopped with "tcsetpgrp failed: Permission denied" whenever
+/// its input was not a terminal. A character device (a terminal, or one that may be) keeps
+/// the kernel's answer.
+fn terminal_ioctl(a: [usize; 6]) -> isize {
+    let r = pass(nr::IOCTL, a);
+    if r != err(Errno::EACCES) {
+        return r;
+    }
+    let mut st = [0u8; 256];
+    if sys6(nr::NEWFSTATAT, [a[0], EMPTY.as_ptr() as usize, st.as_mut_ptr() as usize, AT_EMPTY_PATH as usize, 0, 0]) != 0 {
+        return r;
+    }
+    let mode = u32::from_ne_bytes([st[STAT_MODE], st[STAT_MODE + 1], st[STAT_MODE + 2], st[STAT_MODE + 3]]);
+    if mode & 0o170000 == 0o020000 {
+        return r;
+    }
+    err(Errno::ENOTTY)
+}
+
+/// A write a read-only path refuses (`LAMPARA_RO`: `--read-only`, read-only volumes).
+unsafe fn refused_ro(dirfd: usize, ptr: usize) -> bool {
+    if !super::path::read_only_active() {
+        return false;
+    }
+    // SAFETY: forwarded.
+    match unsafe { rooted_at(dirfd, ptr) } {
+        Ok(Some(p)) => super::path::read_only(p.bytes()),
+        _ => false,
+    }
+}
+
+// The container's hostname (LAMPARA_HOSTNAME), answered by uname: `hostname` and
+// gethostname() in a container name the container, as Docker's UTS namespace does.
+const HOSTNAME_MAX: usize = 64;
+static HOSTNAME_LEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+struct Hostname(core::cell::UnsafeCell<[u8; HOSTNAME_MAX]>);
+// SAFETY: written only by set_hostname, before the guest runs; read-only afterwards.
+unsafe impl Sync for Hostname {}
+static HOSTNAME: Hostname = Hostname(core::cell::UnsafeCell::new([0; HOSTNAME_MAX]));
+
+pub fn set_hostname(text: &[u8]) {
+    let n = text.len().min(HOSTNAME_MAX - 1);
+    // SAFETY: see `Hostname`.
+    unsafe { (&mut *HOSTNAME.0.get())[..n].copy_from_slice(&text[..n]) };
+    HOSTNAME_LEN.store(n, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// `uname(buf)`, its nodename (the second of six 65-byte fields) the container's own.
+fn uname(a: [usize; 6]) -> isize {
+    let r = pass(nr::UNAME, a);
+    let n = HOSTNAME_LEN.load(core::sync::atomic::Ordering::Relaxed);
+    if r == 0 && n > 0 && a[0] != 0 {
+        // SAFETY: the kernel just filled the guest's struct utsname; the field holds 65 bytes.
+        unsafe {
+            let field = (a[0] + 65) as *mut u8;
+            core::ptr::copy_nonoverlapping((&*HOSTNAME.0.get()).as_ptr(), field, n);
+            core::ptr::write_bytes(field.add(n), 0, 65 - n);
+        }
+    }
+    r
+}
+
+/// `fchownat(dirfd, path, uid, gid, flags)`.
+unsafe fn chown_at(dirfd: usize, ptr: usize, uid: usize, gid: usize, flags: usize) -> isize {
+    // SAFETY: forwarded.
+    if unsafe { refused_ro(dirfd, ptr) } {
+        return err(Errno::EROFS);
+    }
+    // SAFETY: the guest passed `ptr` as a path argument of the trapped call.
+    if flags & AT_EMPTY_PATH as usize != 0 && (ptr == 0 || unsafe { *(ptr as *const u8) } == 0) {
+        return chown_fd(dirfd as i32, uid as u32, gid as u32);
+    }
+    let nofollow = flags & AT_SYMLINK_NOFOLLOW as usize != 0;
+    // SAFETY: the guest passed this pointer as a path argument of the trapped call.
+    match unsafe { rooted_at(dirfd, ptr) } {
+        Ok(Some(p)) => match opath(&p, nofollow) {
+            Ok(fd) => {
+                let mut st = [0u8; 256];
+                let sock = sys6(nr::NEWFSTATAT, [fd as usize, EMPTY.as_ptr() as usize, st.as_mut_ptr() as usize, AT_EMPTY_PATH as usize, 0, 0]) == 0
+                    && mode_is_sock_or_fifo(u32::from_ne_bytes([st[STAT_MODE], st[STAT_MODE + 1], st[STAT_MODE + 2], st[STAT_MODE + 3]]));
+                let r = if sock {
+                    // SAFETY: forwarded.
+                    unsafe { chown_special(dirfd, ptr, uid as u32, gid as u32) }
+                } else {
+                    chown_fd(fd, uid as u32, gid as u32)
+                };
+                let _ = sys::close(fd);
+                r
+            }
+            Err(e) => err(e),
+        },
+        // The phone's own trees (/dev/pts: sudo gives the command's terminal to the user): the
+        // kernel refuses an app any chown there; answered as before, done.
+        Ok(None) => 0,
+        Err(e) => err(e),
+    }
+}
+
 /// chmod through the descriptor's /proc link (an O_PATH descriptor takes no fchmod).
 fn chmod_fd(fd: i32, mode: u32) -> isize {
     let mut link = PathBuf::new();
@@ -815,6 +1187,26 @@ fn as_root(fd: i32, need: u32, retry: impl FnOnce() -> Result<i32, Errno>) -> Re
     }
     let r = retry();
     let _ = chmod_fd(fd, mode);
+    r
+}
+
+/// Opens a program to load it (the loader's image, the `#!` check of an exec). The kernel runs
+/// a file its caller may execute without reading it: Fedora and Rocky ship sudo as
+/// `---s--x--x`, and a normal user's `sudo` failed with "Permission denied". The loader has to
+/// read a program to load it, so an executable the app owns but cannot read is opened with
+/// the owner's read bit added for the one call (`as_root`), for any guest identity: running
+/// it is what its mode allows. Nothing else gains read access.
+pub fn open_program(root: i32, path: &core::ffi::CStr) -> Result<i32, Errno> {
+    match open_in_root(root, path, O_RDONLY | O_CLOEXEC, 0) {
+        Err(Errno::EACCES) => {}
+        r => return r,
+    }
+    let p = open_in_root(root, path, O_PATH | O_CLOEXEC, 0)?;
+    let r = match owned_mode(p) {
+        Some(mode) if mode & 0o111 != 0 => as_root(p, 0o400, || open_in_root(root, path, O_RDONLY | O_CLOEXEC, 0)),
+        _ => Err(Errno::EACCES),
+    };
+    let _ = sys::close(p);
     r
 }
 
@@ -861,14 +1253,37 @@ const STATX_UID: usize = 20;
 
 /// Rewrites the uid and gid at `buf + off` (gid follows uid) as the guest sees owners.
 /// SAFETY: `buf` is a stat/statx result the kernel just filled.
-unsafe fn own(buf: usize, off: usize) {
+unsafe fn own(buf: usize, off: usize, special: bool, stored: impl FnOnce() -> Option<(u32, u32)>) {
     let p = (buf + off) as *mut u32;
     // SAFETY: see above; both fields lie inside the structure.
     unsafe {
-        let (u, g) = identity::view_owner(p.read_unaligned(), p.add(1).read_unaligned());
+        let (uid, gid) = (p.read_unaligned(), p.add(1).read_unaligned());
+        // The app's files, once a system records owners: the recorded owner, else root's
+        // (symlinks, FIFOs and sockets hold no record).
+        let (u, g) = if uid == identity::host_uid() && owners_on() {
+            if special { (0, 0) } else { stored().unwrap_or((0, 0)) }
+        } else {
+            identity::view_owner(uid, gid)
+        };
         p.write_unaligned(u);
         p.add(1).write_unaligned(g);
     }
+}
+
+/// The recorded owner of the guest's `dirfd`/`name` (a name the kernel resolves itself).
+fn owner_by_name(dirfd: usize, name: usize) -> Option<(u32, u32)> {
+    let fd = sys6(nr::OPENAT, [dirfd, name, (O_PATH | O_CLOEXEC | O_NOFOLLOW) as usize, 0, 0, 0]);
+    if fd < 0 {
+        return None;
+    }
+    let o = stored_owner(fd as i32);
+    let _ = sys::close(fd as i32);
+    o
+}
+
+/// Neither a regular file nor a directory: no user attribute is possible.
+fn special_mode(mode: u32) -> bool {
+    !mode_is_regular_or_dir(mode)
 }
 
 unsafe fn statx_at(a: [usize; 6]) -> isize {
@@ -887,7 +1302,12 @@ unsafe fn statx_at(a: [usize; 6]) -> isize {
         if r == 0 && !(link && !nofollow) {
             // SAFETY: as above.
             unsafe {
-                own(a[4], STATX_UID);
+                let mode = ((a[4] + 28) as *const u16).read_unaligned() as u32;
+                if mode_is_sock_or_fifo(mode) {
+                    own(a[4], STATX_UID, false, || special_owner(a[0], a[1]));
+                } else {
+                    own(a[4], STATX_UID, special_mode(mode), || owner_by_name(a[0], a[1]));
+                }
                 add_links(a[4], true);
             }
             return 0;
@@ -899,8 +1319,9 @@ unsafe fn statx_at(a: [usize; 6]) -> isize {
     // SAFETY: the guest passed these pointers as arguments of the trapped call; the syscall reads or
     // writes them exactly as the guest's own call would.
     unsafe {
+        let stored = core::cell::Cell::new(None);
         let r = with_opath(a[0], a[1], nofollow, nr::STATX, a, |fd| {
-            syscall6(
+            let r = syscall6(
                 nr::STATX,
                 fd as usize,
                 EMPTY.as_ptr() as usize,
@@ -908,10 +1329,19 @@ unsafe fn statx_at(a: [usize; 6]) -> isize {
                 a[3],
                 a[4],
                 0,
-            )
+            );
+            if r == 0 && owners_on() {
+                stored.set(stored_owner(fd));
+            }
+            r
         });
         if r == 0 {
-            own(a[4], STATX_UID);
+            let mode = ((a[4] + 28) as *const u16).read_unaligned() as u32;
+            if mode_is_sock_or_fifo(mode) {
+                own(a[4], STATX_UID, false, || special_owner(a[0], a[1]));
+            } else {
+                own(a[4], STATX_UID, special_mode(mode), || stored.get());
+            }
             add_links(a[4], true);
         }
         r
@@ -1509,16 +1939,32 @@ fn sys6(n: usize, a: [usize; 6]) -> isize {
 }
 
 unsafe fn mkdirat(a: [usize; 6]) -> isize {
+    // SAFETY: forwarded.
+    if unsafe { refused_ro(a[0], a[1]) } {
+        return err(Errno::EROFS);
+    }
     // SAFETY: the guest passed these pointers as arguments of the trapped call; `one`/`two`
     // resolve them and pass our own descriptor and name to the kernel.
     unsafe {
         one(a[0], a[1], false, |d, n| {
-            sys6(nr::MKDIRAT, [d, n, a[2], 0, 0, 0])
+            let r = sys6(nr::MKDIRAT, [d, n, a[2], 0, 0, 0]);
+            if r == 0 && !identity::fs_root() && owners_on() {
+                let fd = sys6(nr::OPENAT, [d, n, (O_PATH | O_CLOEXEC | O_NOFOLLOW | O_DIRECTORY) as usize, 0, 0, 0]);
+                if fd >= 0 {
+                    record_creator(fd as i32);
+                    let _ = sys::close(fd as i32);
+                }
+            }
+            r
         })
     }
 }
 
 unsafe fn mknodat(a: [usize; 6]) -> isize {
+    // SAFETY: forwarded.
+    if unsafe { refused_ro(a[0], a[1]) } {
+        return err(Errno::EROFS);
+    }
     // SAFETY: the guest passed these pointers as arguments of the trapped call; `one`/`two`
     // resolve them and pass our own descriptor and name to the kernel.
     unsafe {
@@ -1529,6 +1975,10 @@ unsafe fn mknodat(a: [usize; 6]) -> isize {
 }
 
 unsafe fn unlinkat(a: [usize; 6]) -> isize {
+    // SAFETY: forwarded.
+    if unsafe { refused_ro(a[0], a[1]) } {
+        return err(Errno::EROFS);
+    }
     // SAFETY: the guest passed these pointers as arguments of the trapped call; `one`/`two`
     // resolve them and pass our own descriptor and name to the kernel.
     unsafe {
@@ -1562,6 +2012,10 @@ fn chmod_as_root(r: isize) -> isize {
 }
 
 unsafe fn fchmodat(a: [usize; 6], with_flags: bool) -> isize {
+    // SAFETY: forwarded.
+    if unsafe { refused_ro(a[0], a[1]) } {
+        return err(Errno::EROFS);
+    }
     // SAFETY: as fchmodat_inner.
     chmod_as_root(unsafe { fchmodat_inner(a, with_flags) })
 }
@@ -1618,6 +2072,10 @@ fn stat_is_symlink(st: &[u8; 256]) -> bool {
 unsafe fn utimensat(a: [usize; 6]) -> isize {
     if a[1] == 0 {
         return pass(nr::UTIMENSAT, a); // utimensat(fd, NULL, ...) acts on the descriptor
+    }
+    // SAFETY: forwarded.
+    if unsafe { refused_ro(a[0], a[1]) } {
+        return err(Errno::EROFS);
     }
     let follow = a[3] & AT_SYMLINK_NOFOLLOW as usize == 0;
     // SAFETY: the guest passed these pointers as arguments of the trapped call; `one`/`two`
@@ -2117,6 +2575,10 @@ unsafe fn utime_legacy(a: [usize; 6]) -> isize {
 }
 
 unsafe fn truncate(a: [usize; 6]) -> isize {
+    // SAFETY: forwarded.
+    if unsafe { refused_ro(AT_FDCWD as isize as usize, a[0]) } {
+        return err(Errno::EROFS);
+    }
     // SAFETY: the guest passed this pointer as a path argument of the trapped call.
     match unsafe { rooted_at(AT_FDCWD as isize as usize, a[0]) } {
         Ok(Some(p)) => match open_in_root(config().root_fd, p.as_cstr(), O_WRONLY | O_CLOEXEC, 0) {
@@ -2135,6 +2597,10 @@ unsafe fn truncate(a: [usize; 6]) -> isize {
 /// `rename`, `renameat` and `renameat2`: `renameat` without flags (both architectures have
 /// it), `renameat2` only when flags are asked for and the probe found it usable.
 unsafe fn renameat(a: [usize; 6], flags: usize) -> isize {
+    // SAFETY: forwarded.
+    if unsafe { refused_ro(a[0], a[1]) || refused_ro(a[2], a[3]) } {
+        return err(Errno::EROFS);
+    }
     let usable = have(Feature::Renameat2);
     if !usable && flags != 0 {
         return err(Errno::EINVAL); // flags need renameat2, as an older kernel would answer
@@ -2158,6 +2624,10 @@ unsafe fn renameat(a: [usize; 6], flags: usize) -> isize {
 }
 
 unsafe fn linkat(a: [usize; 6]) -> isize {
+    // SAFETY: forwarded.
+    if unsafe { refused_ro(a[2], a[3]) } {
+        return err(Errno::EROFS);
+    }
     let follow = a[4] & AT_SYMLINK_FOLLOW as usize != 0;
     // SAFETY: the guest passed these pointers as arguments of the trapped call; `two`
     // resolves them and passes our own descriptor and name to the kernel.
@@ -2180,7 +2650,10 @@ unsafe fn linkat(a: [usize; 6]) -> isize {
     }
 }
 
-/// Makes `d2/n2` a copy of `d1/n1` (contents and mode), or a copy of the symlink when the
+/// `st_atim` (then `st_mtim`) in `struct stat`: the same offset on x86_64 and aarch64.
+const STAT_ATIM: usize = 72;
+
+/// Makes `d2/n2` a copy of `d1/n1` (contents, mode, owner and times), or a copy of the symlink when the
 /// source is one: what a hard link would show, except that later writes are not shared.
 fn copy_as_link(d1: usize, n1: usize, d2: usize, n2: usize, flags: usize) -> isize {
     let follow = flags & AT_SYMLINK_FOLLOW as usize != 0;
@@ -2251,6 +2724,17 @@ fn copy_as_link(d1: usize, n1: usize, d2: usize, n2: usize, flags: usize) -> isi
                 ); // past umask
             }
             if r == 0 {
+                // What a hard link shares besides its contents: the owner and the times.
+                if owners_on() {
+                    if let Some((u, g)) = stored_owner(src as i32) {
+                        let _ = store_owner(dst as i32, u, g);
+                    }
+                }
+                let mut s2 = [0u8; 256];
+                if sys6(nr::NEWFSTATAT, [src as usize, EMPTY.as_ptr() as usize, s2.as_mut_ptr() as usize, AT_EMPTY_PATH as usize, 0, 0]) == 0 {
+                    // st_atim and st_mtim, adjacent at 72 in both architectures' struct stat.
+                    let _ = sys6(nr::UTIMENSAT, [dst as usize, 0, s2[STAT_ATIM..].as_ptr() as usize, 0, 0, 0]);
+                }
                 links::joined(fd_ino(src as usize), fd_ino(dst as usize));
                 // (an AT_EMPTY_PATH source, an O_TMPFILE file, has no name to follow)
                 linkcopy::add(d1, n1, d2, n2, if empty { AT_EMPTY_PATH as usize } else { 0 });
@@ -2736,6 +3220,10 @@ fn copy_fd(src: usize, dst: usize) -> isize {
 
 /// The link's location is translated; its target is stored exactly as the guest wrote it.
 unsafe fn symlinkat(a: [usize; 6]) -> isize {
+    // SAFETY: forwarded.
+    if unsafe { refused_ro(a[1], a[2]) } {
+        return err(Errno::EROFS);
+    }
     // SAFETY: the guest passed these pointers as arguments of the trapped call; `one`/`two`
     // resolve them and pass our own descriptor and name to the kernel.
     unsafe {
@@ -2765,7 +3253,7 @@ struct ExecScratch {
     /// Working space (host paths on the way to guest ones).
     tmp: PathBuf,
     hex: [u8; 19],
-    ids: [u8; 72],
+    ids: [u8; identity::EXEC_IDS_LEN],
     feat: [u8; 6],
 }
 
@@ -3072,7 +3560,7 @@ unsafe fn exec(path_ptr: usize, how: Named, argv_ptr: usize, envp: usize, ctx: *
 /// If `program` starts with `#!`, fills in the interpreter and its optional argument.
 #[inline(never)]
 fn shebang(program: &PathBuf, interp: &mut PathBuf, arg: &mut PathBuf) -> Result<bool, Errno> {
-    let fd = open_in_root(config().root_fd, program.as_cstr(), O_RDONLY | O_CLOEXEC, 0)?;
+    let fd = open_program(config().root_fd, program.as_cstr())?;
     let mut head = [0u8; 256];
     let n = sys::pread(fd, &mut head, 0);
     let _ = sys::close(fd);

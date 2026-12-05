@@ -80,6 +80,7 @@ struct image_ref {
 int parse_ref(const char *text, struct image_ref *ref);
 int unzstd_file(const char *in_path, const char *out_path, char *err, size_t errn);
 int unpack_layer(const char *blob, const char *root, const char *media, char *err, size_t errn);  // OCI whiteouts applied
+int untar_fd(int fd, const char *root, char *err, size_t errn);  // untar.c: a tar stream, whiteouts applied
 void registry_use_auth(const char *x_registry_auth);  // for this thread's pulls
 int registry_search(const char *term, int limit, struct buf *out, char *err, size_t errn);
 int registry_login(const char *user, const char *pass, const char *server, char *err, size_t errn);
@@ -156,6 +157,13 @@ int client_gone(int fd);
 // ------------------------------------------------------------------ events.c
 void event_emit(const char *type, const char *action, const char *id, const char *from, const char *attrs);
 void event_container(struct container *c, const char *action, const char *extra);
+
+// cgroup.c: the memory controller and the cgroup v2 files that show it.
+void cgroup_start(void);
+void cgroup_prepare(struct container *c);
+void cgroup_stop(void);
+void cgroup_dir(const struct container *c, char *out, size_t n);
+long long container_memory_limit(const struct container *c);
 void events_stream(int fd, const char *since, const char *until, const struct json *filters);
 
 // ------------------------------------------------------------------ container.c
@@ -174,6 +182,8 @@ struct container {
     char ports[512];      // LAMPARA_PORTS
     char ports_json[1024];  // for ps / inspect
     char *binds;          // LAMPARA_BINDS: "target=source;..." (never NULL)
+    char *ro_paths;       // the mounts as LAMPARA_RO entries: "target=rw;target=ro;..." (never NULL)
+    int read_only;        // --read-only (HostConfig.ReadonlyRootfs)
     char *mounts_json;    // Docker's "Mounts" array (never NULL)
     char *volumes;        // "\nname\n..." the volumes it uses (never NULL)
     char ip[16];          // its own loopback address (LAMPARA_IP); "" with --network host
@@ -194,6 +204,9 @@ struct container {
     pid_t pid;
     int in_fd, out_fd, err_fd;  // to the container's stdin (or pty), from its stdout/stderr
     struct attach *attachers;
+    // The memory controller (cgroup.c): this run killed for its memory, kills in all, peak.
+    int oom_killed, oom_killed_now, oom_kills;
+    long long mem_peak;
     struct container *next;
 };
 

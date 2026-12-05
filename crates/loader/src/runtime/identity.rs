@@ -4,8 +4,9 @@
 //! and `setgid` (ADR-0006); our filter is installed after it, so our tagged trap wins.
 //!
 //! State is per process: `fork` copies it with the address space; `execve` passes it to the
-//! next loader as `--ids ruid:euid:suid:rgid:egid:sgid`. Supplementary groups reset to the
-//! primary group on `execve` (enough for `apt`; widen if a program needs more).
+//! next loader as `--ids ruid:euid:suid:rgid:egid:sgid[:g1,g2,...]`, supplementary groups
+//! included: dropped, `id` showed only the primary group, and a user's `sudo` and `docker`
+//! groups were "not active in this terminal".
 
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
@@ -36,34 +37,60 @@ fn set(i: usize, v: u32) {
     }
 }
 
-/// Restores ids passed by the parent loader (`a:b:c:d:e:f`, decimal).
+/// Restores ids passed by the parent loader (`a:b:c:d:e:f[:g1,g2,...]`, decimal). Without
+/// the group list, the groups are the effective gid alone.
 pub fn restore(spec: &[u8]) -> Result<(), Errno> {
-    let mut vals = [0u32; 6];
-    let mut n = 0;
-    for part in spec.split(|&b| b == b':') {
-        if n == 6 || part.is_empty() || part.len() > 10 {
+    fn number(part: &[u8]) -> Result<u32, Errno> {
+        if part.is_empty() || part.len() > 10 || !part.iter().all(u8::is_ascii_digit) {
             return Err(Errno::EINVAL);
         }
-        let mut v: u64 = 0;
-        for &b in part {
-            if !b.is_ascii_digit() {
+        let v = part.iter().fold(0u64, |v, &b| v * 10 + (b - b'0') as u64);
+        u32::try_from(v).map_err(|_| Errno::EINVAL)
+    }
+    let mut vals = [0u32; 6];
+    let mut n = 0;
+    let mut groups: Option<&[u8]> = None;
+    for part in spec.split(|&b| b == b':') {
+        if n == 6 {
+            if groups.is_some() {
                 return Err(Errno::EINVAL);
             }
-            v = v * 10 + (b - b'0') as u64;
+            groups = Some(part);
+            continue;
         }
-        vals[n] = u32::try_from(v).map_err(|_| Errno::EINVAL)?;
+        vals[n] = number(part)?;
         n += 1;
     }
     if n != 6 {
         return Err(Errno::EINVAL);
+    }
+    let mut list = [0u32; MAX_GROUPS];
+    let mut count = 0;
+    match groups {
+        Some(g) if !g.is_empty() => {
+            for part in g.split(|&b| b == b',') {
+                if count == MAX_GROUPS {
+                    return Err(Errno::EINVAL);
+                }
+                list[count] = number(part)?;
+                count += 1;
+            }
+        }
+        Some(_) => {} // an empty list: setgroups(0, NULL) before the exec
+        None => {
+            list[0] = vals[GID + E];
+            count = 1;
+        }
     }
     for (i, v) in vals.iter().enumerate() {
         IDS[i].store(*v, Ordering::Relaxed);
     }
     FSUID.store(vals[UID + E], Ordering::Relaxed);
     FSGID.store(vals[GID + E], Ordering::Relaxed);
-    GROUPS[0].store(vals[GID + E], Ordering::Relaxed);
-    NGROUPS.store(1, Ordering::Relaxed);
+    for (i, g) in list.iter().take(count).enumerate() {
+        GROUPS[i].store(*g, Ordering::Relaxed);
+    }
+    NGROUPS.store(count, Ordering::Relaxed);
     Ok(())
 }
 
@@ -72,7 +99,7 @@ pub fn restore(spec: &[u8]) -> Result<(), Errno> {
 /// saved uid root, as the kernel would do for a root-owned setuid file; every setuid program
 /// Ubuntu ships is root-owned (sudo, su, passwd, chsh, newgrp, pkexec). The real uid stays,
 /// so the program knows who called it.
-pub fn encode_exec(buf: &mut [u8; 72], setuid_root: bool) -> &[u8] {
+pub fn encode_exec(buf: &mut [u8; EXEC_IDS_LEN], setuid_root: bool) -> &[u8] {
     let mut n = 0;
     for i in 0..6 {
         if i > 0 {
@@ -96,9 +123,37 @@ pub fn encode_exec(buf: &mut [u8; 72], setuid_root: bool) -> &[u8] {
             n += 1;
         }
     }
+    // The supplementary groups, as the kernel keeps them across an exec.
+    buf[n] = b':';
+    n += 1;
+    for (k, g) in GROUPS.iter().take(NGROUPS.load(Ordering::Relaxed)).enumerate() {
+        if k > 0 {
+            buf[n] = b',';
+            n += 1;
+        }
+        let mut digits = [0u8; 10];
+        let mut d = 0;
+        let mut v = g.load(Ordering::Relaxed);
+        loop {
+            digits[d] = b'0' + (v % 10) as u8;
+            d += 1;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        while d > 0 {
+            d -= 1;
+            buf[n] = digits[d];
+            n += 1;
+        }
+    }
     buf[n] = 0;
     &buf[..=n]
 }
+
+/// Room for the six ids and MAX_GROUPS groups, 10 digits and a separator each, and the NUL.
+pub const EXEC_IDS_LEN: usize = (6 + MAX_GROUPS) * 11 + 2;
 
 /// The syscalls this module answers, by kind.
 #[derive(Clone, Copy, Debug)]
@@ -251,6 +306,11 @@ pub fn view_owner(uid: u32, gid: u32) -> (u32, u32) {
 /// override on files it owns; see `handler::as_root`).
 pub fn fs_root() -> bool {
     FSUID.load(Ordering::Relaxed) == 0
+}
+
+/// The guest's filesystem uid and gid: the owner of a file it creates.
+pub fn fs_ids() -> (u32, u32) {
+    (FSUID.load(Ordering::Relaxed), FSGID.load(Ordering::Relaxed))
 }
 
 /// The guest's effective uid.

@@ -1,40 +1,34 @@
 # Design
 
 The Lampara console (`spikes/android-harness/.../UbuntuActivity.java`). Mode: Operate. Look:
-a modern developer tool lit by a lamp: neutral surfaces, subtle borders, one accent (the
-lamp's amber), plain type. Light by default; dark in Settings (Appearance, Dark theme), which
-recreates the screen while the sessions run on.
+quiet and neutral, a developer tool without a brand colour (the "Quiet dark" direction of the
+Lampara UI directions canvas): zinc greys, cards one step lighter than the ground, the primary
+button in the ink colour, plain type. Dark by default; light in Settings (Appearance, Dark
+theme), which recreates the screen while the sessions run on.
 
-## Brand
+## Identity
 
-- **Mark:** an oil lamp seen from the side, its flame the one warm light on a dark body
-  (`res/drawable/ic_launcher_foreground.xml`, `lamp_mark.xml`, `ic_notification.xml`; the
-  launcher background is the lamp's night, `#191714`). The name is written `lampara`,
-  lowercase, system sans medium.
-- **Distributions** are shown by their own marks in their own colours (`Brand.java`,
-  `res/drawable/logo_*.xml` from the Simple Icons collection, BlackArch's and Chimera's from
-  their sites), never recoloured: on a pale wash of their colour (light theme) or a light
-  badge (dark theme); marks too light for those (Parrot, BlackArch) sit on the lamp's night.
-  Path data keeps every number and arc flag separated (Android's parser needs it).
+- The name is written `Lampara`, system sans medium, as plain text.
+- Systems are named in words, never by logos. The launcher and notification icons keep the
+  lamp (`ic_launcher_foreground.xml`, `ic_notification.xml`).
 
 ## Tokens (`Theme.java`, set by `Theme.apply(light)` before the screen is built)
 
-| Token | Light | Dark | Use |
+| Token | Dark | Light | Use |
 |---|---|---|---|
-| GROUND | `#FFFFFF` | `#12110F` | terminal background |
-| SURFACE | `#F6F7F9` | `#1A1815` | top bar, Home, extra keys, system bars |
-| RAISED | `#FFFFFF` | `#23201C` | menus, dialogs, Home's cards |
-| HAIRLINE | `#DEE1E6` | `#2F2B26` | dividers |
-| HAIRLINE_STRONG | `#C4C9D0` | `#48423A` | panel borders, outlined buttons |
-| INK | `#1F2328` | `#EEE8DF` | commands, labels, icons |
-| OUTPUT | `#24292F` | `#D3CCC1` | program output |
-| DIM | `#616972` | `#9A9287` | details, cwd, headings (4.5:1 or more) |
-| CODE_RUNNING | `#0969DA` | `#4C9BFF` | running |
-| CODE_OK | `#1A7F37` | `#3FB950` | done, exit 0 |
-| CODE_FAILED | `#CF222E` | `#F85149` | failed, destructive actions |
-| CODE_SYSTEM | `#F5A524` | `#F5A524` | the lamp: Lampara's accent (its messages, primary buttons, selection, the armed key); as text `#9A5800` on light |
+| GROUND | `#0F0F10` | `#FFFFFF` | terminal and Home background, bars |
+| RAISED | `#18181B` | `#F4F4F5` | cards, menus, dialogs, the keys' row |
+| KEY | `#27272A` | `#E4E4E7` | keycaps, secondary buttons, the shown session's chip |
+| HAIRLINE | `#27272A` | `#E4E4E7` | dividers |
+| HAIRLINE_STRONG | `#3F3F46` | `#D4D4D8` | panel borders, the dashed Add a system |
+| INK | `#EDEDEF` | `#18181B` | labels, icons; the primary button's fill (ACCENT_FILL) |
+| OUTPUT | `#D4D4D8` | `#27272A` | program output |
+| DIM | `#A1A1AA` | `#52525B` | details, cwd, headings (4.5:1 or more) |
+| RUNNING_TEXT / _FILL | `#4ADE80` on `#14281C` | `#15803D` on `#DCFCE7` | the Running pill |
+| CODE_FAILED_TEXT | `#FCA5A5` | `#B91C1C` | destructive actions |
+| CODE_SYSTEM | `#93C5FD` | `#2563EB` | links, Lampara's own lines, selection handles |
 
-Each code colour means one thing everywhere. Don't use them for decoration.
+Green means running; red means failed or destructive. Don't use them for decoration.
 
 ## Type
 
@@ -53,30 +47,33 @@ targets; groups are set off by a divider and a small heading.
 ## Home (`HomeView.java`)
 
 The app opens on Home, which lies over the console; Back from a terminal returns to it (the
-sessions run on). Under a 56dp bar (the lamp mark, `lampara`, the menu):
+sessions run on). Under a 56dp bar (`Lampara`, and the sliders button for Settings and more):
 
-1. **Your systems:** a card per installed system: its mark on a 44dp tile, its name, whether it
-   runs (a blue dot, its sessions) and its size; Open terminal (or Start) in amber, Desktop, and
-   more (back up, remove).
-2. **Docker**, where a system has it: a night card that opens that system's terminal.
-3. **Add a system:** a grid of four per row, each a mark and a short name; a tap installs it in
-   a session of its own while the others run on.
-4. Restore a system from a backup.
+1. **The system in use** as a large card (14dp radius): its name (20sp), whether it runs, its
+   sessions and size, a Running pill; while it runs, the last two lines its terminal printed;
+   Open terminal (primary) and Desktop. A tap on its name opens its actions (back up, remove).
+2. **One card of rows** (60dp each): every other system (Start, or Open while it runs; a tap on
+   the row opens its actions), Docker in each system that has it (opens that system's
+   terminal), and any install in progress (Show).
+3. **Add a system** at the foot: a dashed 52dp button opening the list of systems to install
+   (each in a session of its own while the others run on) and Restore from a backup.
+
+Home's menu holds only the app's own actions (Sessions, Phone storage, Settings, Exit): a
+command typed from Home would go to a terminal nobody sees.
 
 ## Structure
 
-The top bar (56dp) holds Back (to Home), the system's mark on a 28dp tile, its name, the
-current directory (with the code strip) and the menu. Below it,
-in order:
+The top bar (52dp) holds Back (to Home), the system's name over the current directory, New
+session (+) and More (the menu). Below it, in order:
 
 1. a hairline;
-2. the output, which fills the rest of the screen;
-3. a hairline;
-4. the input row (`#` prompt, field, send);
-5. a hairline;
-6. the extra keys (48dp): `^C`, history ↑↓, cursor ←→ and the symbols.
+2. the session chips (40dp, `1 · bash`, `2 · npm`), once there are two or more: a tap shows
+   one, a long press lists them;
+3. the output, which fills the rest of the screen;
+4. the extra keys: two rows of seven keycaps.
 
-All actions other than typing live in the one menu.
+The menu shows only what works now: no command rows unless the shell runs, no session rows
+while the system is missing or installing.
 
 ## Terminal
 
@@ -90,12 +87,10 @@ xterm-compatible emulator.
     terminal palettes, each readable on its own ground.
   - 256-colour and 24-bit colours are drawn as given.
 - **Cursor:** a solid INK block with its character in GROUND.
-- **Top bar:** the five-block code strip shows the last command's state from the shell's
-  OSC 133 marks: a yellow block travels while it runs, green means done, red means failed. The
-  directory comes from OSC 7. The pulse stops when the system animator scale is 0.
-- **Extra keys** (two 44dp rows): Esc, Ctrl and Alt (armed for the next key and filled in
-  the accent while armed), Tab, drawn arrows, the shell symbols, Home, End, PgUp and PgDn,
-  all in monospace.
+- **Top bar:** the directory comes from OSC 7; a running command (OSC 133) names its chip.
+- **Extra keys** (44dp keycaps, 6dp radius, on RAISED): `esc tab ctrl alt / | -` over
+  `← ↓ ↑ → home end ~`, lowercase monospace. Ctrl and Alt stay armed for the next key, filled
+  in INK while armed; the arrows repeat while held.
 
 ## Scrolling
 
@@ -109,7 +104,7 @@ xterm-compatible emulator.
 
 ## Icons
 
-Drawn paths on a 24-unit grid with a 1.5dp square-capped stroke (`Icons.java`). No glyphs or
+Drawn paths on a 24-unit grid with a 2dp round-capped stroke (`Icons.java`). No glyphs or
 emoji stand in for icons.
 
 ## Verification

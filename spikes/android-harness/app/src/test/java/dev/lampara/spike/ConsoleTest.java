@@ -194,11 +194,12 @@ public class ConsoleTest {
         for (int i = 0; i < 7; i++) title.performClick();
         assertTrue("seven taps turn developer options on", a.developerMode());
         openMenu(a);
-        assertTrue("developer group", textView(a, "Health check") != null);
+        assertTrue("developer group", textView(a, "Hide developer options") != null);
     }
 
     private static void openMenu(UbuntuActivity a) {
-        View b = findByDescription(a.getWindow().getDecorView(), "Menu");
+        // Home's settings button, or the terminal's More.
+        View b = findByDescription(a.getWindow().getDecorView(), a.homeShown() ? "Settings and more" : "More");
         assertTrue("menu button", b != null);
         b.performClick();
         idle();
@@ -251,9 +252,9 @@ public class ConsoleTest {
         a.newTab();
         idle();
         assertTrue("a new session is shown", a.session() != first);
-        TextView count = findByDescriptionPrefix(a.getWindow().getDecorView(), "2 sessions");
-        assertTrue("count shown", count != null && count.getVisibility() == View.VISIBLE);
-        count.performClick();
+        TextView chip = findByDescriptionPrefix(a.getWindow().getDecorView(), "2 sessions");
+        assertTrue("session chips shown", chip != null && chip.isShown());
+        chip.performLongClick(); // a long press lists them
         idle();
         assertTrue("a sheet lists the sessions", textView(a, "Sessions") != null);
         tapRow(a, "Ubuntu 24.04 LTS"); // the first session's row
@@ -264,8 +265,8 @@ public class ConsoleTest {
     public void theAppOpensOnHomeAndBackFromATerminalReturnsThere() throws Exception {
         UbuntuActivity a = launch();
         assertTrue("Home first", a.homeShown());
-        assertTrue("its installed system", textView(a, "Your systems") != null && textView(a, "Ubuntu 24.04 LTS") != null);
-        assertTrue("systems to add", textView(a, "Add a system") != null);
+        assertTrue("its installed system", textView(a, "Ubuntu 24.04 LTS") != null);
+        assertTrue("adding a system", textView(a, "Add a system") != null);
         TextView open = textView(a, "Open terminal");
         if (open == null) open = textView(a, "Start");
         assertTrue("open its terminal", open != null);
@@ -276,6 +277,45 @@ public class ConsoleTest {
         idle();
         assertTrue("Back returns to Home", a.homeShown());
         assertTrue("the session runs on", a.session() != null);
+    }
+
+    @Test
+    public void homesMenuHoldsOnlyTheAppsOwnActions() throws Exception {
+        UbuntuActivity a = launch();
+        assertTrue("Home first", a.homeShown());
+        openMenu(a);
+        assertTrue("no command typed into a hidden terminal", textView(a, "Update packages") == null);
+        assertTrue("no session actions on Home", textView(a, "Restart shell") == null && textView(a, "New session") == null);
+        assertTrue("the app's own", textView(a, "Settings") != null && textView(a, "Exit") != null);
+    }
+
+    @Test
+    public void theTerminalsMenuOffersCommandsOnlyToARunningShell() throws Exception {
+        UbuntuActivity a = launch(); // no terminal library here: the shell does not start
+        a.hideHome();
+        openMenu(a);
+        assertTrue("session actions", textView(a, "New session") != null);
+        assertTrue("nothing to type a command into", textView(a, "Update packages") == null && textView(a, "Desktop") == null);
+    }
+
+    @Test
+    public void eachSystemWithDockerHasItsOwnCard() throws Exception {
+        ActivityController<UbuntuActivity> c = Robolectric.buildActivity(UbuntuActivity.class);
+        java.util.List<Distro> list = Distro.available(Distro.deviceArch(android.os.Build.SUPPORTED_ABIS[0]));
+        Distro other = null;
+        for (Distro d : list) if (d != Distro.UBUNTU) { other = d; break; }
+        assertTrue("a second system", other != null);
+        for (Distro d : new Distro[] {Distro.UBUNTU, other}) {
+            File bin = new File(c.get().getFilesDir(), d.dir + "/usr/bin");
+            assertTrue(bin.mkdirs() || bin.isDirectory());
+            new File(bin, "docker").createNewFile();
+            new File(c.get().getFilesDir(), d.dir + "/.lampara-installed").createNewFile();
+        }
+        c.setup().visible();
+        idle();
+        UbuntuActivity a = c.get();
+        assertTrue("Ubuntu's", textView(a, "Docker \u00b7 " + HomeView.shortName(Distro.UBUNTU)) != null);
+        assertTrue("the other's", textView(a, "Docker \u00b7 " + HomeView.shortName(other)) != null);
     }
 
     private static TextView findByDescriptionPrefix(View v, String prefix) {
@@ -381,24 +421,24 @@ public class ConsoleTest {
     }
 
     @Test
-    public void darkThemeIsChosenInSettingsAndKeepsTheSession() throws Exception {
+    public void lightThemeIsChosenInSettingsAndKeepsTheSession() throws Exception {
         UbuntuActivity a = launch();
-        assertTrue("light by default", Theme.light);
+        assertFalse("dark by default", Theme.light);
         TerminalSession before = a.session();
         a.getSharedPreferences("lampara", android.content.Context.MODE_PRIVATE).edit()
-                .putBoolean(UbuntuActivity.KEY_DARK, true).commit();
+                .putBoolean(UbuntuActivity.KEY_DARK, false).commit();
         // As the Settings switch does: a new screen, which adopts the running session.
         ActivityController<UbuntuActivity> c = Robolectric.buildActivity(UbuntuActivity.class);
         c.setup().visible();
         idle();
         UbuntuActivity b = c.get();
-        assertFalse("dark after the switch", Theme.light);
+        assertTrue("light after the switch", Theme.light);
         assertTrue("the same shell, not a new one", b.session() == before);
         layout(b);
         feed(b, "root@localhost:~# ls --color\r\n\033[1;34mbin\033[0m  \033[32mrun.sh\033[0m  \033[31merr.log\033[0m\r\nroot@localhost:~# ");
-        shot(b, "7-dark");
+        shot(b, "7-light");
         openMenu(b);
-        shot(b, "8-dark-menu");
+        shot(b, "8-light-menu");
     }
 
     @Test

@@ -85,7 +85,7 @@ static void info(int fd) {
                    "\"Images\":%d,\"Driver\":\"lampara-copy\",\"DriverStatus\":[],\"DockerRootDir\":\"" DATA "\",\"OperatingSystem\":\"Lampara (Android)\","
                    "\"OSType\":\"linux\",\"Architecture\":\"%s\",\"KernelVersion\":\"%s\",\"NCPU\":%ld,\"MemTotal\":%lu,"
                    "\"Name\":\"lampara\",\"ServerVersion\":\"" ENGINE_VERSION "\",\"Plugins\":{\"Volume\":[],\"Network\":[\"host\"],\"Log\":[\"json-file\"]},"
-                   "\"MemoryLimit\":false,\"SwapLimit\":false,\"CgroupDriver\":\"none\",\"CgroupVersion\":\"\",\"LoggingDriver\":\"json-file\","
+                   "\"MemoryLimit\":true,\"SwapLimit\":false,\"CgroupDriver\":\"cgroupfs\",\"CgroupVersion\":\"2\",\"LoggingDriver\":\"json-file\","
                    "\"SecurityOptions\":[],\"Warnings\":[\"Containers share the phone's network and processes; resource limits are not enforced.\"]}",
                containers_count(0), containers_count(1), containers_count(0) - containers_count(1), images, platform_arch(), u.release,
                cpus, (unsigned long)si.totalram * si.mem_unit);

@@ -76,9 +76,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
     // (HomeView). The app opens on it; Back from a terminal returns to it.
 
     private HomeView home;
-    private FrameLayout logoSlot;
     private TextView title;
-    private String logoShown = "";
     /** Whether Home was showing: kept across a recreated screen (theme change, rotation). */
     private static boolean homeOpen = true;
 
@@ -87,6 +85,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         home.refresh();
         home.setVisibility(View.VISIBLE);
         homeOpen = true;
+        home.requestFocus(); // the keys go to Home, not the terminal under it
         android.view.inputmethod.InputMethodManager imm = getSystemService(android.view.inputmethod.InputMethodManager.class);
         if (imm != null) imm.hideSoftInputFromWindow(home.getWindowToken(), 0);
     }
@@ -101,6 +100,52 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         return home != null && home.getVisibility() == View.VISIBLE;
     }
 
+    /** Home again shows what changed (an install ended, a session closed, a system removed). */
+    private void refreshHome() {
+        runOnUiThread(() -> {
+            UbuntuActivity a = owner != null ? owner : this;
+            if (a.homeShown()) a.home.refresh();
+        });
+    }
+
+    /**
+     * The last two lines with text in `d`'s terminal (the shown session if it is `d`'s, else
+     * its first running one), for Home's card: where the user left off. "" when there is none.
+     */
+    static String recentOutput(Distro d) {
+        Tab tab = current != null && current.distro == d && current.session != null ? current : null;
+        if (tab == null) for (Tab t : tabs) if (t.distro == d && t.session != null && t.session.running()) { tab = t; break; }
+        if (tab == null || tab.session == null) return "";
+        String[] lines = tab.session.emulator.screenText().split("\n");
+        java.util.List<String> last = new java.util.ArrayList<>();
+        for (int i = lines.length - 1; i >= 0 && last.size() < 2; i--) {
+            String l = lines[i].replaceAll("\\s+$", "");
+            if (!l.trim().isEmpty()) last.add(0, l);
+        }
+        return String.join("\n", last);
+    }
+
+    /** The systems not yet on the phone, each with what it is and its download; restoring a backup at the end. */
+    void showAddSystem() {
+        String arch = Distro.deviceArch(Build.SUPPORTED_ABIS[0]);
+        Sheet sheet = new Sheet(this, "Add a system");
+        boolean any = false;
+        for (Distro d : Distro.available(arch)) {
+            if (installed(d)) continue;
+            any = true;
+            sheet.row(d.name, installs.containsKey(d.id) ? "Installing\u2026 tap to see its progress" : d.about + "  \u00b7  " + d.size + " download", () -> startInstall(d));
+        }
+        if (!any) sheet.text("Every system available for this phone is installed.");
+        sheet.section("Backup").row("Restore from a backup", "A .tar.gz made by Back up", this::pickBackup).show();
+    }
+
+    /** Running shells in `d`, in any session. */
+    private static int runningIn(Distro d) {
+        int n = 0;
+        for (Tab t : tabs) if (t.distro == d && t.session != null && t.session.running()) n++;
+        return n;
+    }
+
     /** The terminal of `d`: its session if one is open, else a new one in it. */
     private void openIn(Distro d) {
         hideHome();
@@ -111,11 +156,16 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
             }
         }
         if (distro == d && session != null && session.running()) return;
-        if (session == null || !session.running()) {
+        if (reusable()) {
             switchTo(d); // the shown session has ended (or never started): reuse it
             return;
         }
         newTabIn(d);
+    }
+
+    /** Whether the shown session can be given to another shell: it has none, and no install reports there. */
+    private boolean reusable() {
+        return session == null || (!session.running() && !installs.containsValue(current));
     }
 
     private final HomeView.Host homeHost = new HomeView.Host() {
@@ -123,43 +173,21 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
             return Distro.available(Distro.deviceArch(Build.SUPPORTED_ABIS[0]));
         }
         @Override public boolean installed(Distro d) { return UbuntuActivity.this.installed(d); }
-        @Override public int sessionsIn(Distro d) {
-            int n = 0;
-            for (Tab t : tabs) if (t.distro == d && t.session != null && t.session.running()) n++;
-            return n;
-        }
+        @Override public int sessionsIn(Distro d) { return runningIn(d); }
         @Override public String sizeOf(Distro d) { return sizeText(d); }
         @Override public boolean hasDocker(Distro d) { return new File(rootfs(d), "usr/bin/docker").exists(); }
+        @Override public boolean installing(Distro d) { return installs.containsKey(d.id); }
         @Override public void openTerminal(Distro d) { openIn(d); }
         @Override public void openDesktop(Distro d) {
             openIn(d);
             UbuntuActivity.this.openDesktop();
         }
         @Override public void distroActions(Distro d) { chooseDistro(d); }
-        @Override public void install(Distro d) {
-            hideHome();
-            if (chosen() == null) {
-                chooseDistro(d); // the first system: in the session already open
-                return;
-            }
-            // In a session of its own: the ones running carry on.
-            saveCurrent();
-            Tab tab = new Tab();
-            tab.distro = d;
-            tabs.add(tab);
-            current = tab;
-            session = sessionFor(tab);
-            distro = d;
-            cwd = "";
-            commandRunning = false;
-            strip.state = CodeStrip.State.SYSTEM;
-            term.attach(session, UbuntuActivity.this);
-            showTabCount();
-            showStatus();
-            new Thread(() -> UbuntuActivity.this.install(d), "install").start();
-        }
+        @Override public void install(Distro d) { startInstall(d); }
         @Override public void menu(View anchor) { showMenu(anchor); }
-        @Override public void restore() { pickBackup(); }
+        @Override public Distro lastUsed() { return chosen(); }
+        @Override public String recentOutput(Distro d) { return UbuntuActivity.recentOutput(d); }
+        @Override public void addSystem() { showAddSystem(); }
     };
 
     /** The distribution the terminal runs; each is installed in its own folder. */
@@ -195,7 +223,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
     protected void onCreate(Bundle state) {
         // The theme before anything is drawn: the window's own (its background, Android's
         // widgets) and Lampara's colours.
-        boolean dark = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(KEY_DARK, false);
+        boolean dark = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(KEY_DARK, true);
         Theme.apply(!dark);
         Theme.init(this);
         setTheme(dark ? android.R.style.Theme_DeviceDefault_NoActionBar : android.R.style.Theme_DeviceDefault_Light_NoActionBar);
@@ -303,6 +331,10 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         long startedAt;
         /** A stable number for notifications about this session. */
         final int id = ++tabIds;
+        /** Running the first-user setup (user-setup.sh): when it ends, the shell starts again as the user. */
+        boolean settingUp;
+        /** Start the shell without the setup this once (it just ran, or could not finish). */
+        boolean skipSetup;
     }
 
     private static int tabIds;
@@ -323,7 +355,6 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         current = null;
         owner = null;
     }
-    private TextView tabCount;
     private ProgressLine progress;
 
     /** The line under the top bar: f 0..1, negative for unknown length, NaN for idle. */
@@ -370,6 +401,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
                 UbuntuActivity a = owner;
                 if (a == null) return;
                 if (was) a.maybeNotifyFinished(tab, code);
+                if (was) a.startDockerIfNew(tab.distro); // a command may have installed Docker
                 if (tab == current) a.commandDone(code);
                 a.showTabCount();
             }
@@ -386,6 +418,13 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
             @Override public void onExit(int code) {
                 UbuntuActivity a = owner;
                 if (self[0] != tab.session) return;
+                if (tab.settingUp) {
+                    tab.settingUp = false;
+                    if (a != null) {
+                        a.runOnUiThread(() -> a.afterUserSetup(tab, code));
+                        return;
+                    }
+                }
                 if (a != null) a.tabExited(tab, code);
                 else tabs.remove(tab); // no screen: the session just ends
             }
@@ -432,7 +471,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         }
         String what = tab.command.isEmpty() ? "Command" : tab.command;
         String title = code == 0 ? "\u2713 " + what : "\u2717 Failed (exit " + code + "): " + what;
-        String dir = tab.cwd.equals("/root") || tab.cwd.isEmpty() ? "~" : tab.cwd.startsWith("/root/") ? "~" + tab.cwd.substring(5) : tab.cwd;
+        String dir = tilde(tab.cwd, tab.distro);
         String text = tab.distro.id + " \u00b7 " + dir + " \u00b7 " + duration(took);
         Intent open = new Intent(this, UbuntuActivity.class).putExtra(EXTRA_TAB, tab.id)
                 .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
@@ -468,6 +507,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         int id = intent.getIntExtra(EXTRA_TAB, 0);
         for (Tab t : tabs) {
             if (t.id == id) {
+                hideHome();
                 showTab(t);
                 break;
             }
@@ -476,6 +516,10 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
 
     /** Opens another shell in the shown distribution and shows it. */
     void newTab() {
+        if (!installed(distro)) {
+            toast(distro.name + " is not installed: pick a system on Home");
+            return;
+        }
         newTabIn(distro);
     }
 
@@ -525,6 +569,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
 
     /** A shell ended: its tab closes and another is shown; the last one waits for a restart. */
     private void tabExited(Tab tab, int code) {
+        refreshHome(); // its card's session count
         if (tabs.size() > 1) {
             int i = tabs.indexOf(tab);
             tabs.remove(tab);
@@ -541,13 +586,37 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         if (tab == current) shellExited(code);
     }
 
-    /** The session count beside the menu: shown once there is more than one. */
+    /** The session chips: shown once there is more than one. */
     private void showTabCount() {
-        if (tabCount == null) return;
+        if (chips == null) return;
         int n = tabs.size();
-        tabCount.setVisibility(n > 1 ? View.VISIBLE : View.GONE);
-        tabCount.setText(String.valueOf(n));
-        tabCount.setContentDescription(n + " sessions: show the list");
+        chipRow.setVisibility(n > 1 ? View.VISIBLE : View.GONE);
+        chipLine.setVisibility(n > 1 ? View.VISIBLE : View.GONE);
+        chips.removeAllViews();
+        if (n < 2) return;
+        for (int i = 0; i < n; i++) {
+            Tab t = tabs.get(i);
+            TextView chip = new TextView(this);
+            chip.setText(chipLabel(i, t));
+            Theme.ui(chip, 12.5f, false);
+            chip.setGravity(Gravity.CENTER);
+            chip.setPadding(dp(10), 0, dp(10), 0);
+            boolean shown = t == current;
+            chip.setTextColor(shown ? Theme.INK : Theme.DIM);
+            GradientDrawable g = new GradientDrawable();
+            g.setCornerRadius(dp(6));
+            g.setColor(shown ? Theme.KEY : 0);
+            chip.setBackground(new RippleDrawable(ColorStateList.valueOf(Theme.PRESS), g, new ColorDrawable(0xffffffff)));
+            chip.setContentDescription(n + " sessions: session " + (i + 1) + ", " + t.distro.name + (shown ? ", shown" : "") + ". Long press for the list");
+            chip.setOnClickListener(v -> showTab(t));
+            chip.setOnLongClickListener(v -> {
+                showTabs();
+                return true;
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(28));
+            if (i > 0) lp.leftMargin = dp(6);
+            chips.addView(chip, lp);
+        }
     }
 
     /** The sessions, each with its distribution, folder and whether a command runs. */
@@ -556,7 +625,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         Sheet sheet = new Sheet(this, "Sessions");
         for (int i = 0; i < tabs.size(); i++) {
             Tab t = tabs.get(i);
-            String dir = t.cwd.equals("/root") || t.cwd.isEmpty() ? "~" : t.cwd.startsWith("/root/") ? "~" + t.cwd.substring(5) : t.cwd;
+            String dir = tilde(t.cwd, t.distro);
             android.text.SpannableStringBuilder label = new android.text.SpannableStringBuilder();
             label.append(t.distro.name);
             label.append("   " + dir, new android.text.style.ForegroundColorSpan(Theme.DIM), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
@@ -570,9 +639,16 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
                 detail.append("Idle");
             }
             if (t == current) detail.append("  \u00b7  ").append("Shown", new android.text.style.ForegroundColorSpan(Theme.CODE_SYSTEM_LIGHT), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            sheet.row(label, detail, () -> showTab(t));
+            sheet.row(label, detail, () -> {
+                hideHome(); // picked from Home's menu: its terminal
+                showTab(t);
+            });
         }
-        sheet.section(" ").row("New session", "Another shell in " + distro.name, this::newTab).show();
+        if (installed(distro)) sheet.section(" ").row("New session", "Another shell in " + distro.name, () -> {
+            hideHome();
+            newTab();
+        });
+        sheet.show();
     }
 
     /** Back closes the open sheet first (Android 10-12; 13+ reaches the sheet's own callback). */
@@ -669,7 +745,14 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
             return insets.consumeSystemWindowInsets();
         });
 
-        root.addView(topBar(), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56)));
+        root.addView(topBar(), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52)));
+        root.addView(hairline());
+        chipRow = sessionStrip();
+        root.addView(chipRow, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(40)));
+        chipLine = hairline();
+        root.addView(chipLine);
+        chipRow.setVisibility(View.GONE);
+        chipLine.setVisibility(View.GONE);
         progress = new ProgressLine(this);
         root.addView(progress, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(2)));
 
@@ -713,22 +796,22 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         term.requestFocus();
     }
 
-    /** LAMPARA, the command state strip and directory, and the one menu. */
+    /**
+     * The terminal's bar (DESIGN.md, Terminal): Back to Home, the system's name over where the
+     * shell is, a new session, and the menu.
+     */
     private View topBar() {
         LinearLayout bar = new LinearLayout(this);
         bar.setGravity(Gravity.CENTER_VERTICAL);
         bar.setPadding(dp(4), 0, dp(4), 0);
-        // Back to Home, the system's own mark, its name, and where the shell is.
-        View back = iconButton(Icons.Kind.LEFT, "Your systems", v -> showHome());
-        bar.addView(back, new LinearLayout.LayoutParams(dp(44), dp(48)));
-        logoSlot = new FrameLayout(this);
-        bar.addView(logoSlot, new LinearLayout.LayoutParams(dp(28), dp(28)));
+        View back = iconButton(Icons.Kind.LEFT, "Back to Home", v -> showHome());
+        bar.addView(back, new LinearLayout.LayoutParams(dp(44), dp(44)));
         LinearLayout names = new LinearLayout(this);
         names.setOrientation(LinearLayout.VERTICAL);
-        names.setPadding(dp(10), 0, dp(8), 0);
+        names.setPadding(dp(4), 0, dp(8), 0);
         title = new TextView(this);
         title.setTextColor(Theme.INK);
-        Theme.ui(title, 14.5f, true);
+        Theme.ui(title, 15, true);
         title.setSingleLine(true);
         title.setEllipsize(TextUtils.TruncateAt.END);
         title.setOnClickListener(v -> tapTitle());
@@ -736,28 +819,38 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         status = new TextView(this);
         status.setTextColor(Theme.DIM);
         status.setTypeface(Theme.MONO);
-        status.setTextSize(12);
+        status.setTextSize(11.5f);
         status.setSingleLine(true);
         status.setEllipsize(TextUtils.TruncateAt.START); // the end of a path is the part that matters
         names.addView(status);
         bar.addView(names, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        // Sessions: a count in a small outlined box, shown once there are two or more.
-        tabCount = new TextView(this);
-        tabCount.setTypeface(Theme.MONO);
-        tabCount.setTextSize(12);
-        tabCount.setTextColor(Theme.INK);
-        tabCount.setGravity(Gravity.CENTER);
-        GradientDrawable outline = new GradientDrawable();
-        outline.setCornerRadius(dp(5));
-        outline.setStroke(dp(1), Theme.HAIRLINE_STRONG);
-        android.graphics.drawable.InsetDrawable boxed = new android.graphics.drawable.InsetDrawable(outline, dp(12), dp(14), dp(12), dp(14));
-        tabCount.setBackground(new RippleDrawable(ColorStateList.valueOf(Theme.PRESS), boxed, null));
-        tabCount.setOnClickListener(v -> showTabs());
-        tabCount.setVisibility(View.GONE);
-        bar.addView(tabCount, new LinearLayout.LayoutParams(dp(48), dp(48)));
-        View menu = iconButton(Icons.Kind.MENU, "Menu", this::showMenu);
-        bar.addView(menu, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        bar.addView(iconButton(Icons.Kind.PLUS, "New session", v -> newTab()), new LinearLayout.LayoutParams(dp(44), dp(44)));
+        bar.addView(iconButton(Icons.Kind.MORE, "More", this::showMenu), new LinearLayout.LayoutParams(dp(44), dp(44)));
         return bar;
+    }
+
+    /** The sessions as chips under the bar, once there are two or more: a tap shows one, a long press lists them. */
+    private View sessionStrip() {
+        android.widget.HorizontalScrollView scroll = new android.widget.HorizontalScrollView(this);
+        scroll.setHorizontalScrollBarEnabled(false);
+        chips = new LinearLayout(this);
+        chips.setGravity(Gravity.CENTER_VERTICAL);
+        chips.setPadding(dp(12), 0, dp(12), 0);
+        scroll.addView(chips, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        return scroll;
+    }
+
+    private LinearLayout chips;
+    private View chipRow, chipLine;
+
+    /** A session's chip: its number, then what runs in it (or its system, when that is not the shown one). */
+    private String chipLabel(int i, Tab t) {
+        String what;
+        if (t.running && !t.command.isEmpty()) what = t.command.trim().split("\\s+")[0];
+        else if (t.session != null && !t.session.running()) what = "ended";
+        else if (t.distro != distro) what = HomeView.shortName(t.distro).toLowerCase(java.util.Locale.ROOT);
+        else what = "bash";
+        return (i + 1) + " \u00b7 " + what;
     }
 
     /**
@@ -798,67 +891,101 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
      */
     void showMenu(View anchor) {
         int n = tabs.size();
-        Sheet m = new Sheet(this, null)
-                .anchor(anchor)
-                .section("Session")
-                .row("New session", "Another shell in " + distro.name, this::newTab);
-        if (n > 1) m.row("Sessions", n + " open", this::showTabs);
-        m.row("Restart shell", "Ends what runs in this session", this::restartShell)
-                .section("Linux")
-                .row("Distributions", distro.name + (sizeText(distro).isEmpty() ? "" : " \u00b7 " + sizeText(distro)), () -> showDistros(false))
-                .row("Desktop", "XFCE, full screen", this::openDesktop)
-                .row("Update packages", distro.update.split(" ")[0] + " update and upgrade", () -> runCommand(distro.update))
-                .row("Phone storage", storageAllowed() ? "~/storage \u00b7 allowed" : "Let Linux use your files", this::showStorage)
-                .section("App")
+        Sheet m = new Sheet(this, null).anchor(anchor);
+        if (homeShown()) {
+            // Home: what belongs to the app. A system's own actions are on its card, and a
+            // command typed from here would go to a terminal nobody sees.
+            if (n > 1) m.section("Sessions").row("Sessions", n + " open", this::showTabs);
+            m.section("App");
+            if (anyInstalled()) m.row("Phone storage", storageAllowed() ? "~/storage \u00b7 allowed" : "Let Linux use your files", this::showStorage);
+            m.row("Settings", null, this::showSettings)
+                    .row("Exit", "Ends every session", this::exitApp);
+            if (developerMode()) m.section("Developer").row("Hide developer options", null, () -> setDeveloperMode(false));
+            m.show();
+            return;
+        }
+        // This session's system is not there (still installing, failed, removed): only what
+        // works without it.
+        boolean here = installed(distro) && !installs.containsKey(distro.id);
+        boolean shell = here && session != null && session.running();
+        if (here) {
+            m.section("Session").row("New session", "Another shell in " + distro.name, this::newTab);
+            if (n > 1) m.row("Sessions", n + " open", this::showTabs);
+            m.row("Restart shell", "Ends what runs in this session", this::restartShell);
+        } else if (n > 1) {
+            m.section("Session").row("Sessions", n + " open", this::showTabs);
+        }
+        m.section("Linux")
+                .row("Distributions", here ? distro.name + (sizeText(distro).isEmpty() ? "" : " \u00b7 " + sizeText(distro)) : "Install or manage systems", () -> showDistros(false));
+        if (shell) {
+            m.row("Desktop", "XFCE, full screen", this::openDesktop)
+                    .row("Update packages", distro.update.split(" ")[0] + " update and upgrade", () -> runCommand(asAdmin(distro.update)));
+        }
+        if (here) m.row("Phone storage", storageAllowed() ? "~/storage \u00b7 allowed" : "Let Linux use your files", this::showStorage);
+        m.section("App")
                 .row("Settings", null, this::showSettings)
                 .row("Exit", "Ends every session", this::exitApp);
         if (developerMode()) {
             m.section("Developer");
-            for (String[] d : DEVELOPER) m.row(d[0], null, () -> runCommand(d[1]));
+            if (shell) for (String[] d : DEVELOPER) m.row(d[0], null, () -> runCommand(d[1]));
             m.row("Hide developer options", null, () -> setDeveloperMode(false));
         }
         m.show();
     }
 
+    private boolean anyInstalled() {
+        for (Distro d : Distro.ALL) if (installed(d)) return true;
+        return false;
+    }
+
     /**
-     * The keys a phone keyboard lacks, in two fixed rows (nothing scrolled out of sight), laid
-     * out as Termux users know them: the arrows as a cross, up above down.
+     * The keys a phone keyboard lacks, as keycaps in two fixed rows of seven (DESIGN.md,
+     * Terminal), nothing scrolled out of sight:
      *
-     *   Esc   /    -    Home  Up   End   PgUp
-     *   Tab  Ctrl  Alt  Left Down Right  PgDn
+     *   esc  tab  ctrl  alt   /    |    -
+     *   left down  up  right home end   ~
      *
-     * Movement keys repeat while held; every key ticks like the phone's keyboard; CTRL and ALT
-     * stay armed (filled) for the next key.
+     * Arrows repeat while held; every key ticks like the phone's keyboard; ctrl and alt stay
+     * armed (filled) for the next key.
      */
     private View extraKeys() {
         LinearLayout rows = new LinearLayout(this);
         rows.setOrientation(LinearLayout.VERTICAL);
-        rows.setBackgroundColor(Theme.SURFACE);
-        rows.setPadding(dp(4), dp(2), dp(4), dp(2));
+        rows.setBackgroundColor(Theme.RAISED);
+        rows.setPadding(dp(4), dp(4), dp(4), dp(8));
         LinearLayout top = keyRow(), bottom = keyRow();
-        top.addView(textKey("Esc", "Escape", () -> term.pressKey(KeyEvent.KEYCODE_ESCAPE), false));
+        top.addView(textKey("esc", "Escape", () -> term.pressKey(KeyEvent.KEYCODE_ESCAPE), false));
+        top.addView(textKey("tab", "Tab", () -> term.pressKey(KeyEvent.KEYCODE_TAB), false));
+        ctrlKey = textKey("ctrl", "Control", () -> { term.armCtrl(); onModifiersUsed(); }, false);
+        top.addView(ctrlKey);
+        altKey = textKey("alt", "Alt", () -> { term.armAlt(); onModifiersUsed(); }, false);
+        top.addView(altKey);
         top.addView(textKey("/", "Slash", () -> term.typeText("/"), false));
+        top.addView(textKey("|", "Pipe", () -> term.typeText("|"), false));
         top.addView(textKey("-", "Dash", () -> term.typeText("-"), false));
-        top.addView(textKey("Home", "Home", () -> term.pressKey(KeyEvent.KEYCODE_MOVE_HOME), false));
-        top.addView(drawnKey(Icons.Kind.UP, "Up", () -> term.pressKey(KeyEvent.KEYCODE_DPAD_UP)));
-        top.addView(textKey("End", "End", () -> term.pressKey(KeyEvent.KEYCODE_MOVE_END), false));
-        top.addView(textKey("PgUp", "Page up", () -> term.pressKey(KeyEvent.KEYCODE_PAGE_UP), true));
-        bottom.addView(textKey("Tab", "Tab", () -> term.pressKey(KeyEvent.KEYCODE_TAB), false));
-        ctrlKey = textKey("Ctrl", "Control", () -> { term.armCtrl(); onModifiersUsed(); }, false);
-        bottom.addView(ctrlKey);
-        altKey = textKey("Alt", "Alt", () -> { term.armAlt(); onModifiersUsed(); }, false);
-        bottom.addView(altKey);
         bottom.addView(drawnKey(Icons.Kind.LEFT, "Left", () -> term.pressKey(KeyEvent.KEYCODE_DPAD_LEFT)));
         bottom.addView(drawnKey(Icons.Kind.DOWN, "Down", () -> term.pressKey(KeyEvent.KEYCODE_DPAD_DOWN)));
+        bottom.addView(drawnKey(Icons.Kind.UP, "Up", () -> term.pressKey(KeyEvent.KEYCODE_DPAD_UP)));
         bottom.addView(drawnKey(Icons.Kind.RIGHT, "Right", () -> term.pressKey(KeyEvent.KEYCODE_DPAD_RIGHT)));
-        bottom.addView(textKey("PgDn", "Page down", () -> term.pressKey(KeyEvent.KEYCODE_PAGE_DOWN), true));
+        bottom.addView(textKey("home", "Home", () -> term.pressKey(KeyEvent.KEYCODE_MOVE_HOME), false));
+        bottom.addView(textKey("end", "End", () -> term.pressKey(KeyEvent.KEYCODE_MOVE_END), false));
+        bottom.addView(textKey("~", "Tilde", () -> term.typeText("~"), false));
         rows.addView(top, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(KEY_ROW_DP)));
         rows.addView(bottom, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(KEY_ROW_DP)));
         return rows;
     }
 
-    /** Each row 44dp: two rows of Android's 48dp would take a tenth of a phone's height. */
-    private static final int KEY_ROW_DP = 44;
+    /** A keycap: filled (the accent when armed), its edge inset so neighbours keep a gap. */
+    private Drawable keycap(boolean on) {
+        GradientDrawable fill = new GradientDrawable();
+        fill.setCornerRadius(dp(6));
+        fill.setColor(on ? Theme.ACCENT_FILL : Theme.KEY);
+        android.graphics.drawable.InsetDrawable inset = new android.graphics.drawable.InsetDrawable(fill, dp(2), dp(2), dp(2), dp(2));
+        return new RippleDrawable(ColorStateList.valueOf(Theme.PRESS), inset, null);
+    }
+
+    /** Each row 48dp: a 44dp keycap and its gap. */
+    private static final int KEY_ROW_DP = 48;
     private static final long REPEAT_DELAY_MS = 400, REPEAT_EVERY_MS = 50;
 
     private LinearLayout keyRow() {
@@ -928,11 +1055,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         key.setSelected(on);
         key.setTextColor(on ? Theme.ON_ACCENT : Theme.INK);
         key.setContentDescription(on ? name + ", on" : name);
-        GradientDrawable fill = new GradientDrawable();
-        fill.setCornerRadius(dp(6));
-        fill.setColor(on ? Theme.ACCENT_FILL : 0);
-        android.graphics.drawable.InsetDrawable inset = new android.graphics.drawable.InsetDrawable(fill, dp(3), dp(6), dp(3), dp(6));
-        key.setBackground(new RippleDrawable(ColorStateList.valueOf(Theme.PRESS), inset, new ColorDrawable(0xffffffff)));
+        key.setBackground(keycap(on));
     }
 
     private TextView textKey(String label, String description, Runnable action, boolean repeats) {
@@ -940,10 +1063,10 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         key.setText(label);
         key.setTextColor(Theme.INK);
         key.setTypeface(Theme.MONO); // keys as a terminal names them, in its own face
-        key.setTextSize(label.length() > 1 ? 13 : 17); // a lone "-" or "/" at text size is a speck
+        key.setTextSize(label.length() > 1 ? 12 : 15); // a lone "-" or "/" at text size is a speck
         key.setGravity(Gravity.CENTER);
         key.setSingleLine(true);
-        key.setBackground(ripple());
+        key.setBackground(keycap(false));
         wire(key, action, repeats);
         if (description != null) key.setContentDescription(description);
         key.setLayoutParams(keyCell());
@@ -952,7 +1075,9 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
 
     /** Arrow keys: drawn, and they repeat while held. */
     private View drawnKey(Icons.Kind kind, String description, Runnable action) {
-        View b = iconButton(kind, description, null);
+        ImageButton b = iconButton(kind, description, null);
+        b.setPadding(dp(14), dp(14), dp(14), dp(14));
+        b.setBackground(keycap(false));
         wire(b, action, true);
         b.setLayoutParams(keyCell());
         return b;
@@ -960,9 +1085,9 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
 
     private ImageButton iconButton(Icons.Kind kind, String description, View.OnClickListener l) {
         ImageButton b = new ImageButton(this);
-        b.setImageDrawable(new Icons(kind, Theme.INK, dp(1) * 1.5f));
+        b.setImageDrawable(new Icons(kind, Theme.OUTPUT, dp(2)));
         b.setScaleType(android.widget.ImageView.ScaleType.CENTER_INSIDE);
-        int pad = dp(13);
+        int pad = dp(12);
         b.setPadding(pad, pad, pad, pad);
         b.setBackground(ripple());
         b.setContentDescription(description);
@@ -1020,18 +1145,10 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
 
     /** The code strip (command state) followed by the directory, ~ for /root. */
     private void showStatus() {
-        String dir = cwd.equals("/root") ? "~" : cwd.startsWith("/root/") ? "~" + cwd.substring(5) : cwd;
+        String dir = tilde(cwd, distro);
         // Which distribution, then where in it: with several installed, never in doubt.
         title.setText(HomeView.shortName(distro));
-        if (!distro.id.equals(logoShown)) {
-            logoSlot.removeAllViews();
-            logoSlot.addView(Brand.tile(this, distro.id, 28, 18), new FrameLayout.LayoutParams(dp(28), dp(28)));
-            logoShown = distro.id;
-        }
-        SpannableString s = new SpannableString("   " + (dir.isEmpty() ? "~" : dir));
-        if (strip.blockPx() == 1) strip.setBlockPx(dp(5));
-        s.setSpan(strip, 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        status.setText(s);
+        status.setText(dir.isEmpty() ? "~" : dir);
     }
 
     private void setStatus(String s) {
@@ -1056,10 +1173,15 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
 
     /** Lampara's own messages in the terminal: a blue block, then the text. */
     void system(String text) {
+        runOnUiThread(() -> system(session, text));
+    }
+
+    /** A message in one session's terminal: work that belongs to it (an install) reports there. */
+    private void system(TerminalSession s, String text) {
         // The lamp's amber marks Lampara's own lines (Theme.CODE_SYSTEM).
         int c = Theme.CODE_SYSTEM;
         String lamp = "\033[38;2;" + android.graphics.Color.red(c) + ";" + android.graphics.Color.green(c) + ";" + android.graphics.Color.blue(c) + "m■\033[0m";
-        runOnUiThread(() -> session.print(lamp + " \033[1mLampara\033[0m  " + text + "\n"));
+        runOnUiThread(() -> s.print(lamp + " \033[1mLampara\033[0m  " + text + "\n"));
     }
 
     /** Plain text from the app (install progress) in the terminal. */
@@ -1067,11 +1189,24 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         runOnUiThread(() -> session.print(text));
     }
 
+    private void append(TerminalSession s, String text) {
+        runOnUiThread(() -> s.print(text));
+    }
+
     /** Types a command line into the shell, as if typed. */
-    private void runCommand(String line) {
-        if (session == null || !session.running()) return;
+    private boolean runCommand(String line) {
+        if (session == null || !session.running()) {
+            toast("The shell is not running: open the menu and choose Restart shell");
+            return false;
+        }
+        if (commandRunning) {
+            // Typed now, it would go to the running program (an editor, a prompt), not the shell.
+            toast("A command is running here. Wait for it, or open a new session.");
+            return false;
+        }
         term.follow();
         session.write(line + "\r");
+        return true;
     }
 
     private void pasteClipboard() {
@@ -1119,27 +1254,191 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
     // ------------------------------------------------------------------ shell
 
     private void startShell() {
+        startShellIn(session, distro);
+    }
+
+    /** A system's user (/etc/lampara/user, made by user-setup.sh) and what /etc/passwd says of them. */
+    static final class User {
+        static final User ROOT = new User("root", 0, 0, "/root", "/bin/bash", "0");
+        final String name, home, shell;
+        final int uid, gid;
+        /** The user's groups for the runtime's --ids: the primary one, then those /etc/group lists them in. */
+        final String groups;
+
+        User(String name, int uid, int gid, String home, String shell, String groups) {
+            this.name = name;
+            this.uid = uid;
+            this.gid = gid;
+            this.home = home;
+            this.shell = shell;
+            this.groups = groups;
+        }
+    }
+
+    /** "1000,27,999": the primary group, then every group /etc/group lists `name` in (sudo, docker, ...). */
+    static String groupsOf(File root, String name, int gid) {
+        StringBuilder out = new StringBuilder().append(gid);
         try {
-            File root = rootfs();
+            for (String line : Files.readAllLines(new File(root, "etc/group").toPath(), StandardCharsets.UTF_8)) {
+                String[] f = line.split(":", -1);
+                if (f.length < 4 || f[2].isEmpty() || f[2].equals(String.valueOf(gid))) continue;
+                for (String member : f[3].split(",")) {
+                    if (member.trim().equals(name)) {
+                        out.append(',').append(f[2]);
+                        break;
+                    }
+                }
+            }
+        } catch (IOException | RuntimeException ignored) {
+            // the primary group alone
+        }
+        return out.toString();
+    }
+
+    /** The user a system's terminals start as; null before its first-user setup has run. */
+    static User userOf(File root) {
+        try {
+            File conf = new File(root, "etc/lampara/user");
+            if (!conf.isFile()) return null;
+            String name = new String(Files.readAllBytes(conf.toPath()), StandardCharsets.UTF_8).trim();
+            if (name.isEmpty() || name.equals("root")) return User.ROOT;
+            for (String line : Files.readAllLines(new File(root, "etc/passwd").toPath(), StandardCharsets.UTF_8)) {
+                String[] f = line.split(":", -1);
+                if (f.length >= 7 && f[0].equals(name)) {
+                    int gid = Integer.parseInt(f[3]);
+                    return new User(name, Integer.parseInt(f[2]), gid, f[5].isEmpty() ? "/" : f[5], f[6].isEmpty() ? "/bin/sh" : f[6], groupsOf(root, name, gid));
+                }
+            }
+            return null; // the user was removed: asked again
+        } catch (IOException | RuntimeException e) {
+            return null;
+        }
+    }
+
+    /** Whether `d`'s terminals run as root (no user made, or root kept). */
+    private boolean runsAsRoot(Distro d) {
+        User u = userOf(rootfs(d));
+        return u == null || u.uid == 0;
+    }
+
+    /** A command for the menu that needs root: through sudo when the terminal is a user's. */
+    private String asAdmin(String line) {
+        if (runsAsRoot(distro)) return line;
+        return "sudo sh -c '" + line.replace("'", "'\\''") + "'";
+    }
+
+    private static Tab tabOf(TerminalSession s) {
+        for (Tab t : tabs) if (t.session == s) return t;
+        return null;
+    }
+
+    /** Each system's home, for showing paths with ~. */
+    private static final java.util.Map<String, String> homes = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** A path as the shell shows it: ~ for the home of the shown system's user. */
+    private String tilde(String path, Distro d) {
+        String home = homes.getOrDefault(d.id, "/root");
+        if (path.isEmpty() || path.equals(home)) return "~";
+        return path.startsWith(home + "/") ? "~" + path.substring(home.length()) : path;
+    }
+
+    /** The first-user setup ended: the terminal starts again, as the user it made (or as root). */
+    private void afterUserSetup(Tab tab, int code) {
+        if (!tabs.contains(tab)) return;
+        tab.skipSetup = true; // once: a setup that could not finish asks again next time, not now
+        // The setup's screen stays in view above the new shell (its last hints included).
+        String before = tab.session == null ? "" : tab.session.emulator.screenText().replaceAll("\\s+$", "");
+        TerminalSession s = sessionFor(tab);
+        if (!before.isEmpty()) s.print(before + "\n");
+        tab.cwd = "";
+        tab.running = false;
+        if (tab == current) {
+            session = s;
+            cwd = "";
+            commandRunning = false;
+            term.attach(s, this);
+        }
+        User u = userOf(rootfs(tab.distro));
+        if (code == 0 && u != null && u.uid != 0) {
+            system(s, "Signed in as " + u.name + ". Administrator commands: sudo, with " + u.name + "'s password.");
+        } else if (code == 0) {
+            system(s, "Using root. sudo works as well.");
+        }
+        startShellIn(s, tab.distro);
+        if (tab == current) showStatus();
+        showTabCount();
+        refreshHome();
+    }
+
+    /** Starts `d`'s shell in `s`, which need not be the session shown. */
+    private void startShellIn(TerminalSession s, Distro d) {
+        if (s.running()) return; // never a second shell on one terminal
+        try {
+            File root = rootfs(d);
             installTools(root);
             layout(root);
             ensureHostname(root);
             String loader = loader().getAbsolutePath();
             boolean bash = new File(root, "usr/bin/bash").exists() || new File(root, "bin/bash").exists();
             if (!bash && !new File(root, "bin/sh").exists() && !new File(root, "usr/bin/sh").exists()) {
-                system(distro.name + " is not completely installed. Open the menu, choose Distributions, and install it again.");
+                system(s, d.name + " is not completely installed. Open the menu, choose Distributions, and install it again.");
                 return;
             }
-            String[] argv = bash
-                    ? new String[] {loader, "--root", root.getAbsolutePath(), "/bin/bash", "--rcfile", "/.lampara/bashrc", "-i"}
-                    : new String[] {loader, "--root", root.getAbsolutePath(), "/bin/sh", "-l"};
-            String[] env = linuxEnv(root);
-            session.start(loader, argv, env, new File(root, "root").getAbsolutePath());
+            Tab tab = tabOf(s);
+            User user = userOf(root);
+            String[] argv;
+            String[] env;
+            String cwd;
+            boolean ownersMissing = user != null && user.uid != 0 && !new File(root, ".lampara/owners").exists();
+            if (ownersMissing && tab != null && !tab.skipSetup) {
+                // Once, before a user's terminal on a system from before recorded owners (the
+                // runtime, ADR-0013): their home is recorded as theirs and recording starts.
+                // Without it, the first chown (any package install) turned on recording and
+                // every file in the home showed as root's (git: "dubious ownership").
+                tab.settingUp = true;
+                // With it, what newer setups give the user (user-setup.sh): a `sudo` group
+                // everywhere, the user in it, and its rule.
+                String n = user.name;
+                argv = new String[] {loader, "--root", root.getAbsolutePath(), "/bin/sh", "-c",
+                        "echo 'Recording file owners (once)...'; chown -R " + user.uid + ":" + user.gid + " '"
+                                + user.home.replace("'", "'\\''") + "' 2>/dev/null; : > /.lampara/owners;"
+                                + " grep -q '^sudo:' /etc/group || groupadd -r sudo 2>/dev/null || addgroup -S sudo 2>/dev/null;"
+                                + " usermod -aG sudo " + n + " 2>/dev/null || addgroup " + n + " sudo 2>/dev/null;"
+                                + " if [ -f /etc/sudoers.d/lampara-user ] && ! grep -Eq '^%sudo[[:space:]]' /etc/sudoers /etc/sudoers.d/lampara-user 2>/dev/null;"
+                                + " then chmod 0640 /etc/sudoers.d/lampara-user; printf '%%sudo ALL=(ALL:ALL) ALL\\n' >> /etc/sudoers.d/lampara-user;"
+                                + " chmod 0440 /etc/sudoers.d/lampara-user; fi; true"};
+                env = linuxEnv(root);
+                cwd = new File(root, "root").getAbsolutePath();
+            } else if (user == null && bash && tab != null && !tab.skipSetup) {
+                // The first time: create the system's user (and install sudo) in this terminal,
+                // as a desktop installer does; the shell then starts again as that user.
+                tab.settingUp = true;
+                argv = new String[] {loader, "--root", root.getAbsolutePath(), "/bin/sh", "/.lampara/user-setup.sh", d.name};
+                env = linuxEnv(root);
+                cwd = new File(root, "root").getAbsolutePath();
+            } else {
+                if (user == null) user = User.ROOT;
+                java.util.List<String> a = new java.util.ArrayList<>(java.util.Arrays.asList(loader, "--root", root.getAbsolutePath()));
+                if (user.uid != 0) {
+                    // The user's identity, from the shell's start (the runtime's ids, ADR-0013).
+                    String u = String.valueOf(user.uid), g = String.valueOf(user.gid);
+                    // With the user's groups (sudo, docker): `id` and tools that check them see them.
+                    a.addAll(java.util.Arrays.asList("--ids", u + ":" + u + ":" + u + ":" + g + ":" + g + ":" + g + ":" + user.groups));
+                }
+                a.addAll(bash ? java.util.Arrays.asList("/bin/bash", "--rcfile", "/.lampara/bashrc", "-i") : java.util.Arrays.asList("/bin/sh", "-l"));
+                argv = a.toArray(new String[0]);
+                env = linuxEnv(root, user);
+                File home = new File(root, user.home.replaceFirst("^/+", ""));
+                cwd = (home.isDirectory() ? home : new File(root, "root")).getAbsolutePath();
+            }
+            if (tab != null) tab.skipSetup = false;
+            homes.put(d.id, (user == null ? User.ROOT : user).home);
+            s.start(loader, argv, env, cwd);
             keepRunning(true);
-            bootServices(root, loader, env);
-            showStatus();
+            bootServices(root, loader, linuxEnv(root)); // services run as root, with root's environment
+            if (s == session) showStatus();
         } catch (Throwable e) { // UnsatisfiedLinkError too: the terminal library is missing
-            system("Cannot start the terminal: " + e);
+            system(s, "Cannot start the terminal: " + e);
         }
     }
 
@@ -1162,6 +1461,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         if (!new File(root, "etc/lampara/enabled").isFile() && !new File(root, "usr/bin/docker").exists()) return;
         synchronized (booted) {
             if (!booted.add(root.getAbsolutePath())) return;
+            if (hasDocker(root)) dockerStarted.add(root.getAbsolutePath()); // the boot starts it
         }
         new Thread(() -> {
             try {
@@ -1181,6 +1481,48 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
                 // a service that does not start says so in its journal
             }
         }, "boot-services").start();
+    }
+
+    private static boolean hasDocker(File root) {
+        return new File(root, "usr/bin/docker").exists() || new File(root, "bin/docker").exists();
+    }
+
+    /** Systems whose Docker engine was started in this process (at boot, or once installed). */
+    private static final java.util.Set<String> dockerStarted = new java.util.HashSet<>();
+
+    /**
+     * Docker installed during a session (sudo apt install docker.io): its engine starts once
+     * the command that installed it ends, as Docker's packages start theirs on other systems.
+     * Without this, `docker` said "failed to connect to the docker API at
+     * unix:///var/run/docker.sock" until the app was reopened: the engine only started with a
+     * system's first terminal. `systemctl disable docker` keeps it off (lampara-svc's is-enabled).
+     */
+    private void startDockerIfNew(Distro d) {
+        File root = rootfs(d);
+        if (!hasDocker(root)) return;
+        synchronized (booted) {
+            if (!dockerStarted.add(root.getAbsolutePath())) return;
+        }
+        String[] env = linuxEnv(root);
+        String loader = loader().getAbsolutePath();
+        new Thread(() -> {
+            try {
+                ProcessBuilder pb = new ProcessBuilder(loader, "--root", root.getAbsolutePath(), "/bin/sh", "-c",
+                        "/.lampara/lampara-svc is-enabled docker >/dev/null 2>&1 && exec /.lampara/lampara-svc start docker")
+                        .directory(root)
+                        .redirectErrorStream(true)
+                        .redirectOutput(ProcessBuilder.Redirect.appendTo(bootLog(root)));
+                java.util.Map<String, String> e = pb.environment();
+                e.clear();
+                for (String kv : env) {
+                    int eq = kv.indexOf('=');
+                    e.put(kv.substring(0, eq), kv.substring(eq + 1));
+                }
+                pb.start().waitFor();
+            } catch (Exception ignored) {
+                // the engine's own log says why it did not start
+            }
+        }, "docker-start").start();
     }
 
     /**
@@ -1208,6 +1550,24 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
     }
 
     private String[] linuxEnv(File root) {
+        return linuxEnv(root, User.ROOT);
+    }
+
+    /** The environment for `user`'s programs: their home, names and ~/.local/bin. */
+    private String[] linuxEnv(File root, User user) {
+        String[] env = rootEnv(root);
+        if (user.uid == 0) return env;
+        for (int i = 0; i < env.length; i++) {
+            if (env[i].startsWith("PATH=")) env[i] = env[i].replace("/root/.local/bin", user.home + "/.local/bin");
+            else if (env[i].startsWith("HOME=")) env[i] = "HOME=" + user.home;
+            else if (env[i].startsWith("USER=")) env[i] = "USER=" + user.name;
+            else if (env[i].startsWith("LOGNAME=")) env[i] = "LOGNAME=" + user.name;
+            else if (env[i].startsWith("SHELL=")) env[i] = "SHELL=" + user.shell;
+        }
+        return env;
+    }
+
+    private String[] rootEnv(File root) {
         return new String[] {
                 // Nothing of Android's environment leaks into Linux. ~/.local/bin first, as
                 // Ubuntu's ~/.profile does: user installers (pipx, uv, Claude Code) put
@@ -1236,6 +1596,9 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
                 // (lampara-docker, ADR-0023): BuildKit needs mounts and namespaces, which
                 // Android refuses; buildx would start a BuildKit container that cannot run.
                 "DOCKER_BUILDKIT=0",
+                // /sys/fs/cgroup: the cgroup view Lampara's Docker engine keeps (its memory
+                // controller; empty until the engine runs). Android gives apps no cgroups.
+                "LAMPARA_CGROUP=/run/lampara-cgroup",
             };
     }
 
@@ -1295,13 +1658,77 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
 
     // ------------------------------------------------------------------ install
 
+    /** Installs in progress, by distribution id, with the session each reports in. */
+    private static final java.util.Map<String, Tab> installs = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /**
+     * Installs `d` in a session of its own, so a shell already running carries on; only an
+     * ended one (or none, on first launch) is reused. Asked again while it installs, shows that
+     * session instead of starting a second install into the same folder.
+     */
+    void startInstall(Distro d) {
+        hideHome();
+        Tab busy = installs.get(d.id);
+        if (busy != null && tabs.contains(busy)) {
+            showTab(busy);
+            return;
+        }
+        if (installed(d)) {
+            openIn(d);
+            return;
+        }
+        if (!reusable()) {
+            saveCurrent();
+            Tab tab = new Tab();
+            tabs.add(tab);
+            current = tab;
+            session = sessionFor(tab);
+        } else {
+            TerminalSession old = session;
+            session = newSession();
+            if (old != null) old.close(); // ended already; after the swap its exit is not reported
+        }
+        Tab tab = current;
+        tab.distro = d;
+        distro = d;
+        cwd = "";
+        commandRunning = false;
+        strip.state = CodeStrip.State.SYSTEM;
+        status.removeCallbacks(pulse);
+        term.attach(session, this);
+        showTabCount();
+        showStatus();
+        installs.put(d.id, tab);
+        TerminalSession out = session;
+        new Thread(() -> install(d, tab, out), "install").start();
+    }
+
+    /** An install ended: its session gets the new system's shell, wherever the user is now. */
+    private void installEnded(Distro d, Tab tab, TerminalSession out, boolean ok) {
+        runOnUiThread(() -> {
+            installs.remove(d.id);
+            UbuntuActivity a = owner != null ? owner : this;
+            if (ok) {
+                a.getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(DISTRO_KEY, d.id).apply();
+                if (tabs.contains(tab) && tab.session == out) {
+                    tab.distro = d;
+                    if (tab == current) a.distro = d;
+                    a.startShellIn(out, d);
+                }
+            } else if (tab == current) {
+                a.setStatus("Install failed");
+            }
+            a.refreshHome();
+        });
+    }
+
     /**
      * Downloads, verifies, unpacks and sets up `d`, then switches to it. The image is checked
      * before anything is unpacked: against the SHA-256 its project lists over HTTPS, or its
      * OpenPGP signature by a project key built into the app. Manjaro ARM publishes neither: its
      * image is trusted as its GitHub release serves it over HTTPS, and the log says so.
      */
-    private void install(Distro d) {
+    private void install(Distro d, Tab tab, TerminalSession out) {
         String arch = Distro.deviceArch(Build.SUPPORTED_ABIS[0]);
         File root = rootfs(d);
         // Built beside the installed one and swapped in only when complete: a failed install
@@ -1309,25 +1736,25 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         File stage = new File(root.getParentFile(), root.getName() + ".installing");
         File archive = new File(getCacheDir(), d.id + "-rootfs.tar");
         try {
-            system("Installing " + d.name + " (" + arch + ")");
+            system(out, "Installing " + d.name + " (" + arch + ")");
             setStatus("Finding the latest image…");
             Distro.Image image = d.resolver.resolve(arch, fetcher);
-            append("Image: " + image.name + "\n");
+            append(out, "Image: " + image.name + "\n");
             java.security.Signature signed = null;
             if (image.signature != null) {
                 signed = image.signature.start(d.signer);
-                append("Signed by: " + d.signer.fingerprint + "\n");
+                append(out, "Signed by: " + d.signer.fingerprint + "\n");
             } else if (image.sha256 != null) {
-                append("SHA-256 (published): " + image.sha256 + "\n");
+                append(out, "SHA-256 (published): " + image.sha256 + "\n");
             } else {
-                append("No checksum published: trusted as served over HTTPS by " + new URL(image.url).getHost() + "\n");
+                append(out, "No checksum published: trusted as served over HTTPS by " + new URL(image.url).getHost() + "\n");
             }
             String got = download(image.url, archive, signed);
             if (signed != null ? !image.signature.finish(signed, d.signer) : image.sha256 != null && !got.equals(image.sha256)) {
                 archive.delete();
                 throw new IOException(signed != null ? "the signature does not match: not the genuine image" : "checksum mismatch: got " + got);
             }
-            if (signed != null || image.sha256 != null) append(signed != null ? "Signature verified.\n" : "Checksum verified.\n");
+            if (signed != null || image.sha256 != null) append(out, signed != null ? "Signature verified.\n" : "Checksum verified.\n");
             progress(-1f); // unpacking and setup: length unknown
 
             setStatus("Unpacking…");
@@ -1344,15 +1771,15 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
             // gzip is inflated by the app (TarStream); xz by busybox, which the app cannot.
             String tarOut = untar(stage, new java.io.FileInputStream(archive), archive.length(),
                     image.name.endsWith(".xz") ? "J" : null, "Unpacking");
-            if (!tarOut.isEmpty()) append(tarOut);
-            append("Unpacked in " + (System.nanoTime() - t0) / 1_000_000 + " ms.\n");
+            if (!tarOut.isEmpty()) append(out, tarOut);
+            append(out, "Unpacked in " + (System.nanoTime() - t0) / 1_000_000 + " ms.\n");
             archive.delete();
             if (d.wrapper != null) liftWrapper(stage, d.wrapper.replace("{arch}", arch));
 
             setup(d, stage);
             if (d.firstRun != null) {
                 setStatus("Setting up " + d.name + "…");
-                int rc = runInside(stage, d.firstRun);
+                int rc = runInside(stage, d.firstRun, out);
                 if (rc != 0) throw new IOException("setup exited with " + rc);
             }
             write(new File(stage, MARKER), image.name + "\n");
@@ -1370,11 +1797,8 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
             }, "remove-old").start();
             getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(DISTRO_KEY, d.id).apply();
             progress(Float.NaN);
-            system(d.name + " is installed. Type a command below, or open the menu for shortcuts.");
-            runOnUiThread(() -> {
-                distro = d;
-                startShell();
-            });
+            system(out, d.name + " is installed. Type a command below, or open the menu for shortcuts.");
+            installEnded(d, tab, out, true);
         } catch (Throwable e) {
             archive.delete();
             try {
@@ -1383,9 +1807,9 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
                 // cleared by the next install
             }
             progress(Float.NaN);
-            system("Install failed. Open the menu and choose Distributions to try again.");
-            append(e + "\n");
-            setStatus("Install failed");
+            system(out, "Install failed. Go back to Home and tap " + d.name + " to try again.");
+            append(out, e + "\n");
+            installEnded(d, tab, out, false);
         }
     }
 
@@ -1542,7 +1966,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
     }
 
     /** Runs a shell command inside `root` as its root user, its output in the terminal. */
-    private int runInside(File root, String command) throws Exception {
+    private int runInside(File root, String command, TerminalSession out) throws Exception {
         ProcessBuilder pb = new ProcessBuilder(loader().getAbsolutePath(), "--root", root.getAbsolutePath(), "/bin/sh", "-c", command)
                 .directory(new File(root, "root").isDirectory() ? new File(root, "root") : root)
                 .redirectErrorStream(true);
@@ -1558,8 +1982,8 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         int n;
         try (InputStream in = p.getInputStream()) {
             while ((n = in.read(buf)) > 0) {
-                String out = new String(buf, 0, n, StandardCharsets.UTF_8);
-                if (!out.startsWith("lampara: platform")) append(out);
+                String text = new String(buf, 0, n, StandardCharsets.UTF_8);
+                if (!text.startsWith("lampara: platform")) append(out, text);
             }
         }
         return p.waitFor();
@@ -1631,14 +2055,34 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
     /** Whether the display server's library was loaded (Display used) in this process. */
     private static boolean displayLoaded;
 
+    /** The system whose desktop runs (one at a time), for the question before replacing it. */
+    private static Distro desktopOf;
+
     void openDesktop() {
         File root = rootfs();
+        Distro d = distro;
         boolean ready = new File(root, "usr/bin/Xwayland").exists() && new File(root, "usr/bin/startxfce4").exists();
         if (!ready) {
-            system("Installing the desktop (XFCE). When it finishes, choose Desktop in the menu again.");
-            runCommand("sh /.lampara/desktop.sh install");
+            if (runCommand(asAdmin("sh /.lampara/desktop.sh install"))) {
+                system("Installing the desktop (XFCE). When it finishes, choose Desktop in the menu again.");
+            }
             return;
         }
+        if (displayLoaded && Display.running() && !Display.serving(root)) {
+            // One desktop at a time: opening this one closes the other and its windows.
+            String other = desktopOf != null ? desktopOf.name + "'s" : "The other";
+            new Sheet(this, "Close " + (desktopOf != null ? desktopOf.name + "'s" : "the other") + " desktop?")
+                    .text(other + " desktop is open. One desktop runs at a time: its open windows close, and unsaved work in them is lost.")
+                    .danger("Close it and open " + d.name + "'s", null, () -> startDesktop(root, d))
+                    .row("Keep it", null, null)
+                    .show();
+            return;
+        }
+        startDesktop(root, d);
+    }
+
+    private void startDesktop(File root, Distro d) {
+        desktopOf = d;
         new Thread(() -> {
             try {
                 installTools(root);
@@ -1720,7 +2164,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
     /** Explains, then opens Android's switch for this app; ~/storage is made on return. */
     private void showStorage() {
         if (storageAllowed()) {
-            storageLinks(rootfs());
+            linkStorageEverywhere();
             new Sheet(this, "Phone storage")
                     .text("Linux can use the phone's files, in ~/storage:")
                     .row("~/storage/shared", "The whole storage (also /sdcard)", null)
@@ -1751,9 +2195,18 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
     @Override
     protected void onResume() {
         super.onResume();
-        if (storageAllowed()) {
+        if (storageAllowed()) linkStorageEverywhere();
+        refreshHome(); // sessions may have ended, or a system been added, while away
+    }
+
+    /** ~/storage in every installed system: allowing it is the app's switch, not one system's. */
+    private void linkStorageEverywhere() {
+        for (Distro d : Distro.ALL) {
+            if (!installed(d)) continue;
             try {
-                storageLinks(rootfs());
+                storageLinks(rootfs(d));
+                User u = userOf(rootfs(d));
+                if (u != null && u.uid != 0) storageLinks(rootfs(d), u.home);
             } catch (RuntimeException ignored) {
                 // links are a convenience; /sdcard works without them
             }
@@ -1766,8 +2219,14 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
      * phone's own (ADR-0020); made once, kept if the user changed them.
      */
     static void storageLinks(File root) {
-        File dir = new File(root, "root/storage");
-        if (!new File(root, "root").isDirectory()) return;
+        storageLinks(root, "/root");
+    }
+
+    /** ~/storage in the home at `home` (a path inside the system). */
+    static void storageLinks(File root, String home) {
+        File homeDir = new File(root, home.replaceFirst("^/+", ""));
+        File dir = new File(homeDir, "storage");
+        if (!homeDir.isDirectory()) return;
         if (!dir.isDirectory() && !dir.mkdirs()) return;
         String base = "/storage/emulated/0";
         String[][] links = {
@@ -1816,7 +2275,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
             if (installed(d)) continue;
             if (!anyMore) sheet.section(anyInstalled ? "Install" : "Available");
             anyMore = true;
-            sheet.row(d.name, d.about + "  \u00b7  " + d.size + " download", () -> chooseDistro(d));
+            sheet.row(d.name, installs.containsKey(d.id) ? "Installing\u2026 tap to see its progress" : d.about + "  \u00b7  " + d.size + " download", () -> chooseDistro(d));
         }
         if (!firstRun) sheet.section("Backup").row("Restore from a backup", "A .tar.gz made by Back up", this::pickBackup);
         sheet.show();
@@ -1825,17 +2284,22 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
     /** An installed distribution's actions: switch, back up, remove (behind a confirmation). */
     private void chooseDistro(Distro d) {
         if (!installed(d)) {
-            TerminalSession old = session;
-            session = newSession();
-            if (old != null) old.close(); // after the swap: its exit is then not reported
-            term.attach(session, this);
-            new Thread(() -> install(d), "install").start();
+            startInstall(d); // in its own session: a running shell is never closed for it
             return;
         }
         Sheet sheet = new Sheet(this, d.name + (sizeText(d).isEmpty() ? "" : "  \u00b7  " + sizeText(d)));
-        if (d != distro) sheet.row("Switch to " + d.name, "This session continues in it", () -> switchTo(d));
+        // From Home its card opens it; from a terminal, it opens beside this one, which keeps running.
+        if (!homeShown() && d != distro) {
+            sheet.row("Open " + d.name, runningIn(d) > 0 ? "Its open session" : "In a new session; this one keeps running", () -> openIn(d));
+        }
         sheet.row("Back up to Downloads", "Download/Lampara, as .tar.gz", () -> new Thread(() -> backup(d), "backup").start());
-        if (d != distro) sheet.danger("Remove " + d.name, "Deletes it and every file in it", () -> confirmRemove(d));
+        int open = runningIn(d);
+        if (open == 0) {
+            sheet.danger("Remove " + d.name, "Deletes it and every file in it", () -> confirmRemove(d));
+        } else {
+            // Deleting a system under its running shells would break them mid-command.
+            sheet.text("To remove " + d.name + ", first end its " + (open == 1 ? "session" : open + " sessions") + ": type exit in each.");
+        }
         sheet.show();
     }
 
@@ -1909,6 +2373,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         android.net.Uri uri = null;
         try {
             system("Backing up " + d.name + " to Download/Lampara/" + name);
+            toast("Backing up " + d.name + "\u2026"); // seen on Home too, where the terminal is hidden
             progress(-1f);
             write(new File(root, BACKUP_MARK), d.id + "\n");
             installTools(root);
@@ -1970,9 +2435,11 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
             v.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0);
             getContentResolver().update(uri, v, null, null);
             system(d.name + " backed up: Download/Lampara/" + name + " (" + bytes(written[0]) + ")");
+            toast(d.name + " backed up to Download/Lampara");
         } catch (Exception e) {
             if (uri != null) getContentResolver().delete(uri, null, null);
             system("Backup failed: " + e.getMessage());
+            toast("Backup failed: " + e.getMessage());
         } finally {
             new File(root, BACKUP_MARK).delete();
             progress(Float.NaN);
@@ -1993,6 +2460,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         super.onActivityResult(request, result, data);
         if (request == PICK_BACKUP && result == RESULT_OK && data != null && data.getData() != null) {
             android.net.Uri uri = data.getData();
+            hideHome(); // the restore's progress shows in the terminal
             new Thread(() -> restore(uri), "restore").start();
         }
     }
@@ -2032,6 +2500,11 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
             chmod(tmp, 0755); // the archive holds the tree's contents, not its top folder's mode
             progress(Float.NaN);
             runOnUiThread(() -> {
+                if (installs.containsKey(d.id)) {
+                    discardRestore(tmp);
+                    system("Restore stopped: " + d.name + " is being installed. Try again when it finishes.");
+                    return;
+                }
                 if (!installed(d)) {
                     finishRestore(d, tmp);
                     return;
@@ -2044,8 +2517,10 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
                     }
                 }).start();
                 boolean[] chose = {false};
+                int open = runningIn(d);
                 new Sheet(this, "Replace " + d.name + "?")
-                        .text("The installed " + d.name + " and everything in it is replaced by the backup.")
+                        .text("The installed " + d.name + " and everything in it is replaced by the backup."
+                                + (open == 0 ? "" : open == 1 ? " Its open session is closed." : " Its " + open + " open sessions are closed."))
                         .danger("Replace with the backup", null, () -> {
                             chose[0] = true;
                             finishRestore(d, tmp);
@@ -2069,10 +2544,27 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         }
     }
 
-    /** Puts a restored tree in place (one rename) and switches to it. */
+    private void discardRestore(File tmp) {
+        new Thread(() -> {
+            try {
+                deleteTree(tmp.toPath());
+            } catch (IOException ignored) {
+                // left for the next restore to clear
+            }
+        }).start();
+    }
+
+    /**
+     * Puts a restored tree in place (one rename) and opens it. Shells running in the system it
+     * replaces are ended first (the user agreed to that); other systems' shells carry on.
+     */
     private void finishRestore(Distro d, File tmp) {
         try {
             File target = rootfs(d);
+            if (displayLoaded && Display.serving(target)) Display.close();
+            for (Tab t : new java.util.ArrayList<>(tabs)) {
+                if (t != current && t.distro == d && t.session.running()) t.session.close();
+            }
             if (d == distro) {
                 TerminalSession old = session;
                 session = newSession();
@@ -2095,7 +2587,9 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
             layout(target);
             progress(Float.NaN);
             system(d.name + " restored from the backup.");
-            switchTo(d);
+            if (d == distro) startShell();
+            else openIn(d); // beside the shown session, which keeps running
+            refreshHome();
         } catch (IOException e) {
             system("Restore failed: " + e.getMessage());
         }
@@ -2116,17 +2610,27 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
     private void confirmRemove(Distro d) {
         new Sheet(this, "Remove " + d.name + "?")
                 .text("Everything inside it is deleted: installed programs, and the files in its home folders. This cannot be undone.")
-                .danger("Remove " + d.name, null, () -> new Thread(() -> {
-                    try {
-                        // Deleting a removed distribution's marker first: a half-deleted one is
-                        // never offered as installed.
-                        Files.deleteIfExists(new File(rootfs(d), MARKER).toPath());
-                        deleteTree(rootfs(d).toPath());
-                        system(d.name + " was removed.");
-                    } catch (IOException e) {
-                        system("Could not remove " + d.name + ": " + e.getMessage());
+                .danger("Remove " + d.name, null, () -> {
+                    if (runningIn(d) > 0) { // a session opened since the question
+                        toast("End " + d.name + "'s sessions first");
+                        return;
                     }
-                }, "remove").start())
+                    if (displayLoaded && Display.serving(rootfs(d))) Display.close(); // its desktop goes with it
+                    new Thread(() -> {
+                        try {
+                            // Deleting a removed distribution's marker first: a half-deleted one is
+                            // never offered as installed.
+                            Files.deleteIfExists(new File(rootfs(d), MARKER).toPath());
+                            deleteTree(rootfs(d).toPath());
+                            sizes.remove(d.id);
+                            getSharedPreferences(PREFS, MODE_PRIVATE).edit().remove("size_" + d.id).apply();
+                            toast(d.name + " was removed");
+                        } catch (IOException e) {
+                            toast("Could not remove " + d.name + ": " + e.getMessage());
+                        }
+                        refreshHome();
+                    }, "remove").start();
+                })
                 .row("Keep it", null, null)
                 .show();
     }
@@ -2227,6 +2731,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         copyAsset("diagnose.sh", new File(tools, "diagnose.sh"));
         copyAsset("desktop.sh", new File(tools, "desktop.sh"));
         copyAsset("bashrc", new File(tools, "bashrc"));
+        copyAsset("user-setup.sh", new File(tools, "user-setup.sh")); // the first user, made in the terminal
         File bin = new File(tools, "bin");
         if (!bin.isDirectory() && !bin.mkdirs()) throw new IOException("cannot create " + bin);
         for (String name : new String[] {"lampara-open", "xdg-open"}) {
@@ -2237,6 +2742,11 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         File log = new File(bin, "lampara-desktop-log");
         copyAsset("lampara-desktop-log", log);
         log.setExecutable(true, false);
+        // sudo, as on a desktop Linux (assets/sudo): the terminal runs as root already, so it
+        // runs the command. Last in PATH: a real sudo, once installed, is used instead.
+        File sudo = new File(bin, "sudo");
+        copyAsset("sudo", sudo);
+        sudo.setExecutable(true, false);
         // systemctl, journalctl and service (lampara-svc), ahead of the system's own in PATH:
         // no systemd runs here, so its systemctl could only say so.
         File override = new File(tools, "override");
@@ -2262,6 +2772,10 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
             write(new File(profile, "lampara-docker.sh"),
                     "# Lampara: docker build through its engine's builder (BuildKit cannot run on Android).\n"
                     + "export DOCKER_BUILDKIT=0\n");
+            // Lampara's own tools (sudo, lampara-open) in login shells too, after the system's.
+            write(new File(profile, "lampara-path.sh"),
+                    "# Lampara: its tools (sudo when the real one is not installed, lampara-open), last in PATH.\n"
+                    + "case \":$PATH:\" in *:/.lampara/bin:*) ;; *) PATH=\"$PATH:/.lampara/bin\"; export PATH ;; esac\n");
         }
     }
 

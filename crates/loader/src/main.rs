@@ -63,6 +63,16 @@ unsafe extern "C" fn loader_main(sp: *const usize) -> ! {
     if let Some(binds) = initial.env(b"LAMPARA_BINDS") {
         runtime::set_binds(binds);
     }
+    // Read-only paths (`--read-only`, `-v x:/y:ro`) and the container's hostname (ADR-0023).
+    if let Some(ro) = initial.env(b"LAMPARA_RO") {
+        runtime::set_read_only(ro);
+    }
+    if let Some(dir) = initial.env(b"LAMPARA_CGROUP") {
+        runtime::set_cgroup(dir);
+    }
+    if let Some(name) = initial.env(b"LAMPARA_HOSTNAME") {
+        runtime::set_hostname(name);
+    }
     runtime::netlink_like_android(initial.env_is(b"LAMPARA_NETLINK_LIKE_ANDROID", b"1"));
     runtime::procfs::force(initial.env_is(b"LAMPARA_SHIM_PROC", b"1"));
 

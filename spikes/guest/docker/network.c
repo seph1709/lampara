@@ -589,11 +589,15 @@ static void *pump(void *arg) {
                 spliced = 0;
                 continue;
             }
+            if (n < 0) log_engine("port relay: splice in: %s", strerror(errno));
             if (n <= 0) break;
             while (n > 0) {
                 ssize_t w = splice(pp[0], NULL, p->to, NULL, (size_t)n, SPLICE_F_MOVE | SPLICE_F_MORE);
                 if (w < 0 && errno == EINTR) continue;
-                if (w <= 0) goto done;
+                if (w <= 0) {
+                    if (w < 0) log_engine("port relay: splice out: %s", strerror(errno));
+                    goto done;
+                }
                 n -= w;
             }
         } else {
@@ -618,10 +622,20 @@ done:
 static void start_thread(void *(*fn)(void *), void *arg) {
     pthread_attr_t at;
     pthread_attr_init(&at);
-    pthread_attr_setstacksize(&at, 128 * 1024);
     pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
     pthread_t t;
-    if (pthread_create(&t, &at, fn, arg) != 0) {
+    // A small stack: a relay holds little. A C library whose smallest stack is larger refuses
+    // it (glibc, with the minimum it derives from the signal stack size: "Invalid argument",
+    // and every connection to a published port was reset): then the default size.
+    int e = pthread_attr_setstacksize(&at, 128 * 1024) == 0 ? pthread_create(&t, &at, fn, arg) : EINVAL;
+    if (e == EINVAL) {
+        pthread_attr_destroy(&at);
+        pthread_attr_init(&at);
+        pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+        e = pthread_create(&t, &at, fn, arg);
+    }
+    if (e != 0) {
+        log_engine("port relay: cannot start a thread: %s", strerror(e));
         struct pump *p = arg;
         relay_drop(p->r);
         free(p);
@@ -645,6 +659,9 @@ static void *accept_loop(void *arg) {
         // The runtime moves a refused port below 1024 to its +8000, where the container's
         // server went (Android reserves those ports).
         if (ufd < 0 || connect(ufd, (struct sockaddr *)&to, sizeof to) != 0) {
+            // Said once in the engine's log: without it a published port only reset its
+            // connections, and nothing told why.
+            log_engine("port %d: cannot reach the container at %s:%d: %s", px->outside, px->ip, px->port, strerror(errno));
             if (ufd >= 0) close(ufd);
             close(cfd);
             continue;

@@ -45,6 +45,7 @@ impl PathBuf {
             // SAFETY: see contract.
             let b = unsafe { src.add(p.len).read_volatile() };
             if b == 0 {
+                p.redirect_cgroup();
                 return Ok(p);
             }
             if p.len + 1 >= PATH_MAX {
@@ -53,6 +54,25 @@ impl PathBuf {
             p.buf[p.len] = b;
             p.len += 1;
         }
+    }
+
+    /// /sys/fs/cgroup to the cgroup view `LAMPARA_CGROUP` names (see `set_cgroup`).
+    fn redirect_cgroup(&mut self) {
+        let n = CGROUP_LEN.load(Ordering::Relaxed);
+        const PREFIX: &[u8] = b"/sys/fs/cgroup";
+        if n == 0 || !self.bytes().starts_with(PREFIX) || !matches!(self.bytes().get(PREFIX.len()), None | Some(b'/')) {
+            return;
+        }
+        let rest = self.len - PREFIX.len();
+        if n + rest + 1 >= PATH_MAX {
+            return;
+        }
+        // SAFETY: see `Cgroup`.
+        let dir = unsafe { &*CGROUP.0.get() };
+        self.buf.copy_within(PREFIX.len()..self.len, n);
+        self.buf[..n].copy_from_slice(&dir[..n]);
+        self.len = n + rest;
+        self.buf[self.len] = 0;
     }
 
     /// Empties the path in place (no 4 KiB temporary on the stack).
@@ -76,6 +96,7 @@ impl PathBuf {
             let b = unsafe { src.add(self.len).read_volatile() };
             if b == 0 {
                 self.buf[self.len] = 0;
+                self.redirect_cgroup();
                 return Ok(());
             }
             if self.len + 1 >= PATH_MAX {
@@ -429,7 +450,15 @@ const MAX_DEPTH: usize = 128;
 pub fn resolve(root_fd: i32, path: &[u8], follow_last: bool) -> Result<At, Errno> {
     // Mounts apply to the guest's paths: the loader's own lookups before `start` stored the
     // configuration (which names the session's root, the mounts' base) see none.
-    resolve_inner(root_fd, path, follow_last, BIND_N.load(Ordering::Relaxed) > 0 && super::configured())
+    let binds = BIND_N.load(Ordering::Relaxed) > 0 && super::configured();
+    // The kernel's own walk first, checked (see fast_parent): one open instead of one per
+    // component. Not with a container's mounts, whose walk switches directories.
+    if !binds {
+        if let Some(at) = fast_parent(root_fd, path, follow_last) {
+            return Ok(at);
+        }
+    }
+    resolve_inner(root_fd, path, follow_last, binds)
 }
 
 /// The walk; with `binds`, a directory that is a mount target is entered at its source.
@@ -675,6 +704,117 @@ pub fn set_binds(text: &[u8]) {
     BIND_N.store(n, Ordering::Relaxed);
 }
 
+// ------------------------------------------------------------------ the cgroup view (ADR-0023)
+//
+// Android gives apps no cgroups. Lampara's engine keeps the memory controller itself (each
+// container's memory measured, and the container killed at its limit, as the kernel's OOM
+// killer would) and writes the cgroup v2 files that show it into a directory:
+// `LAMPARA_CGROUP` names it, and /sys/fs/cgroup reads from there (the system's view, or in a
+// container its own cgroup, as with a cgroup namespace). Set once at the loader's start.
+
+static CGROUP_LEN: AtomicUsize = AtomicUsize::new(0);
+struct Cgroup(core::cell::UnsafeCell<[u8; 256]>);
+// SAFETY: written only by set_cgroup, before the guest runs; read-only afterwards.
+unsafe impl Sync for Cgroup {}
+static CGROUP: Cgroup = Cgroup(core::cell::UnsafeCell::new([0; 256]));
+
+/// Parses `LAMPARA_CGROUP` (an absolute path). Before the guest runs only.
+pub fn set_cgroup(text: &[u8]) {
+    let t = if text.len() > 1 && text.last() == Some(&b'/') { &text[..text.len() - 1] } else { text };
+    if t.first() != Some(&b'/') || t.len() >= 256 {
+        return;
+    }
+    // SAFETY: see `Cgroup`: no reader exists yet.
+    unsafe { (&mut *CGROUP.0.get())[..t.len()].copy_from_slice(t) };
+    CGROUP_LEN.store(t.len(), Ordering::Relaxed);
+}
+
+// ------------------------------------------------------------------ read-only paths (ADR-0023)
+//
+// `docker run --read-only` and read-only volumes (`-v x:/y:ro`): `LAMPARA_RO`, "path=ro;path=rw;…"
+// (container paths). A write under a path whose longest listed prefix is `ro` is refused with
+// EROFS, as a read-only mount answers; volumes and tmpfs under a read-only root stay writable.
+// Without it both were accepted and ignored. Set once at the loader's start.
+
+const MAX_RO: usize = 24;
+static RO_N: AtomicUsize = AtomicUsize::new(0);
+struct RoTable {
+    path: [[u8; BIND_PATH]; MAX_RO],
+    len: [usize; MAX_RO],
+    ro: [bool; MAX_RO],
+}
+struct Ro(core::cell::UnsafeCell<RoTable>);
+// SAFETY: written only by set_read_only, before the guest runs; read-only afterwards.
+unsafe impl Sync for Ro {}
+static RO: Ro = Ro(core::cell::UnsafeCell::new(RoTable { path: [[0; BIND_PATH]; MAX_RO], len: [0; MAX_RO], ro: [false; MAX_RO] }));
+
+/// Parses `LAMPARA_RO`. Before the guest runs only.
+pub fn set_read_only(text: &[u8]) {
+    // SAFETY: see `Ro`: no reader exists yet.
+    let t = unsafe { &mut *RO.0.get() };
+    let mut n = 0;
+    for item in text.split(|&b| b == b';') {
+        let Some(eq) = item.iter().position(|&b| b == b'=') else { continue };
+        let (p, how) = (&item[..eq], &item[eq + 1..]);
+        if n == MAX_RO || p.first() != Some(&b'/') || p.len() >= BIND_PATH || (how != b"ro" && how != b"rw") {
+            continue;
+        }
+        let p = if p.len() > 1 && p.last() == Some(&b'/') { &p[..p.len() - 1] } else { p };
+        t.path[n][..p.len()].copy_from_slice(p);
+        t.len[n] = p.len();
+        t.ro[n] = how == b"ro";
+        n += 1;
+    }
+    RO_N.store(n, Ordering::Relaxed);
+}
+
+pub fn read_only_active() -> bool {
+    RO_N.load(Ordering::Relaxed) != 0
+}
+
+/// Whether a write at the absolute container path `p` is refused (its longest listed prefix
+/// is read-only). `.` and `..` are taken out first, as the kernel's walk would.
+pub fn read_only(p: &[u8]) -> bool {
+    let n = RO_N.load(Ordering::Relaxed);
+    if n == 0 {
+        return false;
+    }
+    // Lexically normal form in a local buffer.
+    let mut norm = [0u8; PATH_MAX];
+    let mut len = 0;
+    for comp in p.split(|&b| b == b'/') {
+        match comp {
+            b"" | b"." => {}
+            b".." => {
+                while len > 0 && norm[len - 1] != b'/' {
+                    len -= 1;
+                }
+                len = len.saturating_sub(1);
+            }
+            c => {
+                if len + 1 + c.len() > norm.len() {
+                    return false;
+                }
+                norm[len] = b'/';
+                norm[len + 1..len + 1 + c.len()].copy_from_slice(c);
+                len += 1 + c.len();
+            }
+        }
+    }
+    let path: &[u8] = if len == 0 { b"/" } else { &norm[..len] };
+    // SAFETY: see `Ro`.
+    let t = unsafe { &*RO.0.get() };
+    let mut best: Option<(usize, bool)> = None;
+    for i in 0..n {
+        let q = &t.path[i][..t.len[i]];
+        let under = q == b"/" || path == q || (path.starts_with(q) && path.get(q.len()) == Some(&b'/'));
+        if under && best.is_none_or(|(l, _)| q.len() > l) {
+            best = Some((q.len(), t.ro[i]));
+        }
+    }
+    best.is_some_and(|(_, ro)| ro)
+}
+
 /// (device, inode) of `dir/name` (`name` may be "" with AT_EMPTY_PATH in `flags`).
 fn file_id(dir: i32, name: *const u8, flags: u32) -> Option<(u64, u64)> {
     let mut st = [0u8; 256];
@@ -746,6 +886,163 @@ fn mount_switch(fd: i32) -> i32 {
 
 /// The walk's result for a final component: the mount's source itself when the component is a
 /// mount target (`ls /data`, `chdir("/data")`), else the component in its directory.
+// ------------------------------------------------------------------ the kernel's walk, checked
+//
+// Walking a path one component at a time (resolve_inner) keeps symlinks inside the rootfs, but
+// costs an open and a close per component: a file deep in node_modules took some 25 system
+// calls for each path call, and unpacking n8n's image (155,000 files) took 98 s where tar alone
+// takes 12. Kernels before 5.6 have no openat2 (RESOLVE_IN_ROOT) to do it in one call; Android
+// 12 phones run 5.4. So the kernel walks the parent directory itself, in one open, and the
+// result is accepted only if it is still inside the rootfs: its real path (/proc/self/fd) is
+// read back and must lie under the rootfs's own. An absolute symlink (resolved by the kernel
+// against Android's root) or a `..` climbing out lands outside it, and the component walk
+// decides instead. Relative links within the rootfs (/lib -> usr/lib) are taken as the kernel
+// followed them. A last component to follow that is a symlink takes the walk too.
+
+/// The real path of `fd` (its /proc/self/fd link), into `out`.
+fn link_of(fd: i32, out: &mut [u8]) -> Option<usize> {
+    let mut l = [0u8; 32];
+    let p = b"/proc/self/fd/";
+    l[..p.len()].copy_from_slice(p);
+    let mut n = p.len();
+    let mut d = [0u8; 10];
+    let mut k = 0;
+    let mut v = fd as u32;
+    loop {
+        d[k] = b'0' + (v % 10) as u8;
+        k += 1;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    while k > 0 {
+        k -= 1;
+        l[n] = d[k];
+        n += 1;
+    }
+    // SAFETY: readlink into the caller's buffer, at most its length - 1 bytes.
+    let r = unsafe { syscall6(nr::READLINKAT, AT_FDCWD as isize as usize, l.as_ptr() as usize, out.as_mut_ptr() as usize, out.len() - 1, 0, 0) };
+    if r <= 0 { None } else { Some(r as usize) }
+}
+
+// The rootfs's real path, read once per root (its device and inode; a container's chroot
+// changes it).
+struct RootCanon {
+    dev: u64,
+    ino: u64,
+    len: usize,
+    path: [u8; PATH_MAX],
+}
+struct RootCache(core::cell::UnsafeCell<RootCanon>);
+// SAFETY: accessed only while ROOT_LOCK is held.
+unsafe impl Sync for RootCache {}
+static ROOT_CANON: RootCache = RootCache(core::cell::UnsafeCell::new(RootCanon { dev: 0, ino: 0, len: 0, path: [0; PATH_MAX] }));
+static ROOT_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Whether the host path `p` lies inside the rootfs `root_fd` names: the length of the
+/// rootfs's own path in it (`p[len]` is the `/` after it).
+fn inside_root(root_fd: i32, p: &[u8]) -> Option<usize> {
+    let (dev, ino) = file_id(root_fd, b"\0".as_ptr(), AT_EMPTY_PATH)?;
+    while ROOT_LOCK.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        core::hint::spin_loop();
+    }
+    // SAFETY: under ROOT_LOCK.
+    let c = unsafe { &mut *ROOT_CANON.0.get() };
+    if c.len == 0 || c.dev != dev || c.ino != ino {
+        c.len = link_of(root_fd, &mut c.path).unwrap_or(0);
+        c.dev = dev;
+        c.ino = ino;
+    }
+    let r = &c.path[..c.len];
+    let ok = c.len > 1 && p.len() > r.len() && p.starts_with(r) && p[r.len()] == b'/';
+    let len = r.len();
+    ROOT_LOCK.store(false, Ordering::Release);
+    ok.then_some(len)
+}
+
+#[inline(never)]
+fn fast_parent(root_fd: i32, path: &[u8], follow_last: bool) -> Option<At> {
+    if path.first() != Some(&b'/') {
+        return None;
+    }
+    // A trailing `/` names the same entry (the walk takes it so too) and follows a final link.
+    let end = path.iter().rposition(|&b| b != b'/')? + 1;
+    let follow_last = follow_last || end < path.len();
+    let path = &path[..end];
+    let slash = path.iter().rposition(|&b| b == b'/')?;
+    let name = &path[slash + 1..];
+    // The parent as the kernel walks it from the root: `.` and empty components (`./usr/`,
+    // `a//b`, a relative path joined to the working directory) are skipped by the kernel too;
+    // only `..` may leave a directory, so it takes the component walk.
+    let parent = {
+        let mut p = &path[..slash];
+        while let Some((&b'/', rest)) = p.split_first() {
+            p = rest;
+        }
+        p
+    };
+    if parent.is_empty() || name.is_empty() || name.len() > NAME_MAX || name == b"." || name == b".." {
+        return None; // one component: the walk is one call already
+    }
+    // No `..`; `.` and empty components are skipped as the kernel skips them.
+    if parent.split(|&b| b == b'/').any(|c| c == b"..") {
+        return None;
+    }
+    if parent.split(|&b| b == b'/').all(|c| c.is_empty() || c == b".") {
+        return None; // only `.`: the root itself is the parent
+    }
+    // One buffer: the relative parent for the open, then the opened directory's real path.
+    let mut buf = [0u8; PATH_MAX];
+    if parent.len() >= PATH_MAX {
+        return None;
+    }
+    buf[..parent.len()].copy_from_slice(parent);
+    buf[parent.len()] = 0;
+    // SAFETY: openat on the root descriptor with our NUL-terminated relative path.
+    let fd = unsafe { syscall6(nr::OPENAT, root_fd as usize, buf.as_ptr() as usize, (O_PATH | O_DIRECTORY | O_CLOEXEC) as usize, 0, 0, 0) };
+    if fd < 0 {
+        return None; // the walk gives the right error (or finds the way)
+    }
+    let fd = fd as i32;
+    // Inside the rootfs, and not in its `proc`, `sys` or `dev` (reached by the path or by a
+    // relative link), which stand for the host's: the walk switches to those.
+    let ok = match link_of(fd, &mut buf) {
+        Some(n) => match inside_root(root_fd, &buf[..n]) {
+            Some(r) => {
+                let rel = &buf[r + 1..n];
+                let c = rel.iter().position(|&b| b == b'/').unwrap_or(rel.len());
+                !host_tree_at_root(&rel[..c], &rel[c..])
+            }
+            None => false,
+        },
+        None => false,
+    };
+    if !ok {
+        let _ = sys::close(fd);
+        return None;
+    }
+    let mut z = [0u8; NAME_MAX + 1];
+    z[..name.len()].copy_from_slice(name);
+    if follow_last {
+        let mut st = [0u8; 256];
+        // SAFETY: fstatat into our buffer with a NUL-terminated name.
+        let r = unsafe { syscall6(nr::NEWFSTATAT, fd as usize, z.as_ptr() as usize, st.as_mut_ptr() as usize, AT_SYMLINK_NOFOLLOW as usize, 0, 0) };
+        let mode = u32::from_ne_bytes([st[STAT_MODE_OFF], st[STAT_MODE_OFF + 1], st[STAT_MODE_OFF + 2], st[STAT_MODE_OFF + 3]]);
+        if r == 0 && mode & 0o170000 == 0o120000 {
+            let _ = sys::close(fd);
+            return None; // a link to follow: the walk resolves it inside the rootfs
+        }
+    }
+    Some(At::here(fd, true, name))
+}
+
+/// `st_mode` in `struct stat`.
+#[cfg(target_arch = "x86_64")]
+const STAT_MODE_OFF: usize = 24;
+#[cfg(target_arch = "aarch64")]
+const STAT_MODE_OFF: usize = 16;
+
 fn final_at(binds: bool, stack: &[i32; MAX_DEPTH], depth: usize, name: &[u8]) -> At {
     if binds && name.len() < NAME_MAX && name != b"." {
         let mut z = [0u8; NAME_MAX + 1];

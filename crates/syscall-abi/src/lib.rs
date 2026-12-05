@@ -48,6 +48,7 @@ impl Errno {
     pub const EOPNOTSUPP: Errno = Errno(95);
     pub const EPERM: Errno = Errno(1);
     pub const EACCES: Errno = Errno(13);
+    pub const ENOTTY: Errno = Errno(25);
 }
 
 #[inline(always)]

@@ -7,8 +7,27 @@ use core::ffi::{c_char, c_int, c_void};
 use core::panic::PanicInfo;
 
 #[panic_handler]
-fn panic(_: &PanicInfo) -> ! {
-    let _ = syscall_abi::write_all(2, b"gloader: internal error (panic)\n");
+fn panic(info: &PanicInfo) -> ! {
+    let _ = syscall_abi::write_all(2, b"gloader: internal error (panic)");
+    // Where, for a report: file and line.
+    if let Some(l) = info.location() {
+        let _ = syscall_abi::write_all(2, b" at ");
+        let _ = syscall_abi::write_all(2, l.file().as_bytes());
+        let mut d = [0u8; 10];
+        let mut k = d.len();
+        let mut v = l.line();
+        loop {
+            k -= 1;
+            d[k] = b'0' + (v % 10) as u8;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        let _ = syscall_abi::write_all(2, b":");
+        let _ = syscall_abi::write_all(2, &d[k..]);
+    }
+    let _ = syscall_abi::write_all(2, b"\n");
     syscall_abi::exit_group(134)
 }
 

@@ -61,3 +61,11 @@ mkdir -p "$ROOT/out"
 cp "$HARNESS/app/build/outputs/apk/release/app-release.apk" "$ROOT/out/lampara-spike.apk"
 cp "$HARNESS/app/build/outputs/apk/debug/app-debug.apk" "$ROOT/out/lampara-debug.apk"
 (cd "$ROOT/out" && sha256sum lampara-spike.apk | tee lampara-spike.apk.sha256)
+
+# The APKs on the local network, to download on the phone: out/ is served on port 8765 by the
+# user service lampara-apk (started here if it is installed and stopped).
+if systemctl --user cat lampara-apk.service >/dev/null 2>&1; then
+  systemctl --user is-active --quiet lampara-apk.service || systemctl --user start lampara-apk.service
+  ip_addr="$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p')"
+  echo "==> On the phone (same Wi-Fi): http://${ip_addr:-<this-pc>}:8765/lampara-spike.apk"
+fi

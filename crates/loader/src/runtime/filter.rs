@@ -141,6 +141,8 @@ pub const TRAPPED_COMMON: &[usize] = &[
     // Ownership as the guest's identity sees it (identity::view_owner); the path forms
     // (newfstatat, statx) are trapped above.
     nr::FSTAT,
+    // A container's own hostname (handler::uname).
+    nr::UNAME,
     // Every sendmsg: SCM_CREDENTIALS carry the guest's ids, which the kernel refuses unless
     // they are the app's (handler::send_with_credentials); netlink sockets' too (netlink.rs).
     nr::SENDMSG,
@@ -259,6 +261,10 @@ const CONDITIONAL: &[(usize, Cond)] = &[
     (nr::RT_SIGPROCMASK, Cond::AllowIfEqOrNull(0, 1 /* SIG_UNBLOCK */, 1)),
     // prctl's capability options (PR_CAPBSET_DROP 24 .. PR_CAP_AMBIENT 47; handler).
     (nr::PRCTL, Cond::Range(0, 24, 48)),
+    // Terminal requests (TCGETS 0x5401 .. 0x545F: isatty, window size, settings, process
+    // group): answered as Linux does where Android's policy refuses them on something that is
+    // not a terminal (handler::terminal_ioctl).
+    (nr::IOCTL, Cond::Range(1, 0x5401, 0x5460)),
 ];
 #[cfg(target_arch = "aarch64")]
 const CONDITIONAL: &[(usize, Cond)] = &[
@@ -278,6 +284,10 @@ const CONDITIONAL: &[(usize, Cond)] = &[
     (nr::RT_SIGPROCMASK, Cond::AllowIfEqOrNull(0, 1 /* SIG_UNBLOCK */, 1)),
     // prctl's capability options (PR_CAPBSET_DROP 24 .. PR_CAP_AMBIENT 47; handler).
     (nr::PRCTL, Cond::Range(0, 24, 48)),
+    // Terminal requests (TCGETS 0x5401 .. 0x545F: isatty, window size, settings, process
+    // group): answered as Linux does where Android's policy refuses them on something that is
+    // not a terminal (handler::terminal_ioctl).
+    (nr::IOCTL, Cond::Range(1, 0x5401, 0x5460)),
 ];
 
 const MAX_TRAPPED: usize = 160;

@@ -19,6 +19,7 @@
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <stddef.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
@@ -58,6 +59,17 @@ int main(int argc, char **argv) {
     I(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP));
     I(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_set_robust_list, 0, 1));
     I(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP));
+    // With ANDROID_LIKE_DENY_TTY=1: terminal requests (TCGETS 0x5401 .. 0x545F) get EACCES, as
+    // Android's policy answers them on pipes and files (where Linux says ENOTTY). Only on
+    // request: it refuses them on real terminals too, which a phone does not.
+    if (getenv("ANDROID_LIKE_DENY_TTY")) {
+        I(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_ioctl, 0, 4));
+        I(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[1])));
+        I(BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x5460, 2, 0));
+        I(BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x5401, 0, 1));
+        I(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | 13)); // EACCES
+        I(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)));
+    }
     // socket(): an audit netlink socket gets EACCES (SELinux); other sockets are allowed.
     I(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_socket, 0, 6));
     I(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0])));

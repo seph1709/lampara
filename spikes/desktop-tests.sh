@@ -28,6 +28,10 @@ cc -O2 -static -o "$RFS/tmp/.t-selfexe" "$ROOT/spikes/regress/self_exe.c" || exi
 ln -sfn /tmp/.t-selfexe "$RFS/tmp/.t-selfexe-link"
 sh "$ROOT/spikes/rootfs-layout.sh" "$RFS" || exit 1   # dev/proc/sys links, run/shm: as the app sets it up
 cc -O2 -static -o "$RFS/tmp/.t-euid" "$ROOT/spikes/regress/euid.c" || exit 1
+cc -O2 -static -o "$RFS/tmp/.t-ttypipe" "$ROOT/spikes/regress/tty_on_pipe.c" || exit 1
+cc -std=gnu11 -O2 -static -o "$RFS/tmp/.t-untar" "$ROOT/spikes/regress/untar_main.c" "$ROOT/spikes/guest/docker/untar.c" || exit 1
+python3 -I "$ROOT/spikes/regress/untar_layers.py" "$RFS/tmp" || exit 1   # lower.tar, upper.tar
+mkdir -p "$RFS/.lampara"   # as the app makes it: owners are recorded once /.lampara/owners exists
 cc -O2 -static -o "$RFS/tmp/.t-cred" "$ROOT/spikes/regress/scm_credentials.c" || exit 1
 cc -O2 -static -o "$RFS/tmp/.t-lw" "$ROOT/spikes/regress/link_then_write.c" || exit 1
 cc -O2 -static -o "$RFS/tmp/.t-us" "$ROOT/spikes/regress/unix_symlink.c" || exit 1
@@ -147,6 +151,12 @@ runtime_checks() {
   check "[$mode] runtime: hard links made before their contents show them (rpm's link set)" 0 "6 644 6 644 6 644" "${G[@]}" /tmp/.t-lw
   check "[$mode] runtime: sendmsg SCM_CREDENTIALS as root is sent (D-Bus, XFCE settings)" 0 "sent 1, uid field 0" "${G[@]}" /tmp/.t-cred
   check "[$mode] set-user-ID programs run as root for any user (sudo, su, passwd)" 0 "65534 65534|65534 0" "${G[@]}" /bin/sh -c 'echo "$(su -s /bin/sh nobody -c /tmp/.t-euid)|$(su -s /bin/sh nobody -c /tmp/.t-euid-suid)"'
+  check "[$mode] execute-only programs (---s--x--x, Fedora's sudo) run for a normal user" 0 "xonly-ok 111" "${G[@]}" /bin/sh -c 'cp /bin/echo /tmp/.t-xonly && chmod 0111 /tmp/.t-xonly && echo "$(su -s /bin/sh nobody -c "/tmp/.t-xonly xonly-ok") $(stat -c %a /tmp/.t-xonly)"'
+  check "[$mode] terminal requests on a pipe answer ENOTTY, also where Android refuses them (tini)" 0 "tcsetpgrp=-1 ENOTTY isatty=0 ENOTTY tcgetattr=-1 ENOTTY" env ANDROID_LIKE_DENY_TTY=1 "${G[@]}" /bin/sh -c 'echo | /tmp/.t-ttypipe'
+  check "[$mode] chown is recorded and shown by stat (user.lampara.owner)" 0 "1234:5678" "${G[@]}" /bin/sh -c 'rm -f /tmp/.t-chown; touch /tmp/.t-chown && chown 1234:5678 /tmp/.t-chown && stat -c %u:%g /tmp/.t-chown; rm -f /tmp/.t-chown'
+  check "[$mode] supplementary groups pass to programs (--ids ...:g1,g2)" 0 "1000 27" "${G[@]:0:$((${#G[@]}-2))}" --ids 1000:1000:1000:1000:1000:1000:1000,27 "${G[@]: -2}" /bin/sh -c 'id -G'
+  check "[$mode] read-only paths refuse writes, writable mounts take them (LAMPARA_RO)" 0 "Read-only file system|ok" env LAMPARA_RO='/=ro;/tmp=rw' "${G[@]}" /bin/sh -c 'echo "$(touch /.t-ro 2>&1 | grep -o "Read-only file system")|$(touch /tmp/.t-rw && echo ok)"'
+  check "[$mode] a container's hostname answers uname (LAMPARA_HOSTNAME)" 0 "box-1" env LAMPARA_HOSTNAME=box-1 "${G[@]}" /bin/sh -c 'uname -n'
   check "[$mode] privileged ports move up 8000 (listen 80 -> 8080; localhost:80 reaches it)" 0 "hello over port 80" "${G[@]}" /usr/bin/perl -MIO::Socket::INET -e 'my $s = IO::Socket::INET->new(LocalAddr => "127.0.0.1", LocalPort => 80, Listen => 1, ReuseAddr => 1) or die "listen: $!"; if (!fork) { my $c = IO::Socket::INET->new(PeerAddr => "127.0.0.1", PeerPort => 80) or die "connect: $!"; print $c "hello over port 80\n"; exit 0 } my $c = $s->accept; print scalar <$c>; wait'
   check "[$mode] nested trap with an alternate signal stack returns (Bun, Go, Rust threads)" 0 "altstack-ok" "${G[@]}" /usr/bin/timeout -s KILL 10 /tmp/.t-alt
   check "[$mode] /proc links name guest paths (cwd, fd, exe of a child)" 0 "/etc|/etc/hostname|/usr/bin/sleep" "${G[@]}" /bin/bash -c 'sleep 3 & p=$!; sleep 0.2; cd /etc; exec 7</etc/hostname; echo "$(readlink /proc/self/cwd)|$(readlink /proc/self/fd/7)|$(readlink /proc/$p/exe)"; kill $p'
@@ -193,6 +203,22 @@ check "android-like filter: static busybox runs"   0   "hello"             "$AL"
 check "android-like filter: blocked call reported" 0   "platform blocked syscall" env LAMPARA_DEBUG=1 "$AL" "$L" "$FIX/amd64/pkg/usr/bin/busybox" true
 check "android-like filter: a refused call answered by its replacement is reported (dup2)" 0 "answered by its replacement" env LAMPARA_DEBUG=1 "$AL" "${G[@]}" /bin/bash -c 'exec 3>&1; echo done'
 check "android-like filter: full runtime + rootfs" 0   "PRETTY_NAME=\"Ubuntu" "$AL" "${G[@]}" /bin/bash -c 'seq 1000 | sort -rn --parallel=4 | head -1 >/dev/null && cat /etc/os-release'
+# The Docker engine's layer unpacker (untar.c), two layers in order under the device profile:
+# owners, set-id bits, links followed inside the root, whiteouts, an opaque directory (this
+# layer's own entry kept), read-only directories, type changes, long names, `..` refused.
+chmod -R u+rwx "$RFS/tmp/.t-layers" 2>/dev/null || true; rm -rf "$RFS/tmp/.t-layers"
+check "docker layers: unpacked in order with whiteouts, owners and links (device)" 0 \
+  "owned.txt 1000:1001 640|suid 0:0 4755|hard-link 7:8 600 1700000000|was-file directory|was-dir regular file|ro 555|ro/inside 444|ro-later/new|rel|abs|dots|gnu|pax 123456:654321|gone:none|opq:new-after new-before|ro-later:new|escape:none|host:none" \
+  "$AL" "${G[@]}" /bin/bash -c 'set -e; mkdir /tmp/.t-layers; cd /tmp/.t-layers
+    gzip -dc /tmp/lower.tar | /tmp/.t-untar .; /tmp/.t-untar . < /tmp/upper.tar
+    s() { stat -c "$1" "${@:2}"; }
+    printf "%s|" "$(s "%n %u:%g %a" home/app/owned.txt | sed "s|.*/||")" "$(s "%n %u:%g %a" bin/suid | sed "s|.*/||")" \
+      "$(s "%n %u:%g %a %Y" hard-link)" "$(s "%n %F" was-file)" "$(s "%n %F" was-dir)" "$(s "%n %a" ro)" "$(s "%n %a" ro/inside)" \
+      "$(ls -d ro-later/new)" "$(cat usr/lib/through-rel.txt)" "$(cat usr/lib/through-abs.txt)" "$(cat dot/slash/name.txt)" \
+      "$(cat d*/e*/gnu-long-name.txt)" "$(cat p*/q*.txt) $(s "%u:%g" p*/q*.txt)" \
+      "gone:$(ls gone.txt gonedir 2>/dev/null || echo none)" "opq:$(ls opq | tr "\n" " " | sed "s/ $//")" "ro-later:$(ls ro-later)" \
+      "escape:$(ls /tmp/escape.txt 2>/dev/null || echo none)" "host:$(ls /usr/lib/through-abs.txt 2>/dev/null || echo none)"'
+chmod -R u+rwx "$RFS/tmp/.t-layers" 2>/dev/null || true; rm -rf "$RFS/tmp/.t-layers"
 check "missing program reports ENOENT"             126 "errno 2"           "$L" /no/such/program
 check "non-ELF file is rejected"                   126 "not an ELF"        "$L" /etc/hostname
 

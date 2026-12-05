@@ -1,15 +1,22 @@
 // Pulling images from registries: names, tokens, manifests (lists and single), layers checked
-// against their digests and unpacked with OCI whiteouts. HTTPS goes through the system's curl
-// (it verifies certificates) or busybox wget.
+// against their digests and unpacked with OCI whiteouts. HTTPS goes through the system's curl,
+// which verifies certificates; a system without it gets it from its own package manager
+// (ensure_curl). Never busybox wget: its TLS checks no certificate ("TLS certificate validation
+// not implemented"), and against some of Docker Hub's servers it failed ("bad MAC"), which a
+// pull reported as "pull access denied".
 #define _GNU_SOURCE
 #include "engine.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define MANIFEST_TYPES "application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json," \
@@ -56,10 +63,39 @@ int parse_ref(const char *text, struct image_ref *ref) {
 }
 
 static int have_curl(void) {
-    static int known = -1;
-    if (known < 0) known = access("/usr/bin/curl", X_OK) == 0 || access("/bin/curl", X_OK) == 0;
-    return known;
+    return access("/usr/bin/curl", X_OK) == 0 || access("/bin/curl", X_OK) == 0;
 }
+
+/// curl, installed with the system's own package manager when missing (the engine is root):
+/// minimal images (Ubuntu Base, Alpine, Kali's, Void's, Chimera's) have none, and Docker's own
+/// packages need none, since dockerd downloads by itself. Once, even when compose pulls several
+/// images at once.
+static int ensure_curl(void (*progress)(void *, const char *), void *ctx) {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    if (have_curl()) return 1;
+    pthread_mutex_lock(&lock);
+    if (!have_curl()) {
+        if (progress) progress(ctx, "{\"status\":\"Installing curl, which Lampara's engine downloads with\"}\r\n");
+        log_engine("installing curl with the system's package manager");
+        const char *sh =
+            "if command -v apt-get >/dev/null; then export DEBIAN_FRONTEND=noninteractive;"
+            "  apt-get install -y -q --no-install-recommends curl ca-certificates ||"
+            "  { apt-get update -q && apt-get install -y -q --no-install-recommends curl ca-certificates; };"
+            "elif command -v apk >/dev/null; then apk add curl ca-certificates </dev/null;"
+            "elif command -v dnf >/dev/null; then dnf install -y -q curl;"
+            "elif command -v pacman >/dev/null; then pacman -S --noconfirm --needed curl;"
+            "elif command -v zypper >/dev/null; then zypper -n -q in curl;"
+            "elif command -v xbps-install >/dev/null; then xbps-install -Sy curl;"
+            "fi";
+        const char *argv[] = {"/bin/sh", "-c", sh, NULL};
+        run(argv, NULL);
+        log_engine(have_curl() ? "curl installed" : "curl could not be installed");
+    }
+    pthread_mutex_unlock(&lock);
+    return have_curl();
+}
+
+#define NEEDS_CURL "downloading images needs curl, and it could not be installed (is the phone online?): install it with the system's package manager (sudo apt install curl, sudo apk add curl, ...)"
 
 // A temporary file of this call's own: compose pulls several images at once, and fixed names
 // (token.json, manifest.json, a shared layer's blob) were overwritten and removed under each
@@ -243,20 +279,7 @@ static int fetch_as(const char *url, const char *token, const char *accept, cons
         unlink(hdrs);
         return code;
     }
-    const char *argv[16];
-    int n = 0;
-    argv[n++] = BUSYBOX;
-    argv[n++] = "wget";
-    argv[n++] = "-q";
-    argv[n++] = "-O";
-    argv[n++] = out;
-    if (auth[0]) { argv[n++] = "--header"; argv[n++] = auth; }
-    if (acc[0]) { argv[n++] = "--header"; argv[n++] = acc; }
-    argv[n++] = url;
-    argv[n] = NULL;
-    int rc = run(argv, NULL);
-    // busybox wget reports failures only as a status; an auth failure looks like any other.
-    return rc == 0 ? 200 : 401;
+    return -2;  // no curl: nothing downloads without checking certificates
 }
 
 static void attr(const char *header, const char *name, char *out, size_t n) {
@@ -346,10 +369,10 @@ static int get_blob(const struct image_ref *ref, const char *token, const char *
 }
 
 // Unpacks one layer into `root`, applying whiteouts: ".wh.NAME" deletes NAME from the layers
-// below; ".wh..wh..opq" empties its directory first.
+// below; ".wh..wh..opq" empties its directory of them (untar.c).
 int unpack_layer(const char *blob, const char *root, const char *media, char *err, size_t errn) {
     if (strstr(media, "zstd")) {
-        // Decompressed first, then unpacked as a plain tar (whiteouts and all).
+        // Decompressed first, then unpacked as a plain tar.
         char plain[700];
         snprintf(plain, sizeof plain, "%s.tar", blob);
         if (unzstd_file(blob, plain, err, errn) != 0) {
@@ -360,50 +383,51 @@ int unpack_layer(const char *blob, const char *root, const char *media, char *er
         unlink(plain);
         return rc;
     }
-    const char *z = strstr(media, "gzip") ? "-z" : NULL;
-    struct buf list = {0};
-    const char *ls[] = {BUSYBOX, "tar", z ? "-tzf" : "-tf", blob, NULL};
-    if (run_capture(ls, &list) != 0) {
-        buf_free(&list);
-        snprintf(err, errn, "a layer is not a valid archive");
+    if (!strstr(media, "gzip")) {
+        int fd = open(blob, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            snprintf(err, errn, "cannot read a layer");
+            return -1;
+        }
+        int rc = untar_fd(fd, root, err, errn);
+        close(fd);
+        return rc;
+    }
+    // gzip: busybox's decoder, its output read as it comes.
+    int p[2];
+    if (pipe2(p, O_CLOEXEC) != 0) {
+        snprintf(err, errn, "cannot unpack a layer: %s", strerror(errno));
         return -1;
     }
-    // Opaque directories first: their earlier contents go before this layer's arrive.
-    for (char *line = list.p, *nl; line && *line; line = nl ? nl + 1 : NULL) {
-        nl = strchr(line, '\n');
-        if (nl) *nl = 0;
-        char *base = strrchr(line, '/');
-        base = base ? base + 1 : line;
-        if (!strcmp(base, ".wh..wh..opq")) {
-            char dir[2048];
-            snprintf(dir, sizeof dir, "%s/%.*s", root, (int)(base - line), line);
-            const char *argv[] = {"/bin/sh", "-c", "cd \"$1\" 2>/dev/null && " BUSYBOX " rm -rf -- * .[!.]* ..?* 2>/dev/null; true", "sh", dir, NULL};
-            run(argv, NULL);
-        }
-        if (nl) *nl = '\n';
+    pid_t pid = fork();
+    if (pid == 0) {
+        dup2(p[1], 1);
+        const char *argv[] = {BUSYBOX, "gzip", "-dc", blob, NULL};
+        execv(argv[0], (char *const *)argv);
+        _exit(127);
     }
-    const char *x[] = {BUSYBOX, "tar", z ? "-xzf" : "-xf", blob, "-C", root, NULL};
-    char out[600];
-    snprintf(out, sizeof out, "%s.tarlog", blob);
-    run(x, out); // device nodes cannot be made by an app; everything else is unpacked
-    unlink(out);
-    for (char *line = list.p, *nl; line && *line; line = nl ? nl + 1 : NULL) {
-        nl = strchr(line, '\n');
-        if (nl) *nl = 0;
-        char *base = strrchr(line, '/');
-        base = base ? base + 1 : line;
-        if (!strncmp(base, ".wh.", 4)) {
-            char marker[2048], target[2048];
-            snprintf(marker, sizeof marker, "%s/%s", root, line);
-            unlink(marker);
-            if (strcmp(base, ".wh..wh..opq") != 0) {
-                snprintf(target, sizeof target, "%s/%.*s%s", root, (int)(base - line), line, base + 4);
-                remove_tree(target);
-            }
-        }
+    close(p[1]);
+    if (pid < 0) {
+        close(p[0]);
+        snprintf(err, errn, "cannot unpack a layer: %s", strerror(errno));
+        return -1;
     }
-    buf_free(&list);
-    return 0;
+    int rc = untar_fd(p[0], root, err, errn);
+    close(p[0]);  // a decoder still writing (padding after the archive's end) stops here
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+    }
+    if (rc == 0 && WIFEXITED(st) && WEXITSTATUS(st) != 0) {
+        snprintf(err, errn, "a layer is not a valid gzip archive");
+        return -1;
+    }
+    return rc;
+}
+
+static long long now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
 int pull(const struct image_ref *ref, void (*progress)(void *, const char *), void *ctx, char *err, size_t errn) {
@@ -414,6 +438,10 @@ int pull(const struct image_ref *ref, void (*progress)(void *, const char *), vo
     char msg[800];
     snprintf(msg, sizeof msg, "Pulling from %s", ref->repo);
     say(progress, ctx, what, msg);
+    if (!ensure_curl(progress, ctx)) {
+        snprintf(err, errn, NEEDS_CURL);
+        return -1;
+    }
     get_token(ref, NULL, token, sizeof token);
     snprintf(url, sizeof url, "https://%s/v2/%s/manifests/%s", ref->registry, ref->repo, ref->digest[0] ? ref->digest : ref->tag);
     int code = fetch(url, token, MANIFEST_TYPES, mpath, challenge, sizeof challenge);
@@ -529,6 +557,7 @@ int pull(const struct image_ref *ref, void (*progress)(void *, const char *), vo
         random_hex(rnd, 16);
         snprintf(blob, sizeof blob, DATA "/tmp/%s-%s", d + 7, rnd);
         say(progress, ctx, shortid, "Downloading");
+        long long t0 = now_ms();
         if (get_blob(ref, token, d, blob, err, errn) != 0) {
             unlink(blob);
             json_free(m);
@@ -539,8 +568,11 @@ int pull(const struct image_ref *ref, void (*progress)(void *, const char *), vo
         say(progress, ctx, shortid, "Verifying Checksum");
         say(progress, ctx, shortid, "Download complete");
         say(progress, ctx, shortid, "Extracting");
+        long long t1 = now_ms();
         int rc = unpack_layer(blob, wroot, media ? media : "gzip", err, errn);
         unlink(blob);
+        log_engine("pull %s layer %s: %.1f MB, downloaded in %.1f s, unpacked in %.1f s", ref->display, shortid,
+                   json_num(l, "size", 0) / 1048576.0, (t1 - t0) / 1000.0, (now_ms() - t1) / 1000.0);
         if (rc != 0) {
             json_free(m);
             remove_tree(work);
@@ -625,6 +657,10 @@ int registry_search(const char *term, int limit, struct buf *out, char *err, siz
     enc[k] = 0;
     snprintf(url, sizeof url, "https://index.docker.io/v1/search?q=%s&n=%d", enc, limit > 0 ? limit : 25);
     mkdirs(DATA "/tmp");
+    if (!ensure_curl(NULL, NULL)) {
+        snprintf(err, errn, NEEDS_CURL);
+        return 500;
+    }
     if (fetch(url, NULL, NULL, tmp, NULL, 0) != 200) {
         unlink(tmp);
         snprintf(err, errn, "cannot reach Docker Hub's search");

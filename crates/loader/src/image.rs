@@ -29,7 +29,7 @@ impl Opener {
         match self {
             Opener::Host => sys::openat(AT_FDCWD, path, O_RDONLY | O_CLOEXEC, 0),
             Opener::InRoot(root) => {
-                crate::runtime::open_in_root(root, path, O_RDONLY | O_CLOEXEC, 0)
+                crate::runtime::open_program(root, path)
             }
         }
     }

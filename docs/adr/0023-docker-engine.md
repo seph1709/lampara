@@ -16,9 +16,15 @@ Lampara has its own engine, `lampara-docker`: a static C program in every system
 
 - **Images:** pulled from registries (Docker Hub's token auth, manifest lists, the device's
   platform), over HTTPS with the system's `curl` (verifies certificates) or busybox `wget`.
-  Every blob is checked against its SHA-256 digest. Layers are unpacked with busybox `tar`
-  through the runtime (ownership and hard links as for a distribution install), with OCI
-  whiteouts applied. Stored under `/var/lib/lampara-docker` of the system.
+  Every blob is checked against its SHA-256 digest. Layers are unpacked by the engine's own
+  tar reader (`untar.c`; gzip through busybox, zstd in-process), through the runtime
+  (ownership and hard links as for a distribution install), with OCI whiteouts and opaque
+  directories applied as entries come. It keeps the last entry's directories open and makes
+  each entry by its single name: busybox `tar` re-created every parent of every file, some 30
+  trapped calls per file, and n8n's 155,000-file layer took 105 s in the device profile on a
+  desktop (15 s natively); now 18 s. Directory modes and times are set when the layer is
+  done, as GNU tar does, since the runtime's root is bound by permission bits. Stored under
+  `/var/lib/lampara-docker` of the system.
 - **Containers:** a container's root is a copy of its image's root. Its processes run in it
   through **a real `chroot`** in the runtime: `chroot(dir)` moves the calling process's root to
   `dir` (its root descriptor), and every program it then runs stays there.
@@ -134,13 +140,47 @@ Found running n8n's stack (`get.n8n.io`: six services, ghcr.io and Docker Hub) a
 - `sandbox-runner` (n8n's AI sandbox) runs Docker inside Docker, privileged: no Docker daemon
   can run inside a container here; n8n itself runs and answers on 5678.
 
+Found by testing Docker on ten distributions as a normal user (2026-12-05):
+- Downloads need `curl`. Busybox wget's TLS checks no certificate. Against some of Docker
+  Hub's servers it failed with "bad MAC", which pulls reported as "pull access denied". A
+  system without `curl` (Ubuntu Base, Alpine, Kali, Void and Chimera images) gets it from its
+  own package manager the first time an image is pulled. The pull shows "Installing curl".
+- The port relay's threads fall back to the default stack size when a C library refuses
+  128 KiB. A glibc build of the engine refused it, so every connection to a published port
+  was reset. A relay that cannot start, and an unreachable container, are now logged.
+- The app starts the engine once a command installs Docker in a running session. Before,
+  `docker` said "failed to connect to the docker API" until the app was reopened.
+
+- `--read-only` and read-only volumes (`:ro`) are enforced by the runtime (`LAMPARA_RO`):
+  writes there get EROFS, and volumes and tmpfs under a read-only root stay writable.
+- Each container has its own hostname. `uname` answers it (`LAMPARA_HOSTNAME`), as a UTS
+  namespace would, and `--network host` keeps the phone's.
+- Two processes, as Docker's engine has.
+  - `dockerd` answers the API on `/run/docker.sock` (`root:docker` 0660) and passes each
+    connection to `containerd`.
+  - `containerd` is the engine itself: it runs, supervises and reaps every container, on
+    `/run/lampara-containerd.sock`.
+  - The engine starts dockerd (itself with `--dockerd`) and starts it again if it ends.
+- The memory controller (`cgroup.c`). Android gives apps no cgroups, so the engine does the
+  memory controller's work itself.
+  - Every 250 ms it measures each container's resident memory.
+  - A container over `--memory` is killed as by the OOM killer: exit 137, `OOMKilled`, an
+    `oom` event.
+  - It writes the cgroup v2 files that show this, and `/sys/fs/cgroup` reads them through
+    the runtime (`LAMPARA_CGROUP`).
+    - A container sees its own cgroup: `memory.max`, `memory.current`, `memory.events`, ...
+    - The system sees the root and `system.slice/docker-<id>.scope`.
+  - Only `memory` is listed as a controller.
+  - Between two measurements a container may go over its limit briefly.
+  - `docker info` reports cgroup v2 with memory limits.
+
 Not supported, or different from Docker:
 - No isolation between containers or from the system (no namespaces on Android): a container
   sees the system's processes, and resource limits are accepted and not enforced.
 - `docker push`, `docker buildx`, BuildKit-only Dockerfile features (`RUN --mount`, heredocs);
   build has no layer cache (every build runs every step).
-- File ownership is not stored by the runtime (every file shows as root), so `--chown` and a
-  container's `chown` do not persist.
-- A container's `hostname` is the phone's (no UTS namespace); its `/etc/hostname` and
-  `$HOSTNAME` are its own.
+- CPU and pid limits are accepted and not enforced: only memory has a controller (above).
+- No BuildKit (`docker buildx build`): the classic builder only.
+- The storage driver is `lampara-copy` (no overlay mounts).
+- There is no systemd. lampara-svc answers `systemctl`.
 - Images and containers are full copies (no overlay): each costs its size again.

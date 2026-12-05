@@ -13,7 +13,7 @@ import android.graphics.drawable.Drawable;
  * white plot ink. No glyphs stand in for icons.
  */
 final class Icons extends Drawable {
-    enum Kind { MENU, SEND, UP, DOWN, LEFT, RIGHT, LATEST }
+    enum Kind { MENU, SEND, UP, DOWN, LEFT, RIGHT, LATEST, MORE, PLUS, SETTINGS }
 
     private final Kind kind;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -23,8 +23,8 @@ final class Icons extends Drawable {
         this.kind = kind;
         paint.setStyle(Paint.Style.STROKE);
         paint.setStrokeWidth(strokePx);
-        paint.setStrokeCap(Paint.Cap.SQUARE);
-        paint.setStrokeJoin(Paint.Join.MITER);
+        paint.setStrokeCap(Paint.Cap.ROUND); // as the design's stroke icons
+        paint.setStrokeJoin(Paint.Join.ROUND);
         paint.setColor(color);
     }
 
@@ -65,6 +65,19 @@ final class Icons extends Drawable {
                 line(ox, oy, s, 12, 5, 12, 15);
                 chevron(ox, oy, s, 8, 11, 12, 15, 16, 11);
                 line(ox, oy, s, 6, 19, 18, 19);
+                break;
+            case MORE: // three dots, one above the other
+                for (float y : new float[] {5, 12, 19}) path.addCircle(ox + 12 * s, oy + y * s, s, Path.Direction.CW);
+                break;
+            case PLUS:
+                line(ox, oy, s, 12, 5, 12, 19);
+                line(ox, oy, s, 5, 12, 19, 12);
+                break;
+            case SETTINGS: // two sliders
+                line(ox, oy, s, 4, 7, 20, 7);
+                line(ox, oy, s, 4, 17, 20, 17);
+                path.addCircle(ox + 9 * s, oy + 7 * s, 2 * s, Path.Direction.CW);
+                path.addCircle(ox + 15 * s, oy + 17 * s, 2 * s, Path.Direction.CW);
                 break;
         }
     }

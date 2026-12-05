@@ -1,0 +1,183 @@
+#!/bin/sh
+# Lampara's sudo, for systems that do not have the real one installed.
+#
+# Lampara's terminal already runs as root, so there is nothing to elevate: this runs the
+# command, as sudo would, with sudo's usual options, so that guides and scripts written for a
+# desktop Linux ("sudo apt install ...") work as they are. -u runs as another user through su.
+# It lives in /.lampara/bin, last in PATH: install the real sudo (apt install sudo, apk add
+# sudo, dnf install sudo, pacman -S sudo) and that one is used instead.
+
+prog=sudo
+usage() {
+    cat >&2 <<'EOF'
+usage: sudo -h | -K | -k | -V
+usage: sudo -v [-k] [-u user]
+usage: sudo -l [-k] [-U user] [-u user] [command]
+usage: sudo [-bEHiknS] [-g group] [-u user] [command [arg ...]]
+usage: sudo [-bEHiknS] [-g group] [-u user] -i | -s [command [arg ...]]
+EOF
+}
+
+user=root keep_env=0 set_home=0 login=0 shell=0 list=0 background=0 stamp=0 nonint=0
+
+# Short options may be grouped (-iu dev, -Eu dev); those taking a value take the rest or the next word.
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --) shift; break ;;
+        --user=*) user="${1#--user=}" ;;
+        --user) shift; user="$1" ;;
+        --group=*|--prompt=*|--close-from=*|--chdir=*|--other-user=*) ;;
+        --group|--prompt|--close-from|--chdir|--other-user) shift ;;
+        --preserve-env|--preserve-env=*) keep_env=1 ;;
+        --set-home) set_home=1 ;;
+        --login) login=1 ;;
+        --shell) shell=1 ;;
+        --list) list=1 ;;
+        --background) background=1 ;;
+        --reset-timestamp|--remove-timestamp|--validate) stamp=1 ;;
+        --non-interactive) nonint=1 ;;
+        --stdin) ;;
+        --help) usage; exit 0 ;;
+        --version) echo "Sudo version 1.9 (Lampara's built-in sudo: the terminal already runs as root)"; exit 0 ;;
+        --*) echo "$prog: unrecognized option '$1'" >&2; usage; exit 1 ;;
+        -?*)
+            opts="${1#-}"
+            while [ -n "$opts" ]; do
+                o="${opts%"${opts#?}"}"
+                opts="${opts#?}"
+                case "$o" in
+                    h) usage; exit 0 ;;
+                    u|g|p|C|D|U)
+                        if [ -n "$opts" ]; then val="$opts"; opts=""
+                        else shift; val="$1"; fi
+                        [ "$o" = u ] && user="$val"
+                        ;;
+                    E) keep_env=1 ;;
+                    H) set_home=1 ;;
+                    i) login=1 ;;
+                    s) shell=1 ;;
+                    l) list=1 ;;
+                    b) background=1 ;;
+                    k|K|v) stamp=1 ;;
+                    n) nonint=1 ;;
+                    S|A|P) ;;
+                    V) echo "Sudo version 1.9 (Lampara's built-in sudo: the terminal already runs as root)"; exit 0 ;;
+                    *) echo "$prog: invalid option -- '$o'" >&2; usage; exit 1 ;;
+                esac
+            done
+            ;;
+        *) break ;;
+    esac
+    shift
+done
+
+# Not root: this sudo cannot raise anyone. Where the system's administrator tool is doas
+# (Chimera), the command goes to doas, which asks for the user's password; elsewhere the real
+# sudo is needed.
+if [ "$(id -u)" != 0 ]; then
+    if [ -x /usr/bin/doas ]; then
+        if [ $# -eq 0 ] && [ "$login" = 0 ] && [ "$shell" = 0 ]; then
+            [ "$stamp" = 1 ] && exec doas -L
+            usage
+            exit 1
+        fi
+        [ "$list" = 1 ] && { echo "$prog: doas has no list of rules to show: see /etc/doas.conf" >&2; exit 1; }
+        n=""; [ "$nonint" = 1 ] && n="-n"
+        if [ $# -eq 0 ]; then exec doas $n -u "$user" -s; fi
+        if [ "$login" = 1 ] || [ "$shell" = 1 ]; then
+            q=""
+            for a in "$@"; do q="$q '$(printf '%s' "$a" | sed "s/'/'\\\\''/g")'"; done
+            exec doas $n -u "$user" /bin/sh -c "${q# }"
+        fi
+        exec doas $n -u "$user" "$@"
+    fi
+    echo "$prog: Lampara's built-in sudo only works for root. Install the real sudo as root (apt install sudo) for other users." >&2
+    exit 1
+fi
+
+if [ "$list" = 1 ]; then
+    if [ $# -gt 0 ]; then command -v -- "$1"; exit $?; fi
+    echo "User root may run the following commands on $(hostname 2>/dev/null || echo localhost):"
+    echo "    (ALL : ALL) ALL"
+    exit 0
+fi
+
+if [ $# -eq 0 ] && [ "$login" = 0 ] && [ "$shell" = 0 ]; then
+    # -k, -K and -v alone manage sudo's password cache: there is none here, so they succeed.
+    [ "$stamp" = 1 ] && exit 0
+    usage
+    exit 1
+fi
+
+# The target user's numeric id, home and shell, from /etc/passwd.
+case "$user" in
+    '#'*) entry="$(awk -F: -v u="${user#\#}" '$3 == u' /etc/passwd 2>/dev/null | head -n 1)" ;;
+    *) entry="$(awk -F: -v u="$user" '$1 == u' /etc/passwd 2>/dev/null | head -n 1)" ;;
+esac
+if [ -z "$entry" ]; then
+    echo "$prog: unknown user $user" >&2
+    exit 1
+fi
+name="$(echo "$entry" | cut -d: -f1)"
+uid="$(echo "$entry" | cut -d: -f3)"
+home="$(echo "$entry" | cut -d: -f6)"
+ushell="$(echo "$entry" | cut -d: -f7)"
+[ -x "$ushell" ] || ushell=/bin/sh
+
+if [ $# -gt 0 ] && [ "$login" = 0 ] && [ "$shell" = 0 ]; then
+    case "$1" in
+        */*) [ -e "$1" ] || { echo "$prog: $1: command not found" >&2; exit 1; } ;;
+        *) command -v -- "$1" >/dev/null 2>&1 || { echo "$prog: $1: command not found" >&2; exit 1; } ;;
+    esac
+fi
+
+# The words of the command, quoted for a shell's -c.
+quoted=""
+for a in "$@"; do
+    quoted="$quoted '$(printf '%s' "$a" | sed "s/'/'\\\\''/g")'"
+done
+
+export SUDO_USER=root SUDO_UID=0 SUDO_GID=0 SUDO_COMMAND="$*"
+
+run() {
+    if [ "$background" = 1 ]; then "$@" & exit 0; fi
+    exec "$@"
+}
+
+if [ "$uid" = 0 ]; then
+    # Root already: run it here, with sudo's environment choices.
+    if [ "$set_home" = 1 ] || [ "$login" = 1 ]; then export HOME="$home"; fi
+    if [ "$login" = 1 ]; then
+        cd "$home" 2>/dev/null || true
+        if [ $# -gt 0 ]; then run "$ushell" -l -c "${quoted# }"; fi
+        run "$ushell" -l
+    fi
+    if [ "$shell" = 1 ]; then
+        sh_="${SHELL:-$ushell}"
+        [ -x "$sh_" ] || sh_="$ushell"
+        if [ $# -gt 0 ]; then run "$sh_" -c "${quoted# }"; fi
+        run "$sh_"
+    fi
+    run "$@"
+fi
+
+# Another user: through su, which root may use for anyone without a password.
+if ! command -v su >/dev/null 2>&1; then
+    echo "$prog: su is not installed, so cannot run as $name. Install the real sudo (apt install sudo)." >&2
+    exit 1
+fi
+# Every option before the user's name: busybox's su (Alpine) reads none after it.
+keep=""
+[ "$keep_env" = 1 ] && [ "$login" = 0 ] && keep="-m"
+sh_="${SHELL:-$ushell}"
+[ -x "$sh_" ] || sh_="$ushell"
+if [ "$login" = 1 ]; then
+    if [ $# -gt 0 ]; then run su -l -s "$ushell" -c "${quoted# }" "$name"; fi
+    run su -l -s "$ushell" "$name"
+fi
+if [ "$shell" = 1 ] && [ $# -eq 0 ]; then
+    run su $keep -s "$sh_" "$name"
+fi
+[ "$set_home" = 1 ] && export HOME="$home"
+here="'$(pwd | sed "s/'/'\\\\''/g")'"
+run su $keep -s /bin/sh -c "cd $here 2>/dev/null; exec ${quoted# }" "$name"

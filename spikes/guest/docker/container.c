@@ -89,6 +89,9 @@ static void save(struct container *c) {
     json_quote(&b, c->ports_json);
     buf_puts(&b, ",\"Binds\":");
     json_quote(&b, c->binds);
+    buf_puts(&b, ",\"ROPaths\":");
+    json_quote(&b, c->ro_paths ? c->ro_paths : "");
+    buf_printf(&b, ",\"ReadOnly\":%d,\"OOMKilled\":%d,\"OOMKills\":%d", c->read_only, c->oom_killed, c->oom_kills);
     buf_puts(&b, ",\"MountsJSON\":");
     json_quote(&b, c->mounts_json);
     buf_puts(&b, ",\"Volumes\":");
@@ -139,6 +142,10 @@ static struct container *load_one(const char *id) {
     snprintf(c->restart, sizeof c->restart, "%s", json_str(j, "Restart") ? json_str(j, "Restart") : "no");
     c->binds = strdup(json_str(j, "Binds") ? json_str(j, "Binds") : "");
     c->mounts_json = strdup(json_str(j, "MountsJSON") ? json_str(j, "MountsJSON") : "[]");
+    c->ro_paths = strdup(json_str(j, "ROPaths") ? json_str(j, "ROPaths") : "");
+    c->read_only = (int)json_num(j, "ReadOnly", 0);
+    c->oom_killed = (int)json_num(j, "OOMKilled", 0);
+    c->oom_kills = (int)json_num(j, "OOMKills", 0);
     c->volumes = strdup(json_str(j, "Volumes") ? json_str(j, "Volumes") : "\n");
     snprintf(c->ip, sizeof c->ip, "%s", json_str(j, "IP") ? json_str(j, "IP") : "");
     snprintf(c->hostname, sizeof c->hostname, "%s", json_str(j, "Hostname") ? json_str(j, "Hostname") : "");
@@ -563,7 +570,7 @@ many:
 
 // Makes the volumes, the mount points in the container's root and the runtime's table.
 static int prepare_mounts(struct container *c, struct mnt *m, int n, const char *root, char *err, size_t errn) {
-    struct buf binds = {0}, mj = {0}, vols = {0};
+    struct buf binds = {0}, mj = {0}, vols = {0}, rop = {0};
     buf_puts(&mj, "[");
     buf_puts(&vols, "\n");
     for (int i = 0; i < n; i++) {
@@ -577,6 +584,7 @@ static int prepare_mounts(struct container *c, struct mnt *m, int n, const char 
             buf_printf(&mj, "%s{\"Type\":\"tmpfs\",\"Source\":\"\",\"Destination\":", mj.len > 1 ? "," : "");
             json_quote(&mj, m[i].dst);
             buf_puts(&mj, ",\"Mode\":\"\",\"RW\":true,\"Propagation\":\"\"}");
+            buf_printf(&rop, "%s%s=rw", rop.len ? ";" : "", m[i].dst); // writable under --read-only
             continue;
         }
         if (!strcmp(m[i].type, "volume")) {
@@ -626,6 +634,7 @@ static int prepare_mounts(struct container *c, struct mnt *m, int n, const char 
             }
         }
         buf_printf(&binds, "%s%s=%s", binds.len ? ";" : "", m[i].dst, m[i].src);
+        buf_printf(&rop, "%s%s=%s", rop.len ? ";" : "", m[i].dst, m[i].rw ? "rw" : "ro");
         buf_printf(&mj, "%s{\"Type\":\"%s\",", mj.len > 1 ? "," : "", m[i].type);
         if (m[i].name[0]) {
             buf_puts(&mj, "\"Name\":");
@@ -642,6 +651,8 @@ static int prepare_mounts(struct container *c, struct mnt *m, int n, const char 
     }
     buf_puts(&mj, "]");
     c->binds = strdup(binds.p ? binds.p : "");
+    c->ro_paths = strdup(rop.p ? rop.p : "");
+    buf_free(&rop);
     c->mounts_json = strdup(mj.p);
     c->volumes = strdup(vols.p);
     buf_free(&binds);
@@ -649,6 +660,7 @@ static int prepare_mounts(struct container *c, struct mnt *m, int n, const char 
     buf_free(&vols);
     return 0;
 fail:
+    buf_free(&rop);
     // Anonymous volumes made for it go with it.
     for (int i = 0; i < n; i++) {
         if (!strcmp(m[i].type, "volume") && m[i].name[0] && volume_anonymous(m[i].name)) {
@@ -773,6 +785,7 @@ int container_create(const char *name, struct json *body, struct buf *out, char 
     c->stdin_once = json_bool(body, "StdinOnce", 0);
     struct json *hc = json_get(body, "HostConfig");
     c->auto_remove = json_bool(hc, "AutoRemove", 0);
+    c->read_only = json_bool(hc, "ReadonlyRootfs", 0);
     const char *rp = json_str(json_get(hc, "RestartPolicy"), "Name");
     snprintf(c->restart, sizeof c->restart, "%s", rp && *rp ? rp : "no");
     // Network: its own address on a network (bridge by default), or the system's (host).
@@ -1040,6 +1053,14 @@ pid_t container_launch(struct container *c, char **argv, char **env, const char 
     }
     char root[400];
     cdir(c, "rootfs", root, sizeof root);
+    // LAMPARA_RO, built before the fork (the child only sets it): a read-only root, then each
+    // mount as it was asked (volumes and tmpfs under a read-only root stay writable).
+    char ro_env[4096] = "";
+    {
+        int any_ro = c->read_only || (c->ro_paths && strstr(c->ro_paths, "=ro"));
+        if (any_ro) snprintf(ro_env, sizeof ro_env, "%s%s%s", c->read_only ? "/=ro" : "",
+                             c->read_only && c->ro_paths && c->ro_paths[0] ? ";" : "", c->ro_paths ? c->ro_paths : "");
+    }
     pid_t pid = fork();
     if (pid < 0) {
         snprintf(err, errn, "fork: %s", strerror(errno));
@@ -1103,6 +1124,13 @@ pid_t container_launch(struct container *c, char **argv, char **env, const char 
             if (tty) setenv("TERM", "xterm", 0);
             if (c->ports[0]) setenv("LAMPARA_PORTS", c->ports, 1);
             if (c->binds && c->binds[0]) setenv("LAMPARA_BINDS", c->binds, 1);
+            // --read-only and read-only volumes, refused by the runtime (EROFS); the
+            // container's own hostname, answered by uname (not with the host's network).
+            if (ro_env[0]) setenv("LAMPARA_RO", ro_env, 1);
+            if (strcmp(c->netmode, "host") && c->hostname[0]) setenv("LAMPARA_HOSTNAME", c->hostname, 1);
+            // Its own cgroup at /sys/fs/cgroup (cgroup.c writes it): limits Java, Node and
+            // others size themselves by, and the limit the engine enforces.
+            setenv("LAMPARA_CGROUP", "/.lampara-cgroup", 1);
             set_user(user);
             if (!getenv("HOME")) setenv("HOME", "/root", 1);
             what = "chdir";
@@ -1436,6 +1464,9 @@ static void health_start(struct container *c) {
 int container_start(struct container *c, char *err, size_t errn) {
     if (c->running) return 304;
     int in, out, errfd;
+    c->oom_killed = c->oom_killed_now = 0;
+    c->mem_peak = 0;
+    cgroup_prepare(c);
     if (proxy_start(c, err, errn) != 0) return 500;
     pid_t pid = container_launch(c, c->argv, c->env, c->workdir, c->user, c->tty, &in, &out, &errfd, err, errn);
     if (pid < 0) {
@@ -1604,9 +1635,10 @@ static void state_json(struct container *c, struct buf *b) {
     iso_time(c->started, started, sizeof started);
     iso_time(c->finished, finished, sizeof finished);
     const char *status = c->running ? "running" : c->started ? "exited" : "created";
-    buf_printf(b, "{\"Status\":\"%s\",\"Running\":%s,\"Paused\":%s,\"Restarting\":false,\"OOMKilled\":false,"
+    buf_printf(b, "{\"Status\":\"%s\",\"Running\":%s,\"Paused\":%s,\"Restarting\":false,\"OOMKilled\":%s,"
                   "\"Dead\":false,\"Pid\":%d,\"ExitCode\":%d,\"Error\":\"\",\"StartedAt\":\"%s\",\"FinishedAt\":\"%s\"}",
-               c->frozen ? "paused" : status, c->running ? "true" : "false", c->frozen ? "true" : "false", c->running ? c->pid : 0, c->exit_code,
+               c->frozen ? "paused" : status, c->running ? "true" : "false", c->frozen ? "true" : "false", c->oom_killed ? "true" : "false",
+               c->running ? c->pid : 0, c->exit_code,
                c->started ? started : "0001-01-01T00:00:00Z", c->finished ? finished : "0001-01-01T00:00:00Z");
     if (c->health[0]) {
         b->len--;  // the closing brace

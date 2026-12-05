@@ -36,6 +36,31 @@ really root rely on more than the uid number:
 ## Consequences
 
 - `apt install sudo` works, and so do `sudo`, `sudo -u nobody` and `su nobody`.
+- File owners are recorded. To the kernel every file is the app's.
+  - `chown` stores the owner in a `user.lampara.owner` extended attribute, and `stat` shows it.
+  - A file with no record is root's, as a distribution's files are.
+  - A normal user's new files and directories are recorded as theirs. `open` tries `O_EXCL`
+    first to tell a new file from an existing one.
+  - Sockets and FIFOs are recorded on their directory, as `user.lampara.owner.<name>`.
+  - As on Linux, a normal user cannot give files away (EPERM), and chown clears set-user-ID.
+  - Recording starts with a system's first chown (marker `/.lampara/owners`). Systems from
+    before get their user's home recorded once by the app.
+  - Before this, a normal user saw every file as their own (`/usr/bin/sudo`: "joseph"), and
+    chown changed nothing.
+- Supplementary groups pass to every program: `--ids` carries them
+  (`r:e:s:rg:eg:sg:g1,g2`), and the app starts a user's shell with their `/etc/group`
+  memberships. Before, `id` showed only the primary group, and `sudo` and `docker` groups
+  were "not active in this terminal".
+- Execute-only programs run for every user. The kernel runs a program its caller may execute
+  without reading it, but the loader must read it to load it. Fedora's and Rocky's sudo is
+  `---s--x--x`, and a normal user's `sudo` failed with "Permission denied". `open_program`
+  opens such a file with the owner's read bit added for the one call, for any identity.
+  Nothing else gains read access. A desktop check covers it.
+- Before the real sudo is installed, `sudo` still works: the minimal images ship without it,
+  and guides assume it. The app puts a small one in `/.lampara/bin` (`assets/sudo`), last in
+  PATH. The terminal is already root, so it runs the command, takes sudo's usual options
+  (`-E -H -i -s -n -k -v -l -b`), and runs `-u <user>` through `su`. For a non-root caller it
+  refuses and points to the real sudo. Once the real sudo is installed, it's found first.
 - Root writes and changes its read-only files and directories, and their modes are unchanged
   afterwards.
 - Checks run in all three desktop modes. The previous runtime fails them.
