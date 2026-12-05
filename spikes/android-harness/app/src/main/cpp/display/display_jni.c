@@ -21,6 +21,8 @@
 #include <jni.h>
 #include <pthread.h>
 #include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
 #include <unistd.h>
 
 // Android's SurfaceControl (API 29, libandroid). Its NDK header is C++ (references), so the
@@ -99,6 +101,7 @@ static void on_complete(void *ctx, ASurfaceTransactionStats *st) {
 // What a frame costs the server here (the transaction, built and applied), logged every 600
 // frames (logcat, tag lampara-display).
 static double cost_sum, cost_max;
+static char stats_path[512];   // <socket's directory>/hardware-frames.log: readable from Linux too
 static int cost_n;
 static double mono_ms(void) {
     struct timespec ts;
@@ -138,6 +141,13 @@ static void present_hw(void *ctx, void *hw, int fence, int width, int height, vo
     if (++cost_n == 600) {
         __android_log_print(ANDROID_LOG_INFO, "lampara-display", "hardware frames: %.3f ms each on average, %.3f ms at most (%d frames)",
                             cost_sum / cost_n, cost_max, cost_n);
+        if (stats_path[0]) {
+            FILE *f = fopen(stats_path, "a");
+            if (f) {
+                fprintf(f, "hardware frames: %.3f ms each on average, %.3f ms at most (%d frames)\n", cost_sum / cost_n, cost_max, cost_n);
+                fclose(f);
+            }
+        }
         cost_sum = cost_max = 0;
         cost_n = 0;
     }
@@ -197,6 +207,9 @@ JNIEXPORT jint JNICALL Java_dev_lampara_spike_Display_start(JNIEnv *env, jclass 
     (void)cls;
     ld_set_platform(&PLATFORM);
     const char *p = (*env)->GetStringUTFChars(env, path, NULL);
+    const char *slash = strrchr(p, '/');
+    if (slash && (size_t)(slash - p) < sizeof stats_path - 32)
+        snprintf(stats_path, sizeof stats_path, "%.*s/hardware-frames.log", (int)(slash - p), p);
     jsize n = (*env)->GetArrayLength(env, keymap);
     jbyte *k = (*env)->GetByteArrayElements(env, keymap, NULL);
     int r = ld_start(p, w, h, (const char *)k, (size_t)n);
