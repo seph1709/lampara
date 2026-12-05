@@ -12,14 +12,161 @@
 //   void stop()                         (ends the server; every client is disconnected)
 #include "display.h"
 
+#include <android/hardware_buffer.h>
+#include <android/log.h>
+#include <dlfcn.h>
+#include <time.h>
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
 #include <jni.h>
 #include <pthread.h>
 #include <stdlib.h>
+#include <unistd.h>
+
+// Android's SurfaceControl (API 29, libandroid). Its NDK header is C++ (references), so the
+// few functions used here are declared for C: a reference is passed as a pointer.
+typedef struct ASurfaceControl ASurfaceControl;
+typedef struct ASurfaceTransaction ASurfaceTransaction;
+typedef struct ASurfaceTransactionStats ASurfaceTransactionStats;
+ASurfaceControl *ASurfaceControl_createFromWindow(ANativeWindow *parent, const char *name);
+void ASurfaceControl_release(ASurfaceControl *sc);
+ASurfaceTransaction *ASurfaceTransaction_create(void);
+void ASurfaceTransaction_delete(ASurfaceTransaction *t);
+void ASurfaceTransaction_apply(ASurfaceTransaction *t);
+void ASurfaceTransaction_setOnComplete(ASurfaceTransaction *t, void *ctx, void (*fn)(void *, ASurfaceTransactionStats *));
+int ASurfaceTransactionStats_getPreviousReleaseFenceFd(ASurfaceTransactionStats *st, ASurfaceControl *sc);
+void ASurfaceTransaction_reparent(ASurfaceTransaction *t, ASurfaceControl *sc, ASurfaceControl *parent);
+void ASurfaceTransaction_setVisibility(ASurfaceTransaction *t, ASurfaceControl *sc, int8_t visibility);
+void ASurfaceTransaction_setZOrder(ASurfaceTransaction *t, ASurfaceControl *sc, int32_t z);
+void ASurfaceTransaction_setBuffer(ASurfaceTransaction *t, ASurfaceControl *sc, AHardwareBuffer *b, int fence);
+void ASurfaceTransaction_setGeometry(ASurfaceTransaction *t, ASurfaceControl *sc, const ARect *src, const ARect *dst, int32_t transform);
+void ASurfaceTransaction_setBufferTransparency(ASurfaceTransaction *t, ASurfaceControl *sc, int8_t transparency);
+#define VISIBILITY_HIDE 0
+#define VISIBILITY_SHOW 1
+#define TRANSPARENCY_OPAQUE 2
 
 static ANativeWindow *window;
 static int geom_w, geom_h;
+static int view_w, view_h;     // the window's own size, before the frames' geometry is set
+
+// Hardware buffers (lampara_hardware_buffer_v1): a layer over the window that the display
+// hardware composes. Each frame is one transaction; when it completes, the buffer it replaced
+// goes back to the server with its release fence, and frame callbacks follow.
+static ASurfaceControl *layer;
+static pthread_mutex_t layer_lock = PTHREAD_MUTEX_INITIALIZER;   // completions run on binder threads
+static void *layer_cookie;     // the server's cookie for the buffer the layer holds
+
+static void *hw_import(int sock, int width, int height) {
+    AHardwareBuffer *b = NULL;
+    int r = AHardwareBuffer_recvHandleFromUnixSocket(sock, &b);
+    close(sock);
+    if (r != 0 || !b) return NULL;
+    AHardwareBuffer_Desc d;
+    AHardwareBuffer_describe(b, &d);
+    if ((int)d.width != width || (int)d.height != height) {
+        AHardwareBuffer_release(b);
+        return NULL;
+    }
+    return b;
+}
+
+static void hw_free(void *hw) { AHardwareBuffer_release(hw); }
+
+static const struct ld_platform PLATFORM = {hw_import, hw_free};
+
+// Android 12 and later say when a transaction is latched (taken for the next refresh): the
+// moment for the client's next frame, Wayland's frame callback. Before, when it is complete.
+static void (*set_on_commit)(ASurfaceTransaction *, void *, void (*)(void *, ASurfaceTransactionStats *));
+static pthread_once_t on_commit_once = PTHREAD_ONCE_INIT;
+static void find_on_commit(void) {
+    void *lib = dlopen("libandroid.so", RTLD_NOW | RTLD_NOLOAD);
+    if (lib) set_on_commit = (__typeof__(set_on_commit))dlsym(lib, "ASurfaceTransaction_setOnCommit");
+}
+
+static void on_commit(void *ctx, ASurfaceTransactionStats *st) {
+    (void)ctx; (void)st;
+    ld_hw_presented();
+}
+
+static void on_complete(void *ctx, ASurfaceTransactionStats *st) {
+    // ctx: the cookie of the buffer this transaction replaced (or NULL).
+    pthread_mutex_lock(&layer_lock);
+    if (ctx) ld_hw_released(ctx, layer ? ASurfaceTransactionStats_getPreviousReleaseFenceFd(st, layer) : -1);
+    pthread_mutex_unlock(&layer_lock);
+    if (!set_on_commit) ld_hw_presented();
+}
+
+// What a frame costs the server here (the transaction, built and applied), logged every 600
+// frames (logcat, tag lampara-display).
+static double cost_sum, cost_max;
+static int cost_n;
+static double mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
+}
+
+static void present_hw(void *ctx, void *hw, int fence, int width, int height, void *cookie) {
+    (void)ctx;
+    if (!layer) {
+        if (fence >= 0) close(fence);
+        ld_hw_released(cookie, -1);
+        return;
+    }
+    pthread_once(&on_commit_once, find_on_commit);
+    double t0 = mono_ms();
+    // Fitted to the window, centred, its aspect kept.
+    int dw = view_w, dh = view_h;
+    if ((long)width * view_h > (long)height * view_w) dh = (int)((long)view_w * height / width);
+    else dw = (int)((long)view_h * width / height);
+    ARect src = {0, 0, width, height};
+    ARect dst = {(view_w - dw) / 2, (view_h - dh) / 2, (view_w - dw) / 2 + dw, (view_h - dh) / 2 + dh};
+    ASurfaceTransaction *t = ASurfaceTransaction_create();
+    ASurfaceTransaction_setBuffer(t, layer, hw, fence);
+    ASurfaceTransaction_setGeometry(t, layer, &src, &dst, 0);
+    ASurfaceTransaction_setBufferTransparency(t, layer, TRANSPARENCY_OPAQUE);
+    ASurfaceTransaction_setZOrder(t, layer, 1);
+    ASurfaceTransaction_setVisibility(t, layer, VISIBILITY_SHOW);
+    ASurfaceTransaction_setOnComplete(t, layer_cookie, on_complete);
+    if (set_on_commit) set_on_commit(t, NULL, on_commit);
+    layer_cookie = cookie;
+    ASurfaceTransaction_apply(t);
+    ASurfaceTransaction_delete(t);
+    double c = mono_ms() - t0;
+    cost_sum += c;
+    if (c > cost_max) cost_max = c;
+    if (++cost_n == 600) {
+        __android_log_print(ANDROID_LOG_INFO, "lampara-display", "hardware frames: %.3f ms each on average, %.3f ms at most (%d frames)",
+                            cost_sum / cost_n, cost_max, cost_n);
+        cost_sum = cost_max = 0;
+        cost_n = 0;
+    }
+}
+
+// The layer is hidden; the buffer it holds goes back when the next one replaces it, or when
+// the layer goes with its window.
+static void hide_hw(void *ctx) {
+    (void)ctx;
+    if (!layer) return;
+    ASurfaceTransaction *t = ASurfaceTransaction_create();
+    ASurfaceTransaction_setVisibility(t, layer, VISIBILITY_HIDE);
+    ASurfaceTransaction_apply(t);
+    ASurfaceTransaction_delete(t);
+}
+
+static void layer_drop(void) {
+    if (!layer) return;
+    ASurfaceTransaction *t = ASurfaceTransaction_create();
+    ASurfaceTransaction_reparent(t, layer, NULL);
+    ASurfaceTransaction_apply(t);
+    ASurfaceTransaction_delete(t);
+    pthread_mutex_lock(&layer_lock);
+    ASurfaceControl_release(layer);
+    layer = NULL;
+    pthread_mutex_unlock(&layer_lock);
+    if (layer_cookie) ld_hw_released(layer_cookie, -1);
+    layer_cookie = NULL;
+}
 
 static uint32_t *lock_window(void *ctx, int w, int h, int *stride) {
     (void)ctx;
@@ -44,10 +191,11 @@ static void post_window(void *ctx) {
     ANativeWindow_unlockAndPost(window);
 }
 
-static const struct ld_target TARGET = {NULL, lock_window, post_window};
+static const struct ld_target TARGET = {NULL, lock_window, post_window, present_hw, hide_hw};
 
 JNIEXPORT jint JNICALL Java_dev_lampara_spike_Display_start(JNIEnv *env, jclass cls, jstring path, jint w, jint h, jbyteArray keymap) {
     (void)cls;
+    ld_set_platform(&PLATFORM);
     const char *p = (*env)->GetStringUTFChars(env, path, NULL);
     jsize n = (*env)->GetArrayLength(env, keymap);
     jbyte *k = (*env)->GetByteArrayElements(env, keymap, NULL);
@@ -61,6 +209,7 @@ JNIEXPORT void JNICALL Java_dev_lampara_spike_Display_stop(JNIEnv *env, jclass c
     (void)env; (void)cls;
     ld_set_target(NULL);
     ld_stop(); // the clients are disconnected: Xwayland, and with it the whole desktop, ends
+    layer_drop();
     if (window) {
         ANativeWindow_release(window);
         window = NULL;
@@ -71,6 +220,7 @@ JNIEXPORT void JNICALL Java_dev_lampara_spike_Display_stop(JNIEnv *env, jclass c
 JNIEXPORT void JNICALL Java_dev_lampara_spike_Display_setSurface(JNIEnv *env, jclass cls, jobject surface) {
     (void)cls;
     ld_set_target(NULL); // waits for a frame in progress: the old window is free after this
+    layer_drop();
     if (window) {
         ANativeWindow_release(window);
         window = NULL;
@@ -78,7 +228,12 @@ JNIEXPORT void JNICALL Java_dev_lampara_spike_Display_setSurface(JNIEnv *env, jc
     geom_w = geom_h = 0;
     if (surface) {
         window = ANativeWindow_fromSurface(env, surface);
-        if (window) ld_set_target(&TARGET);
+        if (window) {
+            view_w = ANativeWindow_getWidth(window);
+            view_h = ANativeWindow_getHeight(window);
+            layer = ASurfaceControl_createFromWindow(window, "lampara-hardware-buffers");
+            ld_set_target(&TARGET);
+        }
     }
 }
 

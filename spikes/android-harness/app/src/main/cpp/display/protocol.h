@@ -31,6 +31,7 @@ enum iface {
     IF_WP_VIEWPORT,
     IF_ZXDG_OUTPUT_MANAGER_V1,
     IF_ZXDG_OUTPUT_V1,
+    IF_LAMPARA_HARDWARE_BUFFER_V1,
     IF_COUNT
 };
 
@@ -518,6 +519,12 @@ static const char *const zxdg_output_manager_v1_requests[] = {"", "no"};
 #define ZXDG_OUTPUT_V1_EVT_DESCRIPTION 4
 static const char *const zxdg_output_v1_requests[] = {""};
 
+#define LAMPARA_HARDWARE_BUFFER_V1_REQ_DESTROY 0
+#define LAMPARA_HARDWARE_BUFFER_V1_REQ_CREATE_BUFFER 1
+#define LAMPARA_HARDWARE_BUFFER_V1_REQ_SET_ACQUIRE_FENCE 2
+#define LAMPARA_HARDWARE_BUFFER_V1_ERROR_BAD_BUFFER 0
+static const char *const lampara_hardware_buffer_v1_requests[] = {"", "nhii", "oh"};
+
 struct iface_info { const char *name; int version; int nrequests; const char *const *requests; };
 static const struct iface_info IFACES[IF_COUNT] = {
     {"wl_display", 1, 2, wl_display_requests},
@@ -549,4 +556,5 @@ static const struct iface_info IFACES[IF_COUNT] = {
     {"wp_viewport", 1, 3, wp_viewport_requests},
     {"zxdg_output_manager_v1", 3, 2, zxdg_output_manager_v1_requests},
     {"zxdg_output_v1", 3, 1, zxdg_output_v1_requests},
+    {"lampara_hardware_buffer_v1", 1, 3, lampara_hardware_buffer_v1_requests},
 };

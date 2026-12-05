@@ -15,7 +15,28 @@ struct ld_target {
     void *ctx;
     uint32_t *(*lock)(void *ctx, int width, int height, int *stride);
     void (*post)(void *ctx);
+    // Hardware buffers (lampara_hardware_buffer_v1), where the platform has them: shown by the
+    // display hardware as they are, over the frame. present_hw takes the buffer (from
+    // ld_platform.hw_import) and an acquire fence (-1: none; the target owns it); when the
+    // display is done with the buffer it replaces, the platform calls ld_hw_released with that
+    // one's cookie, and ld_hw_presented when this one is on screen. hide_hw takes it away.
+    void (*present_hw)(void *ctx, void *hw, int fence, int width, int height, void *cookie);
+    void (*hide_hw)(void *ctx);
 };
+
+// The platform's hardware buffers: hw_import reads one the client sent on `socket` (the
+// platform closes it), hw_free lets it go. NULL hw_import: the global is not offered.
+struct ld_platform {
+    void *(*hw_import)(int socket, int width, int height);
+    void (*hw_free)(void *hw);
+};
+// Before ld_start.
+void ld_set_platform(const struct ld_platform *p);
+
+// From any thread: the display is done with the buffer `cookie` once `fence` signals (-1:
+// already; the server owns the fence); the last presented buffer is on screen.
+void ld_hw_released(void *cookie, int fence);
+void ld_hw_presented(void);
 
 // Starts the server listening on the Unix socket `path` (a host path), for an output of
 // width x height logical pixels. `keymap` is an XKB keymap (text) for the keyboard.

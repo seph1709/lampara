@@ -106,7 +106,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "ld_start: %s\n", strerror(-r));
         return 1;
     }
-    struct ld_target t = {NULL, lock_fb, post_fb};
+    struct ld_target t = {.lock = lock_fb, .post = post_fb};
     ld_set_target(&t);
     printf("listening on %s\n", argv[1]);
     fflush(stdout);

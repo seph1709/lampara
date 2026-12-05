@@ -69,7 +69,9 @@ struct pool {
 
 struct buffer {
     struct object *obj; // NULL once the client destroyed it
-    struct pool *pool;
+    struct pool *pool;  // NULL for a hardware buffer
+    void *hw;           // the platform's hardware buffer (lampara_hardware_buffer_v1)
+    bool on_display;    // presented, until the display gives it back
     int32_t offset, width, height, stride;
     uint32_t format;
     int holders; // surfaces holding it as pending or current
@@ -98,6 +100,9 @@ struct surface {
     // pending (double-buffered) state
     struct buffer *pend_buf;
     bool pend_attached;
+    int pend_fence;           // lampara_hardware_buffer_v1.set_acquire_fence, -1: none
+    int fence;                // for the current buffer, until presented
+    bool hw_new;              // a hardware buffer committed, not presented yet
     int32_t pend_scale;
     struct cb *pend_frames;
     // current state
@@ -188,6 +193,9 @@ static struct surface *frame_list;
 static pthread_mutex_t target_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct ld_target target;
 static bool have_target;
+static struct ld_platform platform;
+static bool hw_shown;            // the display shows a hardware buffer now
+static bool hw_frames_pending;   // frame callbacks wait for ld_hw_presented
 
 // pointer and keyboard
 static double ptr_x, ptr_y;
@@ -419,16 +427,20 @@ static void buffer_hold(struct buffer *b) {
     if (b) b->holders++;
 }
 
+static void buffer_free(struct buffer *b) {
+    if (b->pool) pool_unref(b->pool);
+    if (b->hw && platform.hw_free) platform.hw_free(b->hw);
+    free(b);
+}
+
 static void buffer_drop(struct buffer *b) {
     if (!b) return;
-    if (--b->holders == 0 && !b->obj) {
-        pool_unref(b->pool);
-        free(b);
-    }
+    if (--b->holders == 0 && !b->obj) buffer_free(b);
 }
 
 static const uint8_t *buffer_pixels(struct buffer *b) {
     struct pool *p = b->pool;
+    if (!p) return NULL; // a hardware buffer: the display shows it, the CPU never reads it
     if (!p->data || (size_t)b->offset + (size_t)b->stride * (size_t)b->height > p->size) return NULL;
     return p->data + b->offset;
 }
@@ -593,8 +605,13 @@ static void surface_commit(struct surface *s) {
         s->buf = s->pend_buf; // the pending hold moves to current
         s->pend_buf = NULL;
         s->pend_attached = false;
+        if (s->fence >= 0) close(s->fence); // a hardware frame never shown
+        s->fence = s->pend_fence;
+        s->pend_fence = -1;
+        s->hw_new = s->buf && s->buf->hw;
         if (old && old != s->buf) {
-            if (old->obj) ev(old->obj, WL_BUFFER_EVT_RELEASE, "");
+            // A buffer the display shows is released when the display gives it back.
+            if (old->obj && !old->on_display) ev(old->obj, WL_BUFFER_EVT_RELEASE, "");
             buffer_drop(old);
         } else if (old) {
             buffer_drop(old); // the same buffer attached again: one hold is enough
@@ -795,10 +812,39 @@ static void send_frame_done(void) {
 
 static uint32_t last_frame_done;
 
+// The shown window's own surface holds a hardware buffer: the display hardware shows it, over
+// the frame, untouched. Returns whether it does (then the CPU frame is not drawn).
+static bool render_hw(void) {
+    struct xdg *top = shown_toplevel();
+    struct surface *s = top ? top->s : NULL;
+    struct buffer *b = s ? s->buf : NULL;
+    if (!b || !b->hw || !have_target || !target.present_hw) {
+        if (hw_shown && have_target && target.hide_hw) target.hide_hw(target.ctx);
+        hw_shown = false;
+        return false;
+    }
+    if (s->hw_new) {
+        s->hw_new = false;
+        buffer_hold(b); // the display's, until ld_hw_released
+        b->on_display = true;
+        int fence = s->fence;
+        s->fence = -1;
+        target.present_hw(target.ctx, b->hw, fence, b->width, b->height, b);
+        hw_shown = true;
+        hw_frames_pending = true;
+        __atomic_add_fetch(&frame_count, 1, __ATOMIC_RELAXED);
+    }
+    return true;
+}
+
 static void render(void) {
     dirty = false;
     layout();
     pthread_mutex_lock(&target_lock);
+    if (have_target && render_hw()) {
+        pthread_mutex_unlock(&target_lock);
+        return; // frame callbacks: when the display has it (ld_hw_presented)
+    }
     if (have_target) {
         int stride = 0;
         uint32_t *fb = target.lock(target.ctx, W, H, &stride);
@@ -1060,7 +1106,10 @@ struct global {
 static const struct global GLOBALS[] = {
     {IF_WL_COMPOSITOR}, {IF_WL_SUBCOMPOSITOR}, {IF_WL_SHM}, {IF_WL_OUTPUT}, {IF_WL_SEAT},
     {IF_WL_DATA_DEVICE_MANAGER}, {IF_XDG_WM_BASE}, {IF_WP_VIEWPORTER}, {IF_ZXDG_OUTPUT_MANAGER_V1},
+    {IF_LAMPARA_HARDWARE_BUFFER_V1}, // only where the platform has hardware buffers
 };
+
+static bool offered(enum iface f) { return f != IF_LAMPARA_HARDWARE_BUFFER_V1 || platform.hw_import; }
 #define NGLOBALS (sizeof GLOBALS / sizeof GLOBALS[0])
 
 static void send_output(struct object *o) {
@@ -1092,7 +1141,7 @@ static void bind_global(struct client *c, uint32_t name, const char *iface, uint
         return;
     }
     enum iface f = GLOBALS[name - 1].iface;
-    if (strcmp(iface, IFACES[f].name) != 0 || version == 0 || version > (uint32_t)IFACES[f].version) {
+    if (!offered(f) || strcmp(iface, IFACES[f].name) != 0 || version == 0 || version > (uint32_t)IFACES[f].version) {
         post_error(c, 2, WL_DISPLAY_ERROR_INVALID_OBJECT, "bad interface or version for global");
         return;
     }
@@ -1130,7 +1179,7 @@ static void req_display(struct client *c, struct object *o, int op, union arg *a
         if (!r) return;
         for (uint32_t i = 0; i < NGLOBALS; i++) {
             enum iface f = GLOBALS[i].iface;
-            ev(r, WL_REGISTRY_EVT_GLOBAL, "usu", i + 1, IFACES[f].name, (uint32_t)IFACES[f].version);
+            if (offered(f)) ev(r, WL_REGISTRY_EVT_GLOBAL, "usu", i + 1, IFACES[f].name, (uint32_t)IFACES[f].version);
         }
     }
 }
@@ -1421,6 +1470,50 @@ static void req_xdg(struct client *c, struct object *o, int op, union arg *a) {
     }
 }
 
+// lampara_hardware_buffer_v1: a wl_buffer around a hardware buffer the client sent on a
+// socket, and the acquire fence for a surface's next commit.
+static void req_hardware_buffer(struct client *c, struct object *o, int op, union arg *a) {
+    switch (op) {
+    case LAMPARA_HARDWARE_BUFFER_V1_REQ_DESTROY:
+        destroy_obj(o);
+        break;
+    case LAMPARA_HARDWARE_BUFFER_V1_REQ_CREATE_BUFFER: {
+        int sock = a[1].h;
+        a[1].h = -1; // taken: the platform closes it
+        void *hw = a[2].i > 0 && a[3].i > 0 && platform.hw_import ? platform.hw_import(sock, a[2].i, a[3].i) : NULL;
+        if (!platform.hw_import) close(sock);
+        if (!hw) {
+            post_error(c, o->id, LAMPARA_HARDWARE_BUFFER_V1_ERROR_BAD_BUFFER, "hardware buffer not received");
+            return;
+        }
+        struct buffer *b = calloc(1, sizeof *b);
+        if (!b) {
+            platform.hw_free(hw);
+            return;
+        }
+        b->hw = hw;
+        b->width = a[2].i;
+        b->height = a[3].i;
+        b->obj = new_obj(c, a[0].u, IF_WL_BUFFER, 1, b);
+        if (!b->obj) buffer_free(b);
+        break;
+    }
+    case LAMPARA_HARDWARE_BUFFER_V1_REQ_SET_ACQUIRE_FENCE: {
+        struct surface *s = surface_of(c, a[0].u);
+        int fd = a[1].h;
+        a[1].h = -1;
+        if (!s) {
+            close(fd);
+            post_error(c, o->id, WL_DISPLAY_ERROR_INVALID_OBJECT, "not a surface");
+            return;
+        }
+        if (s->pend_fence >= 0) close(s->pend_fence);
+        s->pend_fence = fd;
+        break;
+    }
+    }
+}
+
 static void req_other(struct client *c, struct object *o, int op, union arg *a) {
     switch (o->iface) {
     case IF_WL_REGISTRY:
@@ -1431,6 +1524,7 @@ static void req_other(struct client *c, struct object *o, int op, union arg *a) 
             struct surface *s = calloc(1, sizeof *s);
             if (!s) return;
             s->scale = s->pend_scale = 1;
+            s->pend_fence = s->fence = -1;
             s->vsw = s->vsh = -1;
             s->vdw = s->vdh = -1;
             s->obj = new_obj(c, a[0].u, IF_WL_SURFACE, o->version, s);
@@ -1441,6 +1535,9 @@ static void req_other(struct client *c, struct object *o, int op, union arg *a) 
         break;
     case IF_WL_REGION:
         if (op == WL_REGION_REQ_DESTROY) destroy_obj(o);
+        break;
+    case IF_LAMPARA_HARDWARE_BUFFER_V1:
+        req_hardware_buffer(c, o, op, a);
         break;
     case IF_WL_BUFFER:
         if (op == WL_BUFFER_REQ_DESTROY) destroy_obj(o);
@@ -1609,6 +1706,8 @@ static void destroy_data(struct object *o) {
         }
         for (struct subsurface *k = s->kids; k; k = k->next) k->parent = NULL;
         if (s->vp) s->vp->s = NULL;
+        if (s->pend_fence >= 0) close(s->pend_fence);
+        if (s->fence >= 0) close(s->fence);
         buffer_drop(s->pend_buf);
         buffer_drop(s->buf);
         for (struct cb *f = s->pend_frames; f;) {
@@ -1628,10 +1727,7 @@ static void destroy_data(struct object *o) {
     case IF_WL_BUFFER: {
         struct buffer *b = o->data;
         b->obj = NULL;
-        if (b->holders == 0) {
-            pool_unref(b->pool);
-            free(b);
-        }
+        if (b->holders == 0) buffer_free(b);
         break;
     }
     case IF_WL_SHM_POOL:
@@ -1955,12 +2051,63 @@ static void client_new(int fd) {
 
 // ------------------------------------------------------------------ commands from other threads
 
-enum cmd_kind { CMD_MOTION, CMD_BUTTON, CMD_AXIS, CMD_KEY, CMD_RESIZE, CMD_CLOSE, CMD_REDRAW };
+enum cmd_kind { CMD_MOTION, CMD_BUTTON, CMD_AXIS, CMD_KEY, CMD_RESIZE, CMD_CLOSE, CMD_REDRAW, CMD_HW_RELEASED,
+                CMD_HW_PRESENTED };
 
 struct cmd {
     enum cmd_kind kind;
     double a, b;
+    void *p;
+    int fd;
 };
+
+// A buffer the display gave back, released to its client when its fence signals.
+struct fence_wait {
+    struct buffer *b;
+    int fd;
+    struct fence_wait *next;
+};
+static struct fence_wait *fence_waits;
+
+static void hw_give_back(struct buffer *b) {
+    b->on_display = false;
+    // Released when no surface holds it any more (one that still shows it keeps it).
+    if (b->obj && b->holders == 1) ev(b->obj, WL_BUFFER_EVT_RELEASE, "");
+    buffer_drop(b);
+}
+
+static void hw_released(struct buffer *b, int fd) {
+    if (fd < 0) {
+        hw_give_back(b);
+        return;
+    }
+    struct fence_wait *w = calloc(1, sizeof *w);
+    struct epoll_event e = {.events = EPOLLIN, .data.ptr = w};
+    if (!w || epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &e) != 0) {
+        free(w);
+        close(fd);
+        hw_give_back(b); // cannot wait: as released (the fence was the display's courtesy)
+        return;
+    }
+    w->b = b;
+    w->fd = fd;
+    w->next = fence_waits;
+    fence_waits = w;
+}
+
+static bool fence_signalled(void *p) {
+    for (struct fence_wait **pw = &fence_waits; *pw; pw = &(*pw)->next) {
+        struct fence_wait *w = *pw;
+        if (w != p) continue;
+        *pw = w->next;
+        epoll_ctl(epfd, EPOLL_CTL_DEL, w->fd, NULL);
+        close(w->fd);
+        hw_give_back(w->b);
+        free(w);
+        return true;
+    }
+    return false;
+}
 
 static pthread_mutex_t cmd_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct cmd cmds[1024];
@@ -1968,7 +2115,7 @@ static int ncmds;
 
 static void cmd_push(enum cmd_kind k, double a, double b) {
     pthread_mutex_lock(&cmd_lock);
-    if (ncmds < 1024) cmds[ncmds++] = (struct cmd){k, a, b};
+    if (ncmds < 1024) cmds[ncmds++] = (struct cmd){k, a, b, NULL, -1};
     pthread_mutex_unlock(&cmd_lock);
     uint64_t one = 1;
     if (wake_fd >= 0) (void)!write(wake_fd, &one, sizeof one);
@@ -1989,6 +2136,14 @@ static void run_commands(void) {
         case CMD_AXIS: pointer_axis(m->a, m->b); break;
         case CMD_KEY: key_event((int)m->a, (int)m->b); break;
         case CMD_REDRAW: dirty = true; break;
+        case CMD_HW_RELEASED: hw_released(m->p, m->fd); break;
+        case CMD_HW_PRESENTED:
+            if (hw_frames_pending) {
+                hw_frames_pending = false;
+                send_frame_done();
+                last_frame_done = now_ms();
+            }
+            break;
         case CMD_RESIZE:
             if ((int)m->a == W && (int)m->b == H) break;
             W = (int)m->a;
@@ -2035,6 +2190,8 @@ static void *loop(void *unused) {
                 uint64_t v;
                 (void)!read(wake_fd, &v, sizeof v);
                 run_commands();
+            } else if (fence_signalled(p)) {
+                // a hardware buffer back from the display
             } else {
                 struct client *c = p;
                 if (evs[i].events & EPOLLIN) client_read(c);
@@ -2142,5 +2299,18 @@ void ld_pointer_button(int button, int pressed) { cmd_push(CMD_BUTTON, button, p
 void ld_pointer_axis(double dx, double dy) { cmd_push(CMD_AXIS, dx, dy); }
 void ld_key(int key, int pressed) { cmd_push(CMD_KEY, key, pressed); }
 void ld_close_focused(void) { cmd_push(CMD_CLOSE, 0, 0); }
+
+void ld_set_platform(const struct ld_platform *p) { platform = *p; }
+
+void ld_hw_released(void *cookie, int fence) {
+    pthread_mutex_lock(&cmd_lock);
+    if (ncmds < 1024) cmds[ncmds++] = (struct cmd){CMD_HW_RELEASED, 0, 0, cookie, fence};
+    else if (fence >= 0) close(fence);
+    pthread_mutex_unlock(&cmd_lock);
+    uint64_t one = 1;
+    if (wake_fd >= 0) (void)!write(wake_fd, &one, sizeof one);
+}
+
+void ld_hw_presented(void) { cmd_push(CMD_HW_PRESENTED, 0, 0); }
 int ld_window_count(void) { return __atomic_load_n(&window_count, __ATOMIC_RELAXED); }
 long ld_frame_count(void) { return __atomic_load_n(&frame_count, __ATOMIC_RELAXED); }

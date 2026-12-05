@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="lampara_hardware_buffer_v1">
+  <copyright>Lampara's own protocol.</copyright>
+  <description summary="frames in the phone's hardware buffers, shown without a copy">
+    A client that renders with the phone's GPU (sulo's bridge) draws into Android hardware
+    buffers (AHardwareBuffer). This turns one into a wl_buffer the client attaches and commits
+    as any other; the server hands it to the display hardware, untouched. wl_buffer.release
+    follows when the display is done with it.
+  </description>
+
+  <interface name="lampara_hardware_buffer_v1" version="1">
+    <request name="destroy" type="destructor"/>
+
+    <request name="create_buffer">
+      <description summary="a wl_buffer for a hardware buffer">
+        The client sends the hardware buffer on the socket (AHardwareBuffer_sendHandleToUnixSocket)
+        before this request; the server reads it from there. width and height are the buffer's.
+      </description>
+      <arg name="id" type="new_id" interface="wl_buffer"/>
+      <arg name="socket" type="fd"/>
+      <arg name="width" type="int"/>
+      <arg name="height" type="int"/>
+    </request>
+
+    <request name="set_acquire_fence">
+      <description summary="the buffer attached next is ready when this fence signals">
+        A sync file the GPU signals when the frame is drawn, for the surface's next commit, so
+        the client need not wait for the GPU itself.
+      </description>
+      <arg name="surface" type="object" interface="wl_surface"/>
+      <arg name="fence" type="fd"/>
+    </request>
+
+    <enum name="error">
+      <entry name="bad_buffer" value="0" summary="the hardware buffer could not be received"/>
+    </enum>
+  </interface>
+</protocol>
