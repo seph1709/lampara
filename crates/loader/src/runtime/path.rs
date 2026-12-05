@@ -156,7 +156,23 @@ pub enum Place {
 /// Host virtual filesystems that a guest sees directly.
 /// `/storage` and `/sdcard` are the phone's shared storage (Downloads, DCIM, Documents): used
 /// as they are, like Android's own apps see them, once the app has storage access.
-const HOST_TREES: [&[u8]; 5] = [b"/proc", b"/dev", b"/sys", b"/storage", b"/sdcard"];
+/// Android's own system (`/system`, `/vendor`, `/apex` and the rest, ADR-0024): read-only
+/// trees no Linux distribution uses, where the phone's drivers live (its Vulkan driver), with
+/// the linker and configuration they load through.
+const HOST_TREES: [&[u8]; 12] = [
+    b"/proc",
+    b"/dev",
+    b"/sys",
+    b"/storage",
+    b"/sdcard",
+    b"/system",
+    b"/vendor",
+    b"/apex",
+    b"/odm",
+    b"/product",
+    b"/system_ext",
+    b"/linkerconfig",
+];
 
 pub fn place(path: &[u8]) -> Place {
     if path.first() != Some(&b'/') {
@@ -188,6 +204,7 @@ fn is_shm(path: &[u8]) -> bool {
 fn host_tree_at_root(comp: &[u8], rest: &[u8]) -> bool {
     match comp {
         b"proc" | b"sys" | b"storage" | b"sdcard" => true,
+        b"system" | b"vendor" | b"apex" | b"odm" | b"product" | b"system_ext" | b"linkerconfig" => true,
         b"dev" => {
             let skip = rest.iter().position(|&b| b != b'/').unwrap_or(rest.len());
             let next = &rest[skip..];

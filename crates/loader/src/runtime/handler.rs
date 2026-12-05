@@ -749,6 +749,8 @@ fn kernel_name(ptr: usize) -> bool {
         b"" | b"." | b".."
             // The rootfs's placeholders for the host trees (ADR-0020).
             | b"dev" | b"proc" | b"sys" | b"storage" | b"sdcard"
+            // Android's own trees (ADR-0024).
+            | b"system" | b"vendor" | b"apex" | b"odm" | b"product" | b"system_ext" | b"linkerconfig"
             // Names under /proc the runtime stands in for (procfs.rs, proc links).
             | b"cmdline" | b"mounts" | b"mountinfo" | b"uptime" | b"loadavg" | b"stat"
             | b"version" | b"exe" | b"fd" | b"root" | b"cwd"
