@@ -57,6 +57,7 @@ static int view_w, view_h;     // the window's own size, before the frames' geom
 static ASurfaceControl *layer;
 static pthread_mutex_t layer_lock = PTHREAD_MUTEX_INITIALIZER;   // completions run on binder threads
 static void *layer_cookie;     // the server's cookie for the buffer the layer holds
+static int layer_w, layer_h;   // the frame size the layer's geometry was set for (0: not yet)
 
 static void *hw_import(int sock, int width, int height) {
     AHardwareBuffer *b = NULL;
@@ -100,7 +101,7 @@ static void on_complete(void *ctx, ASurfaceTransactionStats *st) {
 
 // What a frame costs the server here (the transaction, built and applied), logged every 600
 // frames (logcat, tag lampara-display).
-static double cost_sum, cost_max;
+static double cost_sum, cost_max, apply_sum;
 static char stats_path[512];   // <socket's directory>/hardware-frames.log: readable from Linux too
 static int cost_n;
 static double mono_ms(void) {
@@ -118,24 +119,32 @@ static void present_hw(void *ctx, void *hw, int fence, int width, int height, vo
     }
     pthread_once(&on_commit_once, find_on_commit);
     double t0 = mono_ms();
-    // Fitted to the window, centred, its aspect kept.
-    int dw = view_w, dh = view_h;
-    if ((long)width * view_h > (long)height * view_w) dh = (int)((long)view_w * height / width);
-    else dw = (int)((long)view_h * width / height);
-    ARect src = {0, 0, width, height};
-    ARect dst = {(view_w - dw) / 2, (view_h - dh) / 2, (view_w - dw) / 2 + dw, (view_h - dh) / 2 + dh};
     ASurfaceTransaction *t = ASurfaceTransaction_create();
     ASurfaceTransaction_setBuffer(t, layer, hw, fence);
-    ASurfaceTransaction_setGeometry(t, layer, &src, &dst, 0);
-    ASurfaceTransaction_setBufferTransparency(t, layer, TRANSPARENCY_OPAQUE);
-    ASurfaceTransaction_setZOrder(t, layer, 1);
-    ASurfaceTransaction_setVisibility(t, layer, VISIBILITY_SHOW);
+    // The layer's own state goes with the first frame and when the size changes: a frame is
+    // then the buffer alone.
+    if (width != layer_w || height != layer_h) {
+        // Fitted to the window, centred, its aspect kept.
+        int dw = view_w, dh = view_h;
+        if ((long)width * view_h > (long)height * view_w) dh = (int)((long)view_w * height / width);
+        else dw = (int)((long)view_h * width / height);
+        ARect src = {0, 0, width, height};
+        ARect dst = {(view_w - dw) / 2, (view_h - dh) / 2, (view_w - dw) / 2 + dw, (view_h - dh) / 2 + dh};
+        ASurfaceTransaction_setGeometry(t, layer, &src, &dst, 0);
+        ASurfaceTransaction_setBufferTransparency(t, layer, TRANSPARENCY_OPAQUE);
+        ASurfaceTransaction_setZOrder(t, layer, 1);
+        ASurfaceTransaction_setVisibility(t, layer, VISIBILITY_SHOW);
+        layer_w = width;
+        layer_h = height;
+    }
     ASurfaceTransaction_setOnComplete(t, layer_cookie, on_complete);
     if (set_on_commit) set_on_commit(t, NULL, on_commit);
     layer_cookie = cookie;
+    double t1 = mono_ms();
     ASurfaceTransaction_apply(t);
     ASurfaceTransaction_delete(t);
     double c = mono_ms() - t0;
+    apply_sum += mono_ms() - t1;
     cost_sum += c;
     if (c > cost_max) cost_max = c;
     if (++cost_n == 600) {
@@ -144,11 +153,12 @@ static void present_hw(void *ctx, void *hw, int fence, int width, int height, vo
         if (stats_path[0]) {
             FILE *f = fopen(stats_path, "a");
             if (f) {
-                fprintf(f, "hardware frames: %.3f ms each on average, %.3f ms at most (%d frames)\n", cost_sum / cost_n, cost_max, cost_n);
+                fprintf(f, "hardware frames: %.3f ms each on average (%.3f ms of it applying), %.3f ms at most (%d frames)\n",
+                        cost_sum / cost_n, apply_sum / cost_n, cost_max, cost_n);
                 fclose(f);
             }
         }
-        cost_sum = cost_max = 0;
+        cost_sum = cost_max = apply_sum = 0;
         cost_n = 0;
     }
 }
@@ -161,6 +171,7 @@ static void hide_hw(void *ctx) {
     ASurfaceTransaction *t = ASurfaceTransaction_create();
     ASurfaceTransaction_setVisibility(t, layer, VISIBILITY_HIDE);
     ASurfaceTransaction_apply(t);
+    layer_w = layer_h = 0;   // shown again with the next frame
     ASurfaceTransaction_delete(t);
 }
 
@@ -174,6 +185,7 @@ static void layer_drop(void) {
     ASurfaceControl_release(layer);
     layer = NULL;
     pthread_mutex_unlock(&layer_lock);
+    layer_w = layer_h = 0;
     if (layer_cookie) ld_hw_released(layer_cookie, -1);
     layer_cookie = NULL;
 }
