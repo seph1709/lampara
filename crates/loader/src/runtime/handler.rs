@@ -674,6 +674,15 @@ unsafe fn openat2_guest(a: [usize; 6]) -> isize {
             }
             // SAFETY: the guest passed a struct open_how of at least this size.
             let g = unsafe { (a[2] as *const GuestHow).read_unaligned() };
+            // The guest's own scoping (GNU tar 1.35 opens every directory it extracts into
+            // with RESOLVE_BENEATH): the lookup stays beneath the guest's directory, which is
+            // inside the rootfs (descriptors and the working directory are real ones there),
+            // so the kernel does it as asked. Rewritten to an absolute path in the root, the
+            // call was EINVAL (RESOLVE_BENEATH with RESOLVE_IN_ROOT).
+            const RESOLVE_BENEATH: u64 = 0x08;
+            if g.resolve & (RESOLVE_BENEATH | RESOLVE_IN_ROOT) != 0 {
+                return pass(nr::OPENAT2, a);
+            }
             let how = sys::OpenHow {
                 flags: g.flags,
                 mode: g.mode,
