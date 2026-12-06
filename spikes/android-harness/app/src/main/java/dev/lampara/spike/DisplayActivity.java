@@ -49,6 +49,21 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
         view = new DesktopView(this);
         view.getHolder().addCallback(this);
         root.addView(view, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        // Games' hardware frames: their own empty, transparent surface over the desktop's. Its
+        // layer coordinates are the view's pixels whatever size the desktop's buffers have (as
+        // a child of the desktop's surface, a frame's place followed that buffer's scaling, which
+        // Android changes as the surface is made again). Touches go through to the desktop.
+        android.view.SurfaceView hw = new android.view.SurfaceView(this);
+        hw.setZOrderMediaOverlay(true);
+        hw.getHolder().setFormat(android.graphics.PixelFormat.TRANSPARENT);
+        hw.setFocusable(false);
+        hw.setClickable(false);
+        hw.getHolder().addCallback(new SurfaceHolder.Callback() {
+            @Override public void surfaceCreated(SurfaceHolder h) {}
+            @Override public void surfaceChanged(SurfaceHolder h, int format, int w, int hh) { Display.setHwSurface(h.getSurface(), w, hh); }
+            @Override public void surfaceDestroyed(SurfaceHolder h) { Display.setHwSurface(null, 0, 0); }
+        });
+        root.addView(hw, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         root.addView(statusView(), new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
         root.addView(controls(), new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.END));
         setContentView(root);

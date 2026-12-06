@@ -69,6 +69,7 @@ static int view_w, view_h;     // the window's own size, before the frames' geom
 // hardware composes. Each frame is one transaction; when it completes, the buffer it replaced
 // goes back to the server with its release fence, and frame callbacks follow.
 static ASurfaceControl *layer;
+static ANativeWindow *hw_window;   // the empty surface over the desktop's that the layer is made on
 static pthread_mutex_t layer_lock = PTHREAD_MUTEX_INITIALIZER;   // completions run on binder threads
 static void *layer_cookie;     // the server's cookie for the buffer the layer holds
 static int layer_w, layer_h;   // the frame size the layer's geometry was set for (0: not yet)
@@ -141,33 +142,22 @@ static void present_hw(void *ctx, void *hw, int fence, int width, int height, co
         else dw = (int)((long)view_h * width / height);
         dst = (ARect){(view_w - dw) / 2, (view_h - dh) / 2, (view_w - dw) / 2 + dw, (view_h - dh) / 2 + dh};
     }
-    // The layer is the window's child: it is placed in the window's buffer coordinates (the
-    // desktop's size, once its frames set it), which Android then stretches to the view, the
-    // child with it. The place above is in the view's pixels: converted, so the stretch brings
-    // it back (placed in the view's pixels, a frame was drawn 1.65 times too large).
-    int pw = geom_w > 0 ? geom_w : view_w, ph = geom_h > 0 ? geom_h : view_h;
+    // The layer is the empty overlay surface's child: placed in the view's own pixels.
     static ARect noted;
-    if (memcmp(&noted, &dst, sizeof dst)) {
+    if (memcmp(&noted, &dst, sizeof dst) && stats_path[0]) {
         noted = dst;
-        char line[256];
-        snprintf(line, sizeof line, "present: view %dx%d, window buffer %dx%d, frame %dx%d, in the view %d,%d-%d,%d",
-                 view_w, view_h, geom_w, geom_h, width, height, dst.left, dst.top, dst.right, dst.bottom);
-        if (stats_path[0]) {
-            char lp[512];
-            snprintf(lp, sizeof lp, "%s", stats_path);
-            char *dot = strrchr(lp, '/');
-            if (dot) {
-                snprintf(dot, sizeof lp - (size_t)(dot - lp), "/display.log");
-                FILE *f = fopen(lp, "a");
-                if (f) { fprintf(f, "%s\n", line); fclose(f); }
+        char lp[512];
+        snprintf(lp, sizeof lp, "%s", stats_path);
+        char *slash = strrchr(lp, '/');
+        if (slash) {
+            snprintf(slash, sizeof lp - (size_t)(slash - lp), "/display.log");
+            FILE *f = fopen(lp, "a");
+            if (f) {
+                fprintf(f, "present: view %dx%d, frame %dx%d, in the view %d,%d-%d,%d\n", view_w, view_h, width, height,
+                        dst.left, dst.top, dst.right, dst.bottom);
+                fclose(f);
             }
         }
-    }
-    if (view_w > 0 && view_h > 0 && (pw != view_w || ph != view_h)) {
-        dst.left = (int)((long)dst.left * pw / view_w);
-        dst.right = (int)((long)dst.right * pw / view_w);
-        dst.top = (int)((long)dst.top * ph / view_h);
-        dst.bottom = (int)((long)dst.bottom * ph / view_h);
     }
     // The layer's own state goes with the first frame and when size or place change: a frame
     // is then the buffer alone.
@@ -326,24 +316,36 @@ JNIEXPORT void JNICALL Java_dev_lampara_spike_Display_stop(JNIEnv *env, jclass c
 JNIEXPORT void JNICALL Java_dev_lampara_spike_Display_setSurface(JNIEnv *env, jclass cls, jobject surface, jint width, jint height) {
     (void)cls;
     ld_set_target(NULL); // waits for a frame in progress: the old window is free after this
-    layer_drop();
     if (window) {
         ANativeWindow_release(window);
         window = NULL;
     }
     geom_w = geom_h = 0;
+    (void)width; (void)height;   // the hardware layer's surface has its own size (setHwSurface)
     if (surface) {
         window = ANativeWindow_fromSurface(env, surface);
-        if (window) {
-            // The view's own size, from the view: the window's buffers may be another size (a
-            // hardware layer placed with that size overflowed and showed only part of a frame).
-            view_w = width > 0 ? width : ANativeWindow_getWidth(window);
-            view_h = height > 0 ? height : ANativeWindow_getHeight(window);
-            layer = ASurfaceControl_createFromWindow(window, "lampara-hardware-buffers");
+        if (window) ld_set_target(&TARGET);
+    }
+}
+
+JNIEXPORT void JNICALL Java_dev_lampara_spike_Display_setHwSurface(JNIEnv *env, jclass cls, jobject surface, jint width, jint height) {
+    (void)cls;
+    ld_set_target(NULL);   // no frame in progress while the layer changes
+    layer_drop();
+    if (hw_window) {
+        ANativeWindow_release(hw_window);
+        hw_window = NULL;
+    }
+    if (surface) {
+        hw_window = ANativeWindow_fromSurface(env, surface);
+        if (hw_window) {
+            view_w = width;
+            view_h = height;
+            layer = ASurfaceControl_createFromWindow(hw_window, "lampara-hardware-buffers");
             ld_set_native(view_w, view_h);
-            ld_set_target(&TARGET);
         }
     }
+    if (window) ld_set_target(&TARGET);
 }
 
 JNIEXPORT void JNICALL Java_dev_lampara_spike_Display_resize(JNIEnv *env, jclass cls, jint w, jint h) {

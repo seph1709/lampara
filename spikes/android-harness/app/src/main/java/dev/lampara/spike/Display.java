@@ -24,6 +24,8 @@ final class Display {
     private static native void stop();
     // The surface and its size in the view's own pixels (the frames' buffers are sized apart).
     static native void setSurface(Surface surface, int width, int height);
+    // The surface games' hardware frames are layered on (an empty one over the desktop's).
+    static native void setHwSurface(Surface surface, int width, int height);
     static native void resize(int width, int height);
     static native void motion(float x, float y);
     static native void button(int code, boolean down);
