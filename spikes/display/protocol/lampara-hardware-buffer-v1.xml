@@ -8,7 +8,7 @@
     follows when the display is done with it.
   </description>
 
-  <interface name="lampara_hardware_buffer_v1" version="2">
+  <interface name="lampara_hardware_buffer_v1" version="3">
     <request name="destroy" type="destructor"/>
 
     <request name="create_buffer">
@@ -29,6 +29,20 @@
       </description>
       <arg name="surface" type="object" interface="wl_surface"/>
       <arg name="fence" type="fd"/>
+    </request>
+
+    <request name="set_overlay" since="3">
+      <description summary="a surface shown as a layer over the shown window">
+        The surface (with no other role) is shown over the window on screen, its frames filling
+        the rectangle x, y, width, height in that window's buffer pixels: for rootful Xwayland,
+        the X screen's own coordinates, where an X11 game's window is. Input is not taken: it
+        still goes to the window below. A width or height of 0 takes the overlay away.
+      </description>
+      <arg name="surface" type="object" interface="wl_surface"/>
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+      <arg name="width" type="int"/>
+      <arg name="height" type="int"/>
     </request>
 
     <event name="native_size" since="2">

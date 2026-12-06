@@ -69,6 +69,7 @@ static ASurfaceControl *layer;
 static pthread_mutex_t layer_lock = PTHREAD_MUTEX_INITIALIZER;   // completions run on binder threads
 static void *layer_cookie;     // the server's cookie for the buffer the layer holds
 static int layer_w, layer_h;   // the frame size the layer's geometry was set for (0: not yet)
+static ARect layer_dst;        // and where
 
 static void *hw_import(int sock, int width, int height) {
     AHardwareBuffer *b = NULL;
@@ -111,7 +112,7 @@ static void on_complete(void *ctx, ASurfaceTransactionStats *st) {
 }
 
 
-static void present_hw(void *ctx, void *hw, int fence, int width, int height, void *cookie) {
+static void present_hw(void *ctx, void *hw, int fence, int width, int height, const float *rect, void *cookie) {
     (void)ctx;
     if (!layer) {
         if (fence >= 0) close(fence);
@@ -122,15 +123,25 @@ static void present_hw(void *ctx, void *hw, int fence, int width, int height, vo
     double t0 = mono_ms();
     ASurfaceTransaction *t = ASurfaceTransaction_create();
     ASurfaceTransaction_setBuffer(t, layer, hw, fence);
-    // The layer's own state goes with the first frame and when the size changes: a frame is
-    // then the buffer alone.
-    if (width != layer_w || height != layer_h) {
-        // Fitted to the window, centred, its aspect kept.
+    // Where: the rectangle asked for (an overlay over an X11 window), or the whole screen with
+    // the frame fitted, centred, its aspect kept.
+    ARect dst;
+    if (rect) {
+        dst.left = (int)(rect[0] * view_w + 0.5f);
+        dst.top = (int)(rect[1] * view_h + 0.5f);
+        dst.right = (int)((rect[0] + rect[2]) * view_w + 0.5f);
+        dst.bottom = (int)((rect[1] + rect[3]) * view_h + 0.5f);
+    } else {
         int dw = view_w, dh = view_h;
         if ((long)width * view_h > (long)height * view_w) dh = (int)((long)view_w * height / width);
         else dw = (int)((long)view_h * width / height);
+        dst = (ARect){(view_w - dw) / 2, (view_h - dh) / 2, (view_w - dw) / 2 + dw, (view_h - dh) / 2 + dh};
+    }
+    // The layer's own state goes with the first frame and when size or place change: a frame
+    // is then the buffer alone.
+    if (width != layer_w || height != layer_h || memcmp(&dst, &layer_dst, sizeof dst)) {
         ARect src = {0, 0, width, height};
-        ARect dst = {(view_w - dw) / 2, (view_h - dh) / 2, (view_w - dw) / 2 + dw, (view_h - dh) / 2 + dh};
+        layer_dst = dst;
         ASurfaceTransaction_setGeometry(t, layer, &src, &dst, 0);
         ASurfaceTransaction_setBufferTransparency(t, layer, TRANSPARENCY_OPAQUE);
         ASurfaceTransaction_setZOrder(t, layer, 1);

@@ -24,7 +24,7 @@ WANT = {
     "xdg_wm_base": 5, "xdg_positioner": 5, "xdg_surface": 5, "xdg_toplevel": 5, "xdg_popup": 5,
     "wp_viewporter": 1, "wp_viewport": 1,
     "zxdg_output_manager_v1": 3, "zxdg_output_v1": 3,
-    "lampara_hardware_buffer_v1": 2,
+    "lampara_hardware_buffer_v1": 3,
 }
 FILES = ["wayland.xml", "xdg-shell.xml", "viewporter.xml", "xdg-output-unstable-v1.xml",
          "lampara-hardware-buffer-v1.xml"]

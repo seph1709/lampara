@@ -20,7 +20,9 @@ struct ld_target {
     // ld_platform.hw_import) and an acquire fence (-1: none; the target owns it); when the
     // display is done with the buffer it replaces, the platform calls ld_hw_released with that
     // one's cookie, and ld_hw_presented when this one is on screen. hide_hw takes it away.
-    void (*present_hw)(void *ctx, void *hw, int fence, int width, int height, void *cookie);
+    // rect: where on the screen, as fractions of it (x, y, width, height); NULL: the whole
+    // screen, the frame fitted and centred.
+    void (*present_hw)(void *ctx, void *hw, int fence, int width, int height, const float *rect, void *cookie);
     void (*hide_hw)(void *ctx);
 };
 

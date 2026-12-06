@@ -103,6 +103,8 @@ struct surface {
     int pend_fence;           // lampara_hardware_buffer_v1.set_acquire_fence, -1: none
     int fence;                // for the current buffer, until presented
     bool hw_new;              // a hardware buffer committed, not presented yet
+    bool overlay;             // lampara_hardware_buffer_v1.set_overlay: a layer over the shown window
+    int32_t ox, oy, ow, oh;   // where, in that window's buffer pixels
     int32_t pend_scale;
     struct cb *pend_frames;
     // current state
@@ -208,6 +210,8 @@ static double mono(void) {
     return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
 }
 static bool hw_frames_pending;   // frame callbacks wait for ld_hw_presented
+static struct surface *overlay_s; // the overlay surface (one at a time; the last set)
+static bool hw_dirty;            // only the overlay changed: no CPU frame needed
 
 // pointer and keyboard
 static double ptr_x, ptr_y;
@@ -680,7 +684,9 @@ static void surface_commit(struct surface *s) {
             x->initial_sent = x->acked = false;
         }
     }
-    dirty = true;
+    // An overlay's frame is the display hardware's alone: the CPU frame below stays as it is.
+    if (s->overlay) hw_dirty = true;
+    else dirty = true;
 }
 
 // ------------------------------------------------------------------ drawing
@@ -824,37 +830,72 @@ static void send_frame_done(void) {
 
 static uint32_t last_frame_done;
 
-// The shown window's own surface holds a hardware buffer: the display hardware shows it, over
-// the frame, untouched. Returns whether it does (then the CPU frame is not drawn).
+static void present(struct surface *s, struct buffer *b, const float *rect) {
+    s->hw_new = false;
+    buffer_hold(b); // the display's, until ld_hw_released
+    b->on_display = true;
+    int fence = s->fence;
+    s->fence = -1;
+    double p0 = mono();
+    target.present_hw(target.ctx, b->hw, fence, b->width, b->height, rect, b);
+    present_hw_time += mono() - p0;
+    server_cost_frames++;
+    hw_shown = true;
+    hw_frames_pending = true;
+    __atomic_add_fetch(&frame_count, 1, __ATOMIC_RELAXED);
+}
+
+// Hardware buffers go to the display hardware untouched: the shown window's own surface
+// fills the screen (then the CPU frame is not drawn: returns true), or an overlay sits over
+// the shown window where its client placed it (the CPU frame is drawn below as ever).
 static bool render_hw(void) {
     struct xdg *top = shown_toplevel();
     struct surface *s = top ? top->s : NULL;
     struct buffer *b = s ? s->buf : NULL;
-    if (!b || !b->hw || !have_target || !target.present_hw) {
-        if (hw_shown && have_target && target.hide_hw) target.hide_hw(target.ctx);
-        hw_shown = false;
+    if (b && b->hw && have_target && target.present_hw) {
+        if (s->hw_new) present(s, b, NULL);
+        return true;
+    }
+    struct surface *o = overlay_s;
+    struct buffer *ob = o ? o->buf : NULL;
+    if (ob && ob->hw && have_target && target.present_hw) {
+        if (o->hw_new) {
+            // The rectangle in the shown window's buffer pixels, to the screen's fractions.
+            float r[4] = {(float)o->ox / W, (float)o->oy / H, (float)o->ow / W, (float)o->oh / H};
+            struct buffer *tb = s ? s->buf : NULL;
+            if (tb && tb->width > 0 && tb->height > 0) {
+                int dw, dh;
+                surface_size(s, &dw, &dh);
+                double kx = (double)dw / tb->width, ky = (double)dh / tb->height;
+                r[0] = (float)((s->x + o->ox * kx) / W);
+                r[1] = (float)((s->y + o->oy * ky) / H);
+                r[2] = (float)(o->ow * kx / W);
+                r[3] = (float)(o->oh * ky / H);
+            }
+            present(o, ob, r);
+        }
         return false;
     }
-    if (s->hw_new) {
-        s->hw_new = false;
-        buffer_hold(b); // the display's, until ld_hw_released
-        b->on_display = true;
-        int fence = s->fence;
-        s->fence = -1;
-        double p0 = mono();
-        target.present_hw(target.ctx, b->hw, fence, b->width, b->height, b);
-        present_hw_time += mono() - p0;
-        server_cost_frames++;
-        hw_shown = true;
-        hw_frames_pending = true;
-        __atomic_add_fetch(&frame_count, 1, __ATOMIC_RELAXED);
-    }
-    return true;
+    if (hw_shown && have_target && target.hide_hw) target.hide_hw(target.ctx);
+    hw_shown = false;
+    return false;
+}
+
+// Only the overlay changed: its frame alone, no CPU frame.
+static void render_overlay(void) {
+    double r0 = mono();
+    hw_dirty = false;
+    layout();
+    pthread_mutex_lock(&target_lock);
+    if (have_target) render_hw();
+    server_cost_sum += mono() - r0;
+    pthread_mutex_unlock(&target_lock);
 }
 
 static void render(void) {
     double r0 = mono();
     dirty = false;
+    hw_dirty = false;
     layout();
     pthread_mutex_lock(&target_lock);
     if (have_target && render_hw()) {
@@ -1535,6 +1576,26 @@ static void req_hardware_buffer(struct client *c, struct object *o, int op, unio
         s->pend_fence = fd;
         break;
     }
+    case LAMPARA_HARDWARE_BUFFER_V1_REQ_SET_OVERLAY: {
+        struct surface *s = surface_of(c, a[0].u);
+        if (!s || (s->role != ROLE_NONE && !s->overlay)) {
+            post_error(c, o->id, WL_DISPLAY_ERROR_INVALID_OBJECT, "not a surface without a role");
+            return;
+        }
+        s->overlay = a[3].i > 0 && a[4].i > 0;
+        s->ox = a[1].i;
+        s->oy = a[2].i;
+        s->ow = a[3].i;
+        s->oh = a[4].i;
+        if (s->overlay) {
+            overlay_s = s;
+            s->hw_new = s->buf && s->buf->hw;   // shown where it now is
+        } else if (overlay_s == s) {
+            overlay_s = NULL;
+        }
+        hw_dirty = true;
+        break;
+    }
     }
 }
 
@@ -1732,6 +1793,10 @@ static void destroy_data(struct object *o) {
         if (s->vp) s->vp->s = NULL;
         if (s->pend_fence >= 0) close(s->pend_fence);
         if (s->fence >= 0) close(s->fence);
+        if (overlay_s == s) {
+            overlay_s = NULL;
+            hw_dirty = true;
+        }
         buffer_drop(s->pend_buf);
         buffer_drop(s->buf);
         for (struct cb *f = s->pend_frames; f;) {
@@ -2235,6 +2300,7 @@ static void *loop(void *unused) {
             }
         }
         if (dirty) render();
+        else if (hw_dirty) render_overlay();
         if (!have_target && frame_list && now_ms() - last_frame_done >= 100) {
             send_frame_done();
             last_frame_done = now_ms();
