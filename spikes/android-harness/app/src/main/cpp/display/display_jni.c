@@ -13,6 +13,7 @@
 //   void closeFocused(); int windowCount(); long frameCount()
 //   void stop()                         (ends the server; every client is disconnected)
 #include "display.h"
+#include "audio.h"
 
 #include <android/hardware_buffer.h>
 #include <android/log.h>
@@ -276,6 +277,12 @@ JNIEXPORT jint JNICALL Java_dev_lampara_spike_Display_start(JNIEnv *env, jclass 
     jsize n = (*env)->GetArrayLength(env, keymap);
     jbyte *k = (*env)->GetByteArrayElements(env, keymap, NULL);
     int r = ld_start(p, w, h, (const char *)k, (size_t)n);
+    // The desktop's sound: a ring beside the socket (audio.h), played while sound arrives.
+    if (r == 0 && slash) {
+        char ap[512];
+        snprintf(ap, sizeof ap, "%.*s/audio", (int)(slash - p), p);
+        lampara_audio_start(ap);
+    }
     (*env)->ReleaseByteArrayElements(env, keymap, k, JNI_ABORT);
     (*env)->ReleaseStringUTFChars(env, path, p);
     return r;
@@ -285,6 +292,7 @@ JNIEXPORT void JNICALL Java_dev_lampara_spike_Display_stop(JNIEnv *env, jclass c
     (void)env; (void)cls;
     ld_set_target(NULL);
     ld_stop(); // the clients are disconnected: Xwayland, and with it the whole desktop, ends
+    lampara_audio_stop();
     layer_drop();
     if (window) {
         ANativeWindow_release(window);

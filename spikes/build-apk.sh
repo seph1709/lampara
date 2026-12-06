@@ -27,7 +27,7 @@ for abi in "${!TARGET[@]}"; do
   # The display server (Wayland compositor) for the desktop screen (src/main/cpp/display).
   D="$HARNESS/app/src/main/cpp/display"
   "$cc" -shared -fPIC -O2 -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Werror -o "$MAIN/jniLibs/$abi/liblampara_display.so" \
-    "$D/display.c" "$D/display_jni.c" -I"$D" -landroid -lnativewindow -llog -lm
+    "$D/display.c" "$D/display_jni.c" "$D/audio.c" -I"$D" -landroid -lnativewindow -llog -laaudio -lm
   # One multi-call binary (spikes/regress/lampara_tests.c): each test's main renamed, linked
   # with one C library instead of nine.
   objs=()
