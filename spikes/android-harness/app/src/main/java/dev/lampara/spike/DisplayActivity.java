@@ -188,6 +188,7 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
     @Override
     protected void onResume() {
         super.onResume();
+        Capture.setScreen(this);
         immersive();
         if (openedAt == 0) openedAt = android.os.SystemClock.uptimeMillis();
         view.removeCallbacks(tick);
@@ -197,6 +198,7 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
     @Override
     protected void onPause() {
         super.onPause();
+        Capture.setScreen(null);
         view.removeCallbacks(tick);
     }
 
@@ -418,5 +420,11 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
                 }
             };
         }
+    }
+
+    @Override
+    protected void onActivityResult(int request, int result, android.content.Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request == Capture.REQUEST) Capture.answered(this, result, data);
     }
 }

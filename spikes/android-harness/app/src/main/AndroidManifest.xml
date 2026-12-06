@@ -8,6 +8,8 @@
     <!-- keep Ubuntu's processes running in the background (SessionService) -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <!-- the desktop control channel's screenshots (Capture): the user allows each session -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- the phone's shared storage inside Linux (~/storage, /sdcard): asked for from the menu -->
@@ -50,6 +52,10 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Terminal: keeps the user's shell and its programs running" />
         </service>
+        <service
+            android:name=".Capture"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection" />
         <activity
             android:name=".SpikeActivity"
             android:label="Lampara self-test"

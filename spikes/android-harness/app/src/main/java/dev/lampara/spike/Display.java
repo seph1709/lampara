@@ -59,6 +59,7 @@ final class Display {
             session = null;
         }
         if (serverRoot != null) {
+            Control.stop();
             stop();
             serverRoot = null;
         }
@@ -88,6 +89,7 @@ final class Display {
         serverRoot = root;
         width = w;
         height = h;
+        Control.start(dir);
     }
 
     /** Where the desktop's logs are: the app's (desktop.sh's output) and the session's own. */
