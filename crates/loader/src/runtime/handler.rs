@@ -1027,8 +1027,8 @@ unsafe fn special_owner(dirfd: usize, ptr: usize) -> Option<(u32, u32)> {
     parse_owner(&v[..n as usize])
 }
 
-/// chown of a socket or FIFO: recorded on its directory. Root's only (a user's own sockets
-/// are theirs already, by default root's view: rare enough to leave).
+/// chown of a socket or FIFO: recorded on its directory. Root's only (a user's own new
+/// sockets are recorded as theirs by bind: record_socket_creator).
 unsafe fn chown_special(dirfd: usize, ptr: usize, uid: u32, gid: u32) -> isize {
     if !identity::fs_root() {
         return 0;
@@ -1039,15 +1039,7 @@ unsafe fn chown_special(dirfd: usize, ptr: usize, uid: u32, gid: u32) -> isize {
     // SAFETY: forwarded.
     let Some(fd) = (unsafe { special_place(dirfd, ptr, &mut attr) }) else { return 0 };
     owners_enable();
-    let mut link = PathBuf::new();
-    if fd_link(fd, &mut link).is_ok() {
-        let mut v = [0u8; 24];
-        let mut n = u16_dec_u32(u, &mut v);
-        v[n] = b':';
-        n += 1;
-        n += u16_dec_u32(g, &mut v[n..]);
-        let _ = sys6(nr::SETXATTR, [link.as_ptr(), attr.as_ptr() as usize, v.as_ptr() as usize, n, 0, 0]);
-    }
+    store_special(fd, &attr, u, g);
     let _ = sys::close(fd);
     0
 }
@@ -2547,7 +2539,11 @@ unsafe fn unix_address(number: usize, a: [usize; 6]) -> isize {
     let path = &raw[2..];
     let path = &path[..path.iter().position(|&b| b == 0).unwrap_or(path.len())];
     if place(path) != Place::Root {
-        return pass(number, a);
+        let r = pass(number, a);
+        if r == 0 && number == nr::BIND {
+            record_socket_creator(path);
+        }
+        return r;
     }
     // Resolved inside the root, as every other path: a symlink on the way (Debian's
     // /var/run -> /run) or at the end (/var/run/docker.sock) is followed in the guest's tree.
@@ -2579,7 +2575,40 @@ unsafe fn unix_address(number: usize, a: [usize; 6]) -> isize {
     un[2..2 + t.len()].copy_from_slice(t);
     let r = sys6(number, [a[0], un.as_ptr() as usize, 2 + t.len() + 1, 0, 0, 0]);
     at.release();
+    if r == 0 && number == nr::BIND {
+        record_socket_creator(path);
+    }
     r
+}
+
+/// A normal user's new socket is theirs, recorded on its directory as for chown_special:
+/// a socket holds no user attribute of its own. Wine's clients refuse a server socket that is
+/// not their user's ("socket is not owned by you").
+fn record_socket_creator(path: &[u8]) {
+    if identity::fs_root() || !owners_on() || path.len() >= 108 {
+        return;
+    }
+    let mut c = [0u8; 109];
+    c[..path.len()].copy_from_slice(path);
+    let (u, g) = identity::fs_ids();
+    let mut attr = [0u8; 320];
+    // SAFETY: our own NUL-terminated copy of the guest's socket path.
+    let Some(fd) = (unsafe { special_place(AT_FDCWD as isize as usize, c.as_ptr() as usize, &mut attr) }) else { return };
+    store_special(fd, &attr, u, g);
+    let _ = sys::close(fd);
+}
+
+/// Writes "uid:gid" as `attr` (special_place's name) on the directory `fd`.
+fn store_special(fd: i32, attr: &[u8; 320], u: u32, g: u32) {
+    let mut link = PathBuf::new();
+    if fd_link(fd, &mut link).is_ok() {
+        let mut v = [0u8; 24];
+        let mut n = u16_dec_u32(u, &mut v);
+        v[n] = b':';
+        n += 1;
+        n += u16_dec_u32(g, &mut v[n..]);
+        let _ = sys6(nr::SETXATTR, [link.as_ptr(), attr.as_ptr() as usize, v.as_ptr() as usize, n, 0, 0]);
+    }
 }
 
 /// x86_64 `utimes(path, timeval[2])` and `futimesat(dirfd, path, timeval[2])`, as
