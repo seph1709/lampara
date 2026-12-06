@@ -198,6 +198,11 @@ public final class GamesActivity extends Activity {
             s.row(g.translator.equals("box64") ? "box64 (in use)" : "box64", "Less CPU in games that live in their libraries", () -> set(g, "box64"));
             s.row(g.translator.equals("fex") ? "FEX (in use)" : "FEX", "Faster in games that live in their own code", () -> set(g, "fex"));
         }
+        s.section("Controls");
+        s.row(g.controls.equals("pad") ? "Game controller (in use)" : "Game controller", "For games with gamepad support: the on-screen and Bluetooth controllers as a gamepad",
+                () -> work(null, "set", g.id, "controls", "pad"));
+        s.row(g.controls.equals("keys") ? "Keyboard and mouse (in use)" : "Keyboard and mouse", "For games without: the stick presses keys, the buttons keys and clicks",
+                () -> work(null, "set", g.id, "controls", "keys"));
         s.danger("Remove", "From the library; a downloaded game's files are deleted", () -> work("Removing " + g.name, "remove", g.id));
         s.show();
     }

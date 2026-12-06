@@ -34,6 +34,8 @@ final class Display {
     static native void relative(float dx, float dy);
     // Whether a game locked the pointer (mouse look on).
     static native boolean pointerLocked();
+    // The game controller (ADR-0025): a Linux input event; EV_SYN (0, 0, 0) sends the report.
+    static native void pad(int type, int code, int value);
     static native void key(int code, boolean down);
     static native void closeFocused();
     static native int windowCount();

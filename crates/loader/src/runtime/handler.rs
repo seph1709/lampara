@@ -27,6 +27,7 @@ use super::path::{
     fd_link, have, have_faccessat2, have_openat2, open_in_root, place, resolve, to_guest, At,
     Feature, PathBuf, Place, PATH_MAX,
 };
+use super::gamepad;
 use super::procfs;
 
 const SA_SIGINFO: usize = 4;
@@ -215,6 +216,14 @@ unsafe fn dispatch(number: usize, a: [usize; 6], ctx: *mut u8) -> isize {
             const CWD: usize = AT_FDCWD as isize as usize;
             // The legacy x86_64 path calls, expressed as their *at forms.
             let nofollow = AT_SYMLINK_NOFOLLOW as usize;
+            // The game controller's device by a legacy call: its *at form's rule below.
+            if matches!(number, nr::OPEN | nr::STAT | nr::LSTAT | nr::ACCESS) && gamepad::is_path(a[0]) {
+                return match number {
+                    nr::OPEN => dispatch(nr::OPENAT, [CWD, a[0], a[1], a[2], 0, 0], ctx),
+                    nr::ACCESS => dispatch(nr::FACCESSAT, [CWD, a[0], a[1], 0, 0, 0], ctx),
+                    _ => dispatch(nr::NEWFSTATAT, [CWD, a[0], a[1], 0, 0, 0], ctx),
+                };
+            }
             let r = match number {
                 nr::OPEN => Some(open_at(CWD, a[0], a[1], a[2])),
                 nr::CREAT => Some(open_at(
@@ -279,6 +288,27 @@ unsafe fn dispatch(number: usize, a: [usize; 6], ctx: *mut u8) -> isize {
             return err(e);
         }
         match number {
+            // The game controller's device (ADR-0025): a socket to the display server.
+            nr::OPENAT if gamepad::is_path(a[1]) => gamepad::open(config().root.bytes(), a[2]),
+            nr::NEWFSTATAT if gamepad::is_path(a[1]) => {
+                let mut b = a;
+                b[1] = gamepad::STAT_AS.as_ptr() as usize;
+                let r = stat_at(b[1], b[2], b[3], b);
+                if r == 0 {
+                    gamepad::stat_rdev(a[2]);
+                }
+                r
+            }
+            nr::STATX if gamepad::is_path(a[1]) => {
+                let mut b = a;
+                b[1] = gamepad::STAT_AS.as_ptr() as usize;
+                let r = statx_at(b);
+                if r == 0 {
+                    gamepad::statx_rdev(a[4]);
+                }
+                r
+            }
+            nr::FACCESSAT | nr::FACCESSAT2 if gamepad::is_path(a[1]) => 0,
             nr::OPENAT => open_at(a[0], a[1], a[2], a[3]),
             nr::OPENAT2 => openat2_guest(a),
             nr::NEWFSTATAT => stat_at(a[1], a[2], a[3], a),
@@ -314,7 +344,7 @@ unsafe fn dispatch(number: usize, a: [usize; 6], ctx: *mut u8) -> isize {
             nr::SENDTO | nr::WRITE => super::netlink::send(number, a).unwrap_or_else(|| pass(number, a)),
             nr::SENDMSG => super::netlink::send(number, a).unwrap_or_else(|| send_with_credentials(a)),
             nr::GETDENTS64 => fd_dir_entries(a),
-            nr::IOCTL => terminal_ioctl(a),
+            nr::IOCTL => gamepad::ioctl(a).unwrap_or_else(|| terminal_ioctl(a)),
             nr::RECVFROM | nr::RECVMSG | nr::READ => super::netlink::recv(number, a).unwrap_or_else(|| pass(number, a)),
             nr::FSTAT => {
                 let r = pass(nr::FSTAT, a);

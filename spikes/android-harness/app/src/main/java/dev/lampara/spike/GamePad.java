@@ -21,6 +21,10 @@ import android.view.ViewConfiguration;
  * own surface below; this view is redrawn only when a control moves). Everything here becomes
  * keyboard and mouse input on the display server:
  *
+ * <p>Two modes, per game. As a game controller (ADR-0025): the stick, A B X Y, LB RB, Start and
+ * Back are the virtual gamepad's (/dev/input/event200), and so is a Bluetooth gamepad, whole.
+ * As keyboard and mouse:
+ *
  * <ul>
  *   <li>Left: a stick that appears where the thumb lands; it presses the arrow keys (or WASD).
  *   <li>Right: A (Space), B (Enter), X (left click), Y (right click); Esc at the top left.
@@ -70,23 +74,36 @@ final class GamePad extends View implements SensorEventListener {
 
     private final Dir stick, padStick, hat = new Dir(ARROWS);
 
-    /** A round button: a key, or a mouse button when key is 0. */
+    /** A round button: a key, a mouse button (key 0), or a gamepad button (pad not 0). */
     private static final class Btn {
         final String name;
-        final int key, mouse;
+        final int key, mouse, pad;
         float x, y, r;
         int pointer = -1;
 
         Btn(String name, int key, int mouse) {
+            this(name, key, mouse, 0);
+        }
+
+        Btn(String name, int key, int mouse, int pad) {
             this.name = name;
             this.key = key;
             this.mouse = mouse;
+            this.pad = pad;
         }
     }
 
-    private final Btn[] btns = {
-        new Btn("A", KEY_SPACE, 0), new Btn("B", KEY_ENTER, 0), new Btn("X", 0, Display.BTN_LEFT), new Btn("Y", 0, Display.BTN_RIGHT), new Btn("Esc", KEY_ESC, 0),
-    };
+    // Linux's gamepad codes (the xpad layout the device reports, gamepad.rs).
+    private static final int EV_SYN = 0, EV_KEY = 1, EV_ABS = 3;
+    private static final int BTN_A = 0x130, BTN_B = 0x131, BTN_X = 0x133, BTN_Y = 0x134, BTN_TL = 0x136, BTN_TR = 0x137,
+            BTN_SELECT = 0x13a, BTN_START = 0x13b, BTN_MODE = 0x13c, BTN_THUMBL = 0x13d, BTN_THUMBR = 0x13e;
+    private static final int ABS_X = 0, ABS_Y = 1, ABS_Z = 2, ABS_RX = 3, ABS_RY = 4, ABS_RZ = 5, ABS_HAT0X = 0x10, ABS_HAT0Y = 0x11;
+
+    /** Whether the controls are the game controller's (else keyboard and mouse). */
+    private final boolean asPad;
+    private final Btn[] btns;
+    /** The axis values last sent, so only changes go out. */
+    private final int[] axisSent = new int[0x12];
 
     // The stick: its finger, where it landed (the centre) and where it is.
     private int stickId = -1;
@@ -96,9 +113,15 @@ final class GamePad extends View implements SensorEventListener {
     private float lx, ly, downX, downY;
     private boolean moved, dragging;
 
-    GamePad(DisplayActivity a, String keys) {
+    GamePad(DisplayActivity a, String keys, boolean asPad) {
         super(a);
         this.a = a;
+        this.asPad = asPad;
+        btns = asPad
+                ? new Btn[] {new Btn("A", 0, 0, BTN_A), new Btn("B", 0, 0, BTN_B), new Btn("X", 0, 0, BTN_X), new Btn("Y", 0, 0, BTN_Y),
+                    new Btn("Start", 0, 0, BTN_START), new Btn("Back", 0, 0, BTN_SELECT), new Btn("LB", 0, 0, BTN_TL), new Btn("RB", 0, 0, BTN_TR)}
+                : new Btn[] {new Btn("A", KEY_SPACE, 0), new Btn("B", KEY_ENTER, 0), new Btn("X", 0, Display.BTN_LEFT), new Btn("Y", 0, Display.BTN_RIGHT),
+                    new Btn("Esc", KEY_ESC, 0)};
         stick = new Dir("wasd".equals(keys) ? WASD : ARROWS);
         padStick = new Dir("wasd".equals(keys) ? WASD : ARROWS);
         slop = ViewConfiguration.get(a).getScaledTouchSlop();
@@ -145,6 +168,11 @@ final class GamePad extends View implements SensorEventListener {
         place(btns[2], bx - d, by, r);
         place(btns[3], bx, by - d, r);
         place(btns[4], u * 0.10f, u * 0.10f, r * 0.7f);
+        if (asPad) {
+            place(btns[5], u * 0.10f + r * 1.7f, u * 0.10f, r * 0.7f);
+            place(btns[6], bx - d * 1.4f, by - d * 2.0f, r * 0.75f);
+            place(btns[7], bx + d * 1.4f, by - d * 2.0f, r * 0.75f);
+        }
         label.setTextSize(r * 0.6f);
         android.view.Display d0 = a.getWindowManager().getDefaultDisplay();
         rotation = d0 == null ? Surface.ROTATION_90 : d0.getRotation();
@@ -234,7 +262,13 @@ final class GamePad extends View implements SensorEventListener {
             }
             kx = cx + dx * radius;
             ky = cy + dy * radius;
-            stick.set(dx, dy);
+            if (asPad) {
+                axis(ABS_X, dx);
+                axis(ABS_Y, dy);
+                sync();
+            } else {
+                stick.set(dx, dy);
+            }
             invalidate();
         } else if (id == lookId) {
             float dx = x - lx, dy = y - ly;
@@ -265,6 +299,11 @@ final class GamePad extends View implements SensorEventListener {
         if (id == stickId) {
             stickId = -1;
             stick.set(0, 0);
+            if (asPad) {
+                axis(ABS_X, 0);
+                axis(ABS_Y, 0);
+                sync();
+            }
             cx = kx = restX;
             cy = ky = restY;
             invalidate();
@@ -280,8 +319,29 @@ final class GamePad extends View implements SensorEventListener {
     }
 
     private static void press(Btn b, boolean down) {
-        if (b.key != 0) Display.key(b.key, down);
-        else Display.button(b.mouse, down);
+        if (b.pad != 0) {
+            Display.pad(EV_KEY, b.pad, down ? 1 : 0);
+            Display.pad(EV_SYN, 0, 0);
+        } else if (b.key != 0) {
+            Display.key(b.key, down);
+        } else {
+            Display.button(b.mouse, down);
+        }
+    }
+
+    /** A gamepad axis from -1..1 (sticks), 0..1 (triggers, `trigger`) or -1, 0, 1 (hat). */
+    private void axis(int code, float v) {
+        int value;
+        if (code == ABS_Z || code == ABS_RZ) value = Math.round(Math.max(0, Math.min(1, v)) * 255);
+        else if (code >= ABS_HAT0X) value = v < -0.5f ? -1 : v > 0.5f ? 1 : 0;
+        else value = Math.round(Math.max(-1, Math.min(1, v)) * 32767);
+        if (axisSent[code] == value) return;
+        axisSent[code] = value;
+        Display.pad(EV_ABS, code, value);
+    }
+
+    private static void sync() {
+        Display.pad(EV_SYN, 0, 0);
     }
 
     /** Everything let go (the screen left): no key stays held in the game. */
@@ -297,6 +357,11 @@ final class GamePad extends View implements SensorEventListener {
         padStick.set(0, 0);
         hat.set(0, 0);
         rsx = rsy = 0;
+        if (asPad) {
+            for (int c : new int[] {ABS_X, ABS_Y, ABS_Z, ABS_RX, ABS_RY, ABS_RZ, ABS_HAT0X, ABS_HAT0Y}) axis(c, 0);
+            for (int c : new int[] {BTN_A, BTN_B, BTN_X, BTN_Y, BTN_TL, BTN_TR, BTN_SELECT, BTN_START, BTN_MODE, BTN_THUMBL, BTN_THUMBR}) Display.pad(EV_KEY, c, 0);
+            sync();
+        }
         trigger(true, false);
         trigger(false, false);
         cx = kx = restX;
@@ -358,6 +423,7 @@ final class GamePad extends View implements SensorEventListener {
         if (act != KeyEvent.ACTION_DOWN && act != KeyEvent.ACTION_UP) return false;
         if (e.getRepeatCount() > 0) return true;
         boolean down = act == KeyEvent.ACTION_DOWN;
+        if (asPad) return padKey(e.getKeyCode(), down);
         int key = 0, mouse = 0;
         switch (e.getKeyCode()) {
             case KeyEvent.KEYCODE_BUTTON_A: key = KEY_SPACE; break;
@@ -383,6 +449,34 @@ final class GamePad extends View implements SensorEventListener {
         return true;
     }
 
+    /** A gamepad's button, as the game controller's. */
+    private boolean padKey(int keyCode, boolean down) {
+        int code;
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_BUTTON_A: code = BTN_A; break;
+            case KeyEvent.KEYCODE_BUTTON_B: code = BTN_B; break;
+            case KeyEvent.KEYCODE_BUTTON_X: code = BTN_X; break;
+            case KeyEvent.KEYCODE_BUTTON_Y: code = BTN_Y; break;
+            case KeyEvent.KEYCODE_BUTTON_L1: code = BTN_TL; break;
+            case KeyEvent.KEYCODE_BUTTON_R1: code = BTN_TR; break;
+            case KeyEvent.KEYCODE_BUTTON_SELECT: code = BTN_SELECT; break;
+            case KeyEvent.KEYCODE_BUTTON_START: code = BTN_START; break;
+            case KeyEvent.KEYCODE_BUTTON_MODE: code = BTN_MODE; break;
+            case KeyEvent.KEYCODE_BUTTON_THUMBL: code = BTN_THUMBL; break;
+            case KeyEvent.KEYCODE_BUTTON_THUMBR: code = BTN_THUMBR; break;
+            // A d-pad that comes as keys: the hat, as xpad reports it.
+            case KeyEvent.KEYCODE_DPAD_UP: axis(ABS_HAT0Y, down ? -1 : 0); sync(); return true;
+            case KeyEvent.KEYCODE_DPAD_DOWN: axis(ABS_HAT0Y, down ? 1 : 0); sync(); return true;
+            case KeyEvent.KEYCODE_DPAD_LEFT: axis(ABS_HAT0X, down ? -1 : 0); sync(); return true;
+            case KeyEvent.KEYCODE_DPAD_RIGHT: axis(ABS_HAT0X, down ? 1 : 0); sync(); return true;
+            case KeyEvent.KEYCODE_BUTTON_L2: case KeyEvent.KEYCODE_BUTTON_R2: return true; // their axes
+            default: return false;
+        }
+        Display.pad(EV_KEY, code, down ? 1 : 0);
+        sync();
+        return true;
+    }
+
     private float rsx, rsy;
     private boolean framing, rightHeld, leftHeld;
 
@@ -403,6 +497,18 @@ final class GamePad extends View implements SensorEventListener {
     /** A gamepad's sticks, triggers and hat; false for other motion. */
     boolean motion(MotionEvent e) {
         if (!isPad(e.getSource()) || e.getActionMasked() != MotionEvent.ACTION_MOVE) return false;
+        if (asPad) {
+            axis(ABS_X, e.getAxisValue(MotionEvent.AXIS_X));
+            axis(ABS_Y, e.getAxisValue(MotionEvent.AXIS_Y));
+            axis(ABS_RX, e.getAxisValue(MotionEvent.AXIS_Z));
+            axis(ABS_RY, e.getAxisValue(MotionEvent.AXIS_RZ));
+            axis(ABS_Z, Math.max(e.getAxisValue(MotionEvent.AXIS_LTRIGGER), e.getAxisValue(MotionEvent.AXIS_BRAKE)));
+            axis(ABS_RZ, Math.max(e.getAxisValue(MotionEvent.AXIS_RTRIGGER), e.getAxisValue(MotionEvent.AXIS_GAS)));
+            axis(ABS_HAT0X, e.getAxisValue(MotionEvent.AXIS_HAT_X));
+            axis(ABS_HAT0Y, e.getAxisValue(MotionEvent.AXIS_HAT_Y));
+            sync();
+            return true;
+        }
         padStick.set(e.getAxisValue(MotionEvent.AXIS_X), e.getAxisValue(MotionEvent.AXIS_Y));
         hat.set(e.getAxisValue(MotionEvent.AXIS_HAT_X), e.getAxisValue(MotionEvent.AXIS_HAT_Y));
         rsx = e.getAxisValue(MotionEvent.AXIS_Z);

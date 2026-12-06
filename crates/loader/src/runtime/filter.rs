@@ -216,6 +216,8 @@ enum Cond {
     Eq(u32, u32),
     /// The argument is in [lo, hi).
     Range(u32, u32, u32),
+    /// Argument `a` is in [lo, hi), or argument `b` in [lo2, hi2).
+    RangeOrRange(u32, u32, u32, u32, u32, u32),
     /// Trapped when argument `a` equals `v`, or pointer argument `p` is not NULL.
     TrapIfEqOrSet(u32, u32, u32),
     /// Allowed when argument `a` equals `v`, or pointer argument `p` is NULL; else trapped.
@@ -231,6 +233,11 @@ pub const NETLINK_FD_HI: u32 = 816;
 /// runtime's descriptors are left out of the listing (handler.rs, fd_dir).
 pub const FD_DIR_LO: u32 = 816;
 pub const FD_DIR_HI: u32 = 824;
+
+/// Descriptors of the game controller (gamepad.rs, ADR-0025): their `ioctl` traps (the input
+/// device's requests are answered by the runtime); reads and the rest are the kernel's.
+pub const PAD_FD_LO: u32 = 824;
+pub const PAD_FD_HI: u32 = 832;
 
 const AF_NETLINK: u32 = 16;
 const SO_PEERCRED: u32 = 17;
@@ -264,7 +271,8 @@ const CONDITIONAL: &[(usize, Cond)] = &[
     // Terminal requests (TCGETS 0x5401 .. 0x545F: isatty, window size, settings, process
     // group): answered as Linux does where Android's policy refuses them on something that is
     // not a terminal (handler::terminal_ioctl).
-    (nr::IOCTL, Cond::Range(1, 0x5401, 0x5460)),
+    // and every request on a game controller's descriptor (gamepad.rs).
+    (nr::IOCTL, Cond::RangeOrRange(1, 0x5401, 0x5460, 0, PAD_FD_LO, PAD_FD_HI)),
 ];
 #[cfg(target_arch = "aarch64")]
 const CONDITIONAL: &[(usize, Cond)] = &[
@@ -287,7 +295,8 @@ const CONDITIONAL: &[(usize, Cond)] = &[
     // Terminal requests (TCGETS 0x5401 .. 0x545F: isatty, window size, settings, process
     // group): answered as Linux does where Android's policy refuses them on something that is
     // not a terminal (handler::terminal_ioctl).
-    (nr::IOCTL, Cond::Range(1, 0x5401, 0x5460)),
+    // and every request on a game controller's descriptor (gamepad.rs).
+    (nr::IOCTL, Cond::RangeOrRange(1, 0x5401, 0x5460, 0, PAD_FD_LO, PAD_FD_HI)),
 ];
 
 const MAX_TRAPPED: usize = 160;
@@ -401,6 +410,14 @@ impl Asm {
                 self.push(jump(JGE_K, lo, 0, 2))?; // below lo: ALLOW
                 self.push(jump(JGE_K, hi, 1, 0))?; // at or above hi: ALLOW; else IP
             }
+            Cond::RangeOrRange(a, lo, hi, b, lo2, hi2) => {
+                self.push(stmt(LD_W_ABS, arg_lo(a)))?;
+                self.push(jump(JGE_K, lo, 0, 1))?; // below lo: the second range
+                self.push(jump(JGE_K, hi, 0, 3))?; // in [lo, hi): IP
+                self.push(stmt(LD_W_ABS, arg_lo(b)))?;
+                self.push(jump(JGE_K, lo2, 0, 2))?; // below lo2: ALLOW
+                self.push(jump(JGE_K, hi2, 1, 0))?; // at or above hi2: ALLOW; else IP
+            }
             Cond::TrapIfEqOrSet(a, v, p) => {
                 self.push(stmt(LD_W_ABS, arg_lo(a)))?;
                 self.push(jump(JEQ_K, v, 4, 0))?; // a == v: IP
@@ -429,6 +446,7 @@ impl Cond {
         match self {
             Cond::IsRootFd(_) | Cond::Eq(..) => 2 + 2,
             Cond::Range(..) => 3 + 2,
+            Cond::RangeOrRange(..) => 6 + 2,
             Cond::TrapIfEqOrSet(..) | Cond::AllowIfEqOrNull(..) => 6 + 2,
         }
     }

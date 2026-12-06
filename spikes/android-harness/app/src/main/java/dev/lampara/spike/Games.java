@@ -21,9 +21,11 @@ import java.util.function.Consumer;
 final class Games {
     private Games() {}
 
-    /** A library entry: `sulo-games list` gives id|name|icon|arch|translator. */
+    /** A library entry: `sulo-games list` gives id|name|icon|arch|translator|controls. */
     static final class Game {
         final String id, name, icon, arch, translator;
+        /** "pad": the game controller (ADR-0025); "keys": keyboard and mouse. */
+        final String controls;
 
         Game(String[] f) {
             id = f[0];
@@ -31,6 +33,7 @@ final class Games {
             icon = f.length > 2 ? f[2] : "";
             arch = f.length > 3 ? f[3] : "aarch64";
             translator = f.length > 4 ? f[4] : "native";
+            controls = f.length > 5 && !f[5].isEmpty() ? f[5] : "pad";
         }
     }
 
@@ -159,6 +162,9 @@ final class Games {
         new Thread(() -> {
             try {
                 File root = root(a);
+                String found = "pad";
+                for (Game g : list(a)) if (g.id.equals(id)) found = g.controls;
+                final String controls = found;
                 synchronized (Games.class) {
                     if (!(id.equals(gameId) && alive())) {
                         stop();
@@ -183,7 +189,8 @@ final class Games {
                 a.runOnUiThread(() -> a.startActivity(new Intent(a, DisplayActivity.class)
                         .putExtra(DisplayActivity.GAME, id)
                         .putExtra(DisplayActivity.GAME_NAME, name)
-                        .putExtra(DisplayActivity.GAME_KEYS, stickKeys(id))));
+                        .putExtra(DisplayActivity.GAME_KEYS, stickKeys(id))
+                        .putExtra(DisplayActivity.GAME_PAD, controls.equals("pad"))));
             } catch (Throwable e) {
                 a.runOnUiThread(() -> android.widget.Toast.makeText(a, "Cannot start " + name + ": " + e.getMessage(), android.widget.Toast.LENGTH_LONG).show());
             }

@@ -70,6 +70,9 @@ void ld_pointer_axis(double dx, double dy); // scroll, in pixels: positive is do
 void ld_pointer_relative(double dx, double dy);
 // Whether a game holds the pointer locked (its mouse look is on).
 int ld_pointer_locked(void);
+// The game controller (ADR-0025): one Linux input event (EV_KEY, EV_ABS; EV_SYN 0 sends the
+// report to the games reading /dev/input/event200).
+void ld_pad(int type, int code, int value);
 void ld_key(int key, int pressed);
 
 // Asks the focused window to close (xdg_toplevel.close).

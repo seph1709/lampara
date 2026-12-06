@@ -14,6 +14,7 @@
 
 mod arch;
 mod filter;
+mod gamepad;
 mod handler;
 pub mod identity;
 mod legacy;

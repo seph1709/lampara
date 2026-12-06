@@ -29,6 +29,7 @@ ln -sfn /tmp/.t-selfexe "$RFS/tmp/.t-selfexe-link"
 sh "$ROOT/spikes/rootfs-layout.sh" "$RFS" || exit 1   # dev/proc/sys links, run/shm: as the app sets it up
 cc -O2 -static -o "$RFS/tmp/.t-euid" "$ROOT/spikes/regress/euid.c" || exit 1
 cc -O2 -static -o "$RFS/tmp/.t-ttypipe" "$ROOT/spikes/regress/tty_on_pipe.c" || exit 1
+cc -O2 -static -Wno-unused-result -o "$RFS/tmp/.t-pad" "$ROOT/spikes/regress/gamepad.c" || exit 1
 cc -std=gnu11 -O2 -static -o "$RFS/tmp/.t-untar" "$ROOT/spikes/regress/untar_main.c" "$ROOT/spikes/guest/docker/untar.c" || exit 1
 python3 -I "$ROOT/spikes/regress/untar_layers.py" "$RFS/tmp" || exit 1   # lower.tar, upper.tar
 mkdir -p "$RFS/.lampara"   # as the app makes it: owners are recorded once /.lampara/owners exists
@@ -153,6 +154,7 @@ runtime_checks() {
   check "[$mode] set-user-ID programs run as root for any user (sudo, su, passwd)" 0 "65534 65534|65534 0" "${G[@]}" /bin/sh -c 'echo "$(su -s /bin/sh nobody -c /tmp/.t-euid)|$(su -s /bin/sh nobody -c /tmp/.t-euid-suid)"'
   check "[$mode] execute-only programs (---s--x--x, Fedora's sudo) run for a normal user" 0 "xonly-ok 111" "${G[@]}" /bin/sh -c 'cp /bin/echo /tmp/.t-xonly && chmod 0111 /tmp/.t-xonly && echo "$(su -s /bin/sh nobody -c "/tmp/.t-xonly xonly-ok") $(stat -c %a /tmp/.t-xonly)"'
   check "[$mode] terminal requests on a pipe answer ENOTTY, also where Android refuses them (tini)" 0 "tcsetpgrp=-1 ENOTTY isatty=0 ENOTTY tcgetattr=-1 ENOTTY" env ANDROID_LIKE_DENY_TTY=1 "${G[@]}" /bin/sh -c 'echo | /tmp/.t-ttypipe'
+  check "[$mode] the game controller: /dev/input/event200 is the display server's gamepad (ADR-0025)" 0 "ok" "${G[@]}" /tmp/.t-pad
   check "[$mode] chown is recorded and shown by stat (user.lampara.owner)" 0 "1234:5678" "${G[@]}" /bin/sh -c 'rm -f /tmp/.t-chown; touch /tmp/.t-chown && chown 1234:5678 /tmp/.t-chown && stat -c %u:%g /tmp/.t-chown; rm -f /tmp/.t-chown'
   check "[$mode] supplementary groups pass to programs (--ids ...:g1,g2)" 0 "1000 27" "${G[@]:0:$((${#G[@]}-2))}" --ids 1000:1000:1000:1000:1000:1000:1000,27 "${G[@]: -2}" /bin/sh -c 'id -G'
   check "[$mode] read-only paths refuse writes, writable mounts take them (LAMPARA_RO)" 0 "Read-only file system|ok" env LAMPARA_RO='/=ro;/tmp=rw' "${G[@]}" /bin/sh -c 'echo "$(touch /.t-ro 2>&1 | grep -o "Read-only file system")|$(touch /tmp/.t-rw && echo ok)"'

@@ -36,7 +36,7 @@ import android.widget.TextView;
  */
 public final class DisplayActivity extends Activity implements SurfaceHolder.Callback {
     /** A game screen rather than the desktop: the game's id, name and stick keys (Games). */
-    static final String GAME = "game", GAME_NAME = "game_name", GAME_KEYS = "game_keys";
+    static final String GAME = "game", GAME_NAME = "game_name", GAME_KEYS = "game_keys", GAME_PAD = "game_pad";
     private DesktopView view;
     private TextView status;
     private android.widget.ScrollView statusBox;
@@ -73,7 +73,7 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
         gameName = getIntent().getStringExtra(GAME_NAME);
         if (game != null) {
             // The game's controls over everything; they take every touch.
-            pad = new GamePad(this, getIntent().getStringExtra(GAME_KEYS));
+            pad = new GamePad(this, getIntent().getStringExtra(GAME_KEYS), getIntent().getBooleanExtra(GAME_PAD, false));
             root.addView(pad, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         }
         root.addView(statusView(), new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER));

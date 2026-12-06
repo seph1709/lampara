@@ -2256,7 +2256,99 @@ static void client_new(int fd) {
 // ------------------------------------------------------------------ commands from other threads
 
 enum cmd_kind { CMD_MOTION, CMD_BUTTON, CMD_AXIS, CMD_RELATIVE, CMD_KEY, CMD_RESIZE, CMD_CLOSE, CMD_REDRAW, CMD_HW_RELEASED,
-                CMD_HW_PRESENTED, CMD_NATIVE };
+                CMD_HW_PRESENTED, CMD_NATIVE, CMD_PAD };
+
+// ------------------------------------------------------------------ the game controller
+
+// The game controller (ADR-0025): lampara's runtime turns a game's open of
+// /dev/input/event200 into a connection to this socket (`gamepad` next to the Wayland
+// socket); every connection gets the controller's struct input_event records as they come.
+// SDL opens the device once to look at it and again to use it: every connection is kept
+// until a write finds it closed.
+#define PAD_PEERS 16
+static int pad_listen = -1;
+static int pad_peers[PAD_PEERS];
+static int npad_peers;
+static char pad_path[sizeof sock_path];
+struct pad_event {   // struct input_event on 64-bit Linux
+    int64_t sec, usec;
+    uint16_t type, code;
+    int32_t value;
+};
+static struct pad_event pad_buf[64];
+static int npad_buf;
+
+static void pad_accept(void) {
+    for (;;) {
+        int fd = accept4(pad_listen, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        if (fd < 0) return;
+        // Room for it: connections their readers closed go first.
+        for (int i = 0; i < npad_peers;) {
+            char c;
+            if (recv(pad_peers[i], &c, 1, MSG_PEEK | MSG_DONTWAIT) == 0) {
+                close(pad_peers[i]);
+                pad_peers[i] = pad_peers[--npad_peers];
+            } else {
+                i++;
+            }
+        }
+        if (npad_peers == PAD_PEERS) {
+            close(pad_peers[0]);
+            memmove(pad_peers, pad_peers + 1, (PAD_PEERS - 1) * sizeof pad_peers[0]);
+            npad_peers--;
+        }
+        pad_peers[npad_peers++] = fd;
+    }
+}
+
+// One event; a SYN_REPORT sends what came since the last one, to every reader.
+static void pad_event(int type, int code, int value) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    if (npad_buf < 64) pad_buf[npad_buf++] = (struct pad_event){ts.tv_sec, ts.tv_nsec / 1000, (uint16_t)type, (uint16_t)code, value};
+    if (type != 0 || npad_buf == 0) return;
+    size_t len = (size_t)npad_buf * sizeof pad_buf[0];
+    for (int i = 0; i < npad_peers;) {
+        ssize_t w = send(pad_peers[i], pad_buf, len, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {   // its reader is gone
+            close(pad_peers[i]);
+            pad_peers[i] = pad_peers[--npad_peers];
+            continue;
+        }
+        i++;   // a reader not reading (full): this report is skipped for it
+    }
+    npad_buf = 0;
+}
+
+static void pad_start(const char *wayland_path) {
+    const char *slash = strrchr(wayland_path, '/');
+    size_t dir = slash ? (size_t)(slash - wayland_path) + 1 : 0;
+    if (!slash || dir + sizeof "gamepad" > sizeof pad_path) return;
+    memcpy(pad_path, wayland_path, dir);
+    memcpy(pad_path + dir, "gamepad", sizeof "gamepad");
+    unlink(pad_path);
+    pad_listen = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    struct sockaddr_un a = {.sun_family = AF_UNIX};
+    memcpy(a.sun_path, pad_path, sizeof pad_path);
+    if (pad_listen < 0 || bind(pad_listen, (struct sockaddr *)&a, sizeof a) < 0 || listen(pad_listen, 16) < 0) {
+        if (pad_listen >= 0) close(pad_listen);
+        pad_listen = -1;
+        return;
+    }
+    chmod(pad_path, 0700);
+    struct epoll_event e = {.events = EPOLLIN, .data.ptr = &pad_listen};
+    epoll_ctl(epfd, EPOLL_CTL_ADD, pad_listen, &e);
+}
+
+static void pad_stop(void) {
+    for (int i = 0; i < npad_peers; i++) close(pad_peers[i]);
+    npad_peers = npad_buf = 0;
+    if (pad_listen >= 0) {
+        close(pad_listen);
+        unlink(pad_path);
+    }
+    pad_listen = -1;
+}
 
 struct cmd {
     enum cmd_kind kind;
@@ -2339,6 +2431,7 @@ static void run_commands(void) {
         case CMD_BUTTON: pointer_button((int)m->a, (int)m->b); break;
         case CMD_AXIS: pointer_axis(m->a, m->b); break;
         case CMD_RELATIVE: pointer_relative(m->a, m->b); break;
+        case CMD_PAD: pad_event((int)m->a >> 16, (int)m->a & 0xffff, (int)m->b); break;
         case CMD_KEY: key_event((int)m->a, (int)m->b); break;
         case CMD_REDRAW: dirty = true; break;
         case CMD_HW_RELEASED: hw_released(m->p, m->fd); break;
@@ -2400,7 +2493,9 @@ static void *loop(void *unused) {
         if (n < 0 && errno != EINTR) break;
         for (int i = 0; i < n; i++) {
             void *p = evs[i].data.ptr;
-            if (p == &listen_fd) {
+            if (p == &pad_listen) {
+                pad_accept();
+            } else if (p == &listen_fd) {
                 int fd = accept4(listen_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
                 if (fd >= 0) client_new(fd);
             } else if (p == &wake_fd) {
@@ -2483,6 +2578,7 @@ int ld_start(const char *path, int width, int height, const char *keymap, size_t
     struct epoll_event e2 = {.events = EPOLLIN, .data.ptr = &wake_fd};
     epoll_ctl(epfd, EPOLL_CTL_ADD, listen_fd, &e1);
     epoll_ctl(epfd, EPOLL_CTL_ADD, wake_fd, &e2);
+    pad_start(path);
     running = true;
     if (pthread_create(&thread, NULL, loop, NULL) != 0) {
         running = false;
@@ -2497,6 +2593,7 @@ void ld_stop(void) {
     cmd_push(CMD_REDRAW, 0, 0);
     pthread_join(thread, NULL);
     while (clients) client_destroy(clients);
+    pad_stop();
     close(listen_fd);
     close(wake_fd);
     close(epfd);
@@ -2521,6 +2618,7 @@ void ld_pointer_motion(double x, double y) { cmd_push(CMD_MOTION, x, y); }
 void ld_pointer_button(int button, int pressed) { cmd_push(CMD_BUTTON, button, pressed); }
 void ld_pointer_axis(double dx, double dy) { cmd_push(CMD_AXIS, dx, dy); }
 void ld_pointer_relative(double dx, double dy) { cmd_push(CMD_RELATIVE, dx, dy); }
+void ld_pad(int type, int code, int value) { cmd_push(CMD_PAD, (double)((type << 16) | code), value); }
 int ld_pointer_locked(void) { return __atomic_load_n(&locked_now, __ATOMIC_RELAXED); }
 void ld_key(int key, int pressed) { cmd_push(CMD_KEY, key, pressed); }
 void ld_close_focused(void) { cmd_push(CMD_CLOSE, 0, 0); }
