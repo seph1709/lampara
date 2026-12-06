@@ -168,8 +168,14 @@ final class Games {
                 synchronized (Games.class) {
                     if (!(id.equals(gameId) && alive())) {
                         stop();
+                        // Games at the screen's own pixels (UbuntuActivity.displaySize); a
+                        // server left at another size by an earlier session is started again,
+                        // unless the desktop is open on it.
+                        int[] size = UbuntuActivity.displaySize(a, true);
+                        if (Display.serving(root) && !Display.sessionAlive() && (Display.width != size[0] || Display.height != size[1])) {
+                            Display.close();
+                        }
                         if (!Display.serving(root)) {
-                            int[] size = UbuntuActivity.displaySize(a);
                             Display.serve(root, size[0], size[1], asset(a, "keymap.xkb"));
                         }
                         File log = new File(root, Display.RUN_DIR.substring(1) + "/game.log");

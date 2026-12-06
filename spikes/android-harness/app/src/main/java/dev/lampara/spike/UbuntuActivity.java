@@ -2087,6 +2087,16 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
      * share it.
      */
     static int[] displaySize(android.app.Activity a) {
+        return displaySize(a, false);
+    }
+
+    /**
+     * {@code nativePixels}: the screen's own pixels (less the cutout), unscaled: games' size.
+     * A game's window then has the size its frames are drawn at (sulo renders at the screen's
+     * pixels); at the desktop's smaller size, games that draw into their window's size only
+     * (Godot) filled a corner of the frame.
+     */
+    static int[] displaySize(android.app.Activity a, boolean nativePixels) {
         android.graphics.Rect r;
         int cutW = 0, cutH = 0;
         if (Build.VERSION.SDK_INT >= 30) {
@@ -2105,7 +2115,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         // metrics give, the larger is taken off the width.
         int cut = Math.max(cutW, cutH);
         int pw = Math.max(r.width(), r.height()) - cut, ph = Math.min(r.width(), r.height());
-        float scale = Math.max(1f, Math.round(ph / 720f * 4) / 4f);
+        float scale = nativePixels ? 1f : Math.max(1f, Math.round(ph / 720f * 4) / 4f);
         return new int[] {Math.round(pw / scale) & ~1, Math.round(ph / scale) & ~1};
     }
 
@@ -2115,8 +2125,14 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
             try {
                 installTools(root);
                 displayLoaded = true;
+                int[] size = displaySize(this);
+                // A server a game started at the screen's own pixels: the desktop's own size
+                // instead (no game keeps it then: the desktop takes the display).
+                if (Display.serving(root) && !Display.sessionAlive() && (Display.width != size[0] || Display.height != size[1])) {
+                    Games.stop();
+                    Display.close();
+                }
                 if (!Display.serving(root)) {
-                    int[] size = displaySize(this);
                     Display.serve(root, size[0], size[1], readAsset("keymap.xkb"));
                 }
                 if (!Display.sessionAlive()) {
