@@ -33,6 +33,9 @@ final class Control {
     private Control() {}
 
     private static LocalServerSocket server;
+    // The bound socket the server listens on: held, or the collector closes it (it did: the
+    // channel answered once, then refused connections).
+    private static LocalSocket bound;
     private static File dir;
 
     static synchronized void start(File runDir) {
@@ -44,6 +47,7 @@ final class Control {
             LocalSocket s = new LocalSocket(LocalSocket.SOCKET_STREAM);
             s.bind(new LocalSocketAddress(path.getAbsolutePath(), LocalSocketAddress.Namespace.FILESYSTEM));
             server = new LocalServerSocket(s.getFileDescriptor());
+            bound = s;
             UbuntuActivity.ownerAccess(path);
         } catch (IOException e) {
             server = null;
@@ -71,9 +75,11 @@ final class Control {
         if (server == null) return;
         try {
             server.close();
+            bound.close();
         } catch (IOException ignored) {
         }
         server = null;
+        bound = null;
     }
 
     private static void serve(LocalSocket c) {
