@@ -139,6 +139,17 @@ static void present_hw(void *ctx, void *hw, int fence, int width, int height, co
         else dw = (int)((long)view_h * width / height);
         dst = (ARect){(view_w - dw) / 2, (view_h - dh) / 2, (view_w - dw) / 2 + dw, (view_h - dh) / 2 + dh};
     }
+    // The layer is the window's child: it is placed in the window's buffer coordinates (the
+    // desktop's size, once its frames set it), which Android then stretches to the view, the
+    // child with it. The place above is in the view's pixels: converted, so the stretch brings
+    // it back (placed in the view's pixels, a frame was drawn 1.65 times too large).
+    int pw = geom_w > 0 ? geom_w : view_w, ph = geom_h > 0 ? geom_h : view_h;
+    if (view_w > 0 && view_h > 0 && (pw != view_w || ph != view_h)) {
+        dst.left = (int)((long)dst.left * pw / view_w);
+        dst.right = (int)((long)dst.right * pw / view_w);
+        dst.top = (int)((long)dst.top * ph / view_h);
+        dst.bottom = (int)((long)dst.bottom * ph / view_h);
+    }
     // The layer's own state goes with the first frame and when size or place change: a frame
     // is then the buffer alone.
     if (width != layer_w || height != layer_h || memcmp(&dst, &layer_dst, sizeof dst)) {
