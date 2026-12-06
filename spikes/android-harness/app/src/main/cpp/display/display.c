@@ -210,6 +210,11 @@ static double mono(void) {
     return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
 }
 static bool hw_frames_pending;   // frame callbacks wait for ld_hw_presented
+// A mailbox: at most one frame on its way to the display (presented, not yet latched). A newer
+// commit waits for the latch and is presented then; one replaced before that goes straight back
+// to its client (it never reached the display), so a game that does not wait for frame
+// callbacks draws as fast as the GPU can and the screen shows its newest frame at each refresh.
+static bool hw_in_flight;
 static struct surface *overlay_s; // the overlay surface (one at a time; the last set)
 static bool hw_dirty;            // only the overlay changed: no CPU frame needed
 
@@ -841,6 +846,7 @@ static uint32_t last_frame_done;
 
 static void present(struct surface *s, struct buffer *b, const float *rect) {
     s->hw_new = false;
+    hw_in_flight = true;
     buffer_hold(b); // the display's, until ld_hw_released
     b->on_display = true;
     int fence = s->fence;
@@ -862,13 +868,13 @@ static bool render_hw(void) {
     struct surface *s = top ? top->s : NULL;
     struct buffer *b = s ? s->buf : NULL;
     if (b && b->hw && have_target && target.present_hw) {
-        if (s->hw_new) present(s, b, NULL);
+        if (s->hw_new && !hw_in_flight) present(s, b, NULL);
         return true;
     }
     struct surface *o = overlay_s;
     struct buffer *ob = o ? o->buf : NULL;
     if (ob && ob->hw && have_target && target.present_hw) {
-        if (o->hw_new) {
+        if (o->hw_new && !hw_in_flight) {
             // The rectangle in the shown window's buffer pixels, to the screen's fractions.
             float r[4] = {(float)o->ox / W, (float)o->oy / H, (float)o->ow / W, (float)o->oh / H};
             struct buffer *tb = s ? s->buf : NULL;
@@ -2246,6 +2252,9 @@ static void run_commands(void) {
                         ev(c->hwbs[k], LAMPARA_HARDWARE_BUFFER_V1_EVT_NATIVE_SIZE, "ii", native_w, native_h);
             break;
         case CMD_HW_PRESENTED:
+            // The frame in flight is latched: the newest one waiting goes now.
+            hw_in_flight = false;
+            hw_dirty = true;
             if (hw_frames_pending) {
                 hw_frames_pending = false;
                 send_frame_done(true);
@@ -2403,6 +2412,8 @@ void ld_set_target(const struct ld_target *t) {
     have_target = t != NULL;
     pthread_mutex_unlock(&target_lock);
     cmd_push(CMD_REDRAW, 0, 0);
+    // A frame in flight to the old screen is never latched there: none is in flight now.
+    cmd_push(CMD_HW_PRESENTED, 0, 0);
 }
 
 void ld_resize(int width, int height) { cmd_push(CMD_RESIZE, width, height); }

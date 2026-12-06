@@ -2089,10 +2089,24 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
                 displayLoaded = true;
                 if (!Display.serving(root)) {
                     // Landscape, about 720 pixels tall: legible on a phone, sharp on a tablet.
-                    android.graphics.Rect r = Build.VERSION.SDK_INT >= 30
-                            ? getWindowManager().getMaximumWindowMetrics().getBounds()
-                            : new android.graphics.Rect(0, 0, getResources().getDisplayMetrics().widthPixels, getResources().getDisplayMetrics().heightPixels);
-                    int pw = Math.max(r.width(), r.height()), ph = Math.min(r.width(), r.height());
+                    android.graphics.Rect r;
+                    int cutW = 0, cutH = 0;
+                    if (Build.VERSION.SDK_INT >= 30) {
+                        android.view.WindowMetrics m = getWindowManager().getMaximumWindowMetrics();
+                        r = m.getBounds();
+                        // The desktop screen stays out of the camera's cutout: its view is the
+                        // display less the cutout, and the desktop has the view's shape (from the
+                        // whole display, the first phone's desktop was stretched 5%).
+                        android.graphics.Insets c = m.getWindowInsets().getInsetsIgnoringVisibility(android.view.WindowInsets.Type.displayCutout());
+                        cutW = c.left + c.right;
+                        cutH = c.top + c.bottom;
+                    } else {
+                        r = new android.graphics.Rect(0, 0, getResources().getDisplayMetrics().widthPixels, getResources().getDisplayMetrics().heightPixels);
+                    }
+                    // In landscape the cutout is on a long side's end: whichever insets the
+                    // portrait metrics give, the larger is taken off the width.
+                    int cut = Math.max(cutW, cutH);
+                    int pw = Math.max(r.width(), r.height()) - cut, ph = Math.min(r.width(), r.height());
                     float scale = Math.max(1f, Math.round(ph / 720f * 4) / 4f);
                     Display.serve(root, Math.round(pw / scale) & ~1, Math.round(ph / scale) & ~1, readAsset("keymap.xkb"));
                 }

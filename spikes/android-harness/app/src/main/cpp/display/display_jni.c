@@ -119,6 +119,7 @@ static void present_hw(void *ctx, void *hw, int fence, int width, int height, co
     if (!layer) {
         if (fence >= 0) close(fence);
         ld_hw_released(cookie, -1);
+        ld_hw_presented();   // nothing in flight: the server's mailbox goes on
         return;
     }
     pthread_once(&on_commit_once, find_on_commit);
