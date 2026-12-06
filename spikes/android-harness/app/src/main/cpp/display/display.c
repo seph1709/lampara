@@ -203,6 +203,19 @@ static int native_w, native_h;   // the screen's own pixels (ld_set_native), 0 u
 // The server's own time on hardware frames (reading the GPU clients' requests, choosing what
 // to show), less the platform's present_hw: ld_take_server_cost.
 static double server_cost_sum, present_hw_time;
+// ld_set_log: where the server notes what it decides about hardware frames (overlays' places).
+static char log_path[512];
+static void note(const char *fmt, ...) {
+    if (!log_path[0]) return;
+    FILE *f = fopen(log_path, "a");
+    if (!f) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(f, fmt, ap);
+    va_end(ap);
+    fputc('\n', f);
+    fclose(f);
+}
 static long server_cost_frames;
 static double mono(void) {
     struct timespec ts;
@@ -886,6 +899,15 @@ static bool render_hw(void) {
                 r[1] = (float)((s->y + o->oy * ky) / H);
                 r[2] = (float)(o->ow * kx / W);
                 r[3] = (float)(o->oh * ky / H);
+            }
+            static float last[4];
+            if (memcmp(last, r, sizeof last)) {
+                memcpy(last, r, sizeof last);
+                note("overlay: asked %d,%d %dx%d; shown window at %d,%d, buffer %dx%d, viewport src %.0f,%.0f %.0fx%.0f dst %dx%d; "
+                     "output %dx%d; placed at %.3f,%.3f %.3fx%.3f of the screen",
+                     o->ox, o->oy, o->ow, o->oh, s ? s->x : -1, s ? s->y : -1, tb ? tb->width : 0, tb ? tb->height : 0,
+                     s ? s->vsx : 0, s ? s->vsy : 0, s ? s->vsw : 0, s ? s->vsh : 0, s ? s->vdw : 0, s ? s->vdh : 0, W, H,
+                     r[0], r[1], r[2], r[3]);
             }
             present(o, ob, r);
         }
@@ -2437,6 +2459,8 @@ void ld_hw_released(void *cookie, int fence) {
 void ld_hw_presented(void) { cmd_push(CMD_HW_PRESENTED, 0, 0); }
 
 void ld_set_native(int width, int height) { cmd_push(CMD_NATIVE, width, height); }
+
+void ld_set_log(const char *path) { snprintf(log_path, sizeof log_path, "%s", path ? path : ""); }
 
 // The server's own time per hardware frame since the last call (the platform's present_hw
 // left out), and the frames. Called on the server's thread (from present_hw).

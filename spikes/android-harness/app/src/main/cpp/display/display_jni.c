@@ -146,6 +146,23 @@ static void present_hw(void *ctx, void *hw, int fence, int width, int height, co
     // child with it. The place above is in the view's pixels: converted, so the stretch brings
     // it back (placed in the view's pixels, a frame was drawn 1.65 times too large).
     int pw = geom_w > 0 ? geom_w : view_w, ph = geom_h > 0 ? geom_h : view_h;
+    static ARect noted;
+    if (memcmp(&noted, &dst, sizeof dst)) {
+        noted = dst;
+        char line[256];
+        snprintf(line, sizeof line, "present: view %dx%d, window buffer %dx%d, frame %dx%d, in the view %d,%d-%d,%d",
+                 view_w, view_h, geom_w, geom_h, width, height, dst.left, dst.top, dst.right, dst.bottom);
+        if (stats_path[0]) {
+            char lp[512];
+            snprintf(lp, sizeof lp, "%s", stats_path);
+            char *dot = strrchr(lp, '/');
+            if (dot) {
+                snprintf(dot, sizeof lp - (size_t)(dot - lp), "/display.log");
+                FILE *f = fopen(lp, "a");
+                if (f) { fprintf(f, "%s\n", line); fclose(f); }
+            }
+        }
+    }
     if (view_w > 0 && view_h > 0 && (pw != view_w || ph != view_h)) {
         dst.left = (int)((long)dst.left * pw / view_w);
         dst.right = (int)((long)dst.right * pw / view_w);
@@ -274,6 +291,11 @@ JNIEXPORT jint JNICALL Java_dev_lampara_spike_Display_start(JNIEnv *env, jclass 
     const char *slash = strrchr(p, '/');
     if (slash && (size_t)(slash - p) < sizeof stats_path - 32)
         snprintf(stats_path, sizeof stats_path, "%.*s/hardware-frames.log", (int)(slash - p), p);
+    if (slash) {
+        char lp[512];
+        snprintf(lp, sizeof lp, "%.*s/display.log", (int)(slash - p), p);
+        ld_set_log(lp);
+    }
     jsize n = (*env)->GetArrayLength(env, keymap);
     jbyte *k = (*env)->GetByteArrayElements(env, keymap, NULL);
     int r = ld_start(p, w, h, (const char *)k, (size_t)n);

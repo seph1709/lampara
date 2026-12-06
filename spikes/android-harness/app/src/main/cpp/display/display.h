@@ -38,6 +38,8 @@ void ld_set_platform(const struct ld_platform *p);
 // The screen's own size in pixels (where frames are shown: hardware buffers of this size are
 // shown one to one); 0 when unknown. From any thread.
 void ld_set_native(int width, int height);
+// A file the server notes its decisions about hardware frames in (overlays' places); NULL: none.
+void ld_set_log(const char *path);
 
 // The server's own time per hardware frame (ms) since the last call, the platform's
 // present_hw left out; *frames: how many. On the server's thread (from present_hw).
