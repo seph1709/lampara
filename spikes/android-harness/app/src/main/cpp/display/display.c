@@ -894,7 +894,8 @@ static bool render_hw(void) {
 static void render_overlay(void) {
     double r0 = mono();
     hw_dirty = false;
-    layout();
+    // Where the shown window is: from the last CPU frame's layout (the desktop's windows do not
+    // move without one), not laid out again for each of the game's frames.
     pthread_mutex_lock(&target_lock);
     if (have_target) render_hw();
     server_cost_sum += mono() - r0;

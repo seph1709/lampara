@@ -177,12 +177,12 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
     public void surfaceChanged(SurfaceHolder holder, int format, int w, int h) {
         scaleX = Display.width / (float) Math.max(1, w);
         scaleY = Display.height / (float) Math.max(1, h);
-        Display.setSurface(holder.getSurface());
+        Display.setSurface(holder.getSurface(), w, h);
     }
 
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
-        Display.setSurface(null);
+        Display.setSurface(null, 0, 0);
     }
 
     @Override

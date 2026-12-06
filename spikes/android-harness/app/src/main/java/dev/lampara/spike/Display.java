@@ -22,7 +22,8 @@ final class Display {
 
     static native int start(String socketPath, int width, int height, byte[] keymap);
     private static native void stop();
-    static native void setSurface(Surface surface);
+    // The surface and its size in the view's own pixels (the frames' buffers are sized apart).
+    static native void setSurface(Surface surface, int width, int height);
     static native void resize(int width, int height);
     static native void motion(float x, float y);
     static native void button(int code, boolean down);

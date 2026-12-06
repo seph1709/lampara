@@ -4,7 +4,9 @@
 //
 // JNI surface (dev.lampara.spike.Display, all static):
 //   int  start(String socketPath, int width, int height, byte[] keymap)  -> 0 or -errno
-//   void setSurface(Surface surface)    (null: no screen, as in the background)
+//   void setSurface(Surface surface, int width, int height)
+//                                       (null: no screen, as in the background; the size is
+//                                       the view's, in its own pixels)
 //   void resize(int width, int height)
 //   void motion(float x, float y); void button(int code, boolean down)
 //   void axis(float dx, float dy); void key(int code, boolean down)
@@ -279,7 +281,7 @@ JNIEXPORT void JNICALL Java_dev_lampara_spike_Display_stop(JNIEnv *env, jclass c
     geom_w = geom_h = 0;
 }
 
-JNIEXPORT void JNICALL Java_dev_lampara_spike_Display_setSurface(JNIEnv *env, jclass cls, jobject surface) {
+JNIEXPORT void JNICALL Java_dev_lampara_spike_Display_setSurface(JNIEnv *env, jclass cls, jobject surface, jint width, jint height) {
     (void)cls;
     ld_set_target(NULL); // waits for a frame in progress: the old window is free after this
     layer_drop();
@@ -291,8 +293,10 @@ JNIEXPORT void JNICALL Java_dev_lampara_spike_Display_setSurface(JNIEnv *env, jc
     if (surface) {
         window = ANativeWindow_fromSurface(env, surface);
         if (window) {
-            view_w = ANativeWindow_getWidth(window);
-            view_h = ANativeWindow_getHeight(window);
+            // The view's own size, from the view: the window's buffers may be another size (a
+            // hardware layer placed with that size overflowed and showed only part of a frame).
+            view_w = width > 0 ? width : ANativeWindow_getWidth(window);
+            view_h = height > 0 ? height : ANativeWindow_getHeight(window);
             layer = ASurfaceControl_createFromWindow(window, "lampara-hardware-buffers");
             ld_set_native(view_w, view_h);
             ld_set_target(&TARGET);
