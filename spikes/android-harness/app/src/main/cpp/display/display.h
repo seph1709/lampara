@@ -33,6 +33,10 @@ struct ld_platform {
 // Before ld_start.
 void ld_set_platform(const struct ld_platform *p);
 
+// The screen's own size in pixels (where frames are shown: hardware buffers of this size are
+// shown one to one); 0 when unknown. From any thread.
+void ld_set_native(int width, int height);
+
 // From any thread: the display is done with the buffer `cookie` once `fence` signals (-1:
 // already; the server owns the fence); the last presented buffer is on screen.
 void ld_hw_released(void *cookie, int fence);

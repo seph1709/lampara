@@ -169,7 +169,8 @@ struct client {
     struct object **objs;
     uint32_t nobjs;
     struct object *pointers[8], *keyboards[8], *outputs[8], *xdg_outputs[8];
-    int npointers, nkeyboards, noutputs, nxdg_outputs;
+    struct object *hwbs[8];          // lampara_hardware_buffer_v1 objects, told the native size
+    int npointers, nkeyboards, noutputs, nxdg_outputs, nhwbs;
     bool dead, want_out;
     struct client *next;
 };
@@ -195,6 +196,7 @@ static struct ld_target target;
 static bool have_target;
 static struct ld_platform platform;
 static bool hw_shown;            // the display shows a hardware buffer now
+static int native_w, native_h;   // the screen's own pixels (ld_set_native), 0 unknown
 static bool hw_frames_pending;   // frame callbacks wait for ld_hw_presented
 
 // pointer and keyboard
@@ -1156,6 +1158,10 @@ static void bind_global(struct client *c, uint32_t name, const char *iface, uint
         if (c->noutputs < 8) c->outputs[c->noutputs++] = o;
         send_output(o);
         break;
+    case IF_LAMPARA_HARDWARE_BUFFER_V1:
+        if (c->nhwbs < 8) c->hwbs[c->nhwbs++] = o;
+        if (version >= 2 && native_w > 0) ev(o, LAMPARA_HARDWARE_BUFFER_V1_EVT_NATIVE_SIZE, "ii", native_w, native_h);
+        break;
     case IF_WL_SEAT:
         ev(o, WL_SEAT_EVT_CAPABILITIES, "u", WL_SEAT_CAPABILITY_POINTER | WL_SEAT_CAPABILITY_KEYBOARD);
         if (version >= 2) ev(o, WL_SEAT_EVT_NAME, "s", "seat0");
@@ -1475,6 +1481,8 @@ static void req_xdg(struct client *c, struct object *o, int op, union arg *a) {
 static void req_hardware_buffer(struct client *c, struct object *o, int op, union arg *a) {
     switch (op) {
     case LAMPARA_HARDWARE_BUFFER_V1_REQ_DESTROY:
+        for (int i = 0; i < c->nhwbs; i++)
+            if (c->hwbs[i] == o) c->hwbs[i] = c->hwbs[--c->nhwbs];
         destroy_obj(o);
         break;
     case LAMPARA_HARDWARE_BUFFER_V1_REQ_CREATE_BUFFER: {
@@ -2052,7 +2060,7 @@ static void client_new(int fd) {
 // ------------------------------------------------------------------ commands from other threads
 
 enum cmd_kind { CMD_MOTION, CMD_BUTTON, CMD_AXIS, CMD_KEY, CMD_RESIZE, CMD_CLOSE, CMD_REDRAW, CMD_HW_RELEASED,
-                CMD_HW_PRESENTED };
+                CMD_HW_PRESENTED, CMD_NATIVE };
 
 struct cmd {
     enum cmd_kind kind;
@@ -2137,6 +2145,15 @@ static void run_commands(void) {
         case CMD_KEY: key_event((int)m->a, (int)m->b); break;
         case CMD_REDRAW: dirty = true; break;
         case CMD_HW_RELEASED: hw_released(m->p, m->fd); break;
+        case CMD_NATIVE:
+            if ((int)m->a == native_w && (int)m->b == native_h) break;
+            native_w = (int)m->a;
+            native_h = (int)m->b;
+            for (struct client *c = clients; c; c = c->next)
+                for (int k = 0; k < c->nhwbs; k++)
+                    if (c->hwbs[k]->version >= 2 && native_w > 0)
+                        ev(c->hwbs[k], LAMPARA_HARDWARE_BUFFER_V1_EVT_NATIVE_SIZE, "ii", native_w, native_h);
+            break;
         case CMD_HW_PRESENTED:
             if (hw_frames_pending) {
                 hw_frames_pending = false;
@@ -2312,5 +2329,7 @@ void ld_hw_released(void *cookie, int fence) {
 }
 
 void ld_hw_presented(void) { cmd_push(CMD_HW_PRESENTED, 0, 0); }
+
+void ld_set_native(int width, int height) { cmd_push(CMD_NATIVE, width, height); }
 int ld_window_count(void) { return __atomic_load_n(&window_count, __ATOMIC_RELAXED); }
 long ld_frame_count(void) { return __atomic_load_n(&frame_count, __ATOMIC_RELAXED); }

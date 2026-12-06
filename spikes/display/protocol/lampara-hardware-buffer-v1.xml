@@ -8,7 +8,7 @@
     follows when the display is done with it.
   </description>
 
-  <interface name="lampara_hardware_buffer_v1" version="1">
+  <interface name="lampara_hardware_buffer_v1" version="2">
     <request name="destroy" type="destructor"/>
 
     <request name="create_buffer">
@@ -30,6 +30,16 @@
       <arg name="surface" type="object" interface="wl_surface"/>
       <arg name="fence" type="fd"/>
     </request>
+
+    <event name="native_size" since="2">
+      <description summary="the screen's own pixels">
+        The size, in the screen's own pixels, that a hardware buffer filling the screen has: a
+        frame of this size is shown one to one. Sent when bound, and when it changes. Windows
+        are sized in logical pixels (the desktop's); a hardware frame need not be.
+      </description>
+      <arg name="width" type="int"/>
+      <arg name="height" type="int"/>
+    </event>
 
     <enum name="error">
       <entry name="bad_buffer" value="0" summary="the hardware buffer could not be received"/>

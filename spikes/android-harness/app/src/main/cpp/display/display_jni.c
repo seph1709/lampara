@@ -257,6 +257,7 @@ JNIEXPORT void JNICALL Java_dev_lampara_spike_Display_setSurface(JNIEnv *env, jc
             view_w = ANativeWindow_getWidth(window);
             view_h = ANativeWindow_getHeight(window);
             layer = ASurfaceControl_createFromWindow(window, "lampara-hardware-buffers");
+            ld_set_native(view_w, view_h);
             ld_set_target(&TARGET);
         }
     }
