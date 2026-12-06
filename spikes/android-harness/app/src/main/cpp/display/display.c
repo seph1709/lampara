@@ -2227,9 +2227,10 @@ static void *loop(void *unused) {
                 // a hardware buffer back from the display
             } else {
                 struct client *c = p;
-                double t0 = c->hw_client ? mono() : 0;
+                bool hw = c->hw_client;   // counted from its first hardware buffer on
+                double t0 = hw ? mono() : 0;
                 if (evs[i].events & EPOLLIN) client_read(c);
-                if (c->hw_client) server_cost_sum += mono() - t0;
+                if (hw) server_cost_sum += mono() - t0;
                 if (evs[i].events & (EPOLLHUP | EPOLLERR)) c->dead = true;
             }
         }
