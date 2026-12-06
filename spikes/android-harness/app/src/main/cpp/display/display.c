@@ -812,9 +812,18 @@ static void draw_tree(struct surface *s, uint32_t *fb, int stride) {
     for (struct subsurface *k = s->kids; k; k = k->next) draw_tree(k->s, fb, stride);
 }
 
-static void send_frame_done(void) {
+// Frame callbacks answered. A CPU frame (hw false) leaves those of surfaces showing hardware
+// buffers waiting: their frames are paced by the display hardware's own (ld_hw_presented).
+static void send_frame_done(bool hw) {
     uint32_t t = now_ms();
-    for (struct surface *s = frame_list; s; s = s->next_frame) {
+    struct surface *keep = NULL, *next;
+    for (struct surface *s = frame_list; s; s = next) {
+        next = s->next_frame;
+        if (!hw && (s->overlay || (s->buf && s->buf->hw))) {
+            s->next_frame = keep;
+            keep = s;
+            continue;
+        }
         s->in_frame_list = false;
         for (struct cb *f = s->frames; f;) {
             struct cb *n = f->next;
@@ -825,7 +834,7 @@ static void send_frame_done(void) {
         }
         s->frames = NULL;
     }
-    frame_list = NULL;
+    frame_list = keep;
 }
 
 static uint32_t last_frame_done;
@@ -922,7 +931,7 @@ static void render(void) {
     }
     pthread_mutex_unlock(&target_lock);
     if (have_target) {
-        send_frame_done();
+        send_frame_done(false);
         last_frame_done = now_ms();
     }
 }
@@ -2238,7 +2247,7 @@ static void run_commands(void) {
         case CMD_HW_PRESENTED:
             if (hw_frames_pending) {
                 hw_frames_pending = false;
-                send_frame_done();
+                send_frame_done(true);
                 last_frame_done = now_ms();
             }
             break;
@@ -2302,7 +2311,7 @@ static void *loop(void *unused) {
         if (dirty) render();
         else if (hw_dirty) render_overlay();
         if (!have_target && frame_list && now_ms() - last_frame_done >= 100) {
-            send_frame_done();
+            send_frame_done(true);
             last_frame_done = now_ms();
         }
         for (struct client *c = clients; c;) {
