@@ -34,12 +34,12 @@ public final class SessionService extends Service {
             ch.setDescription("Shown while Linux is running, so Android keeps its programs going");
             nm.createNotificationChannel(ch);
         }
-        PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, UbuntuActivity.class),
+        PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, Flavor.SULO ? GamesActivity.class : UbuntuActivity.class),
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         Notification n = new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(R.drawable.ic_notification)
-                .setContentTitle("Lampara is running")
-                .setContentText("Linux keeps running in the background")
+                .setContentTitle(Flavor.SULO ? "Sulo is running" : "Lampara is running")
+                .setContentText(Flavor.SULO ? "Your game and its Linux keep running" : "Linux keeps running in the background")
                 .setContentIntent(open)
                 .setOngoing(true)
                 .build();

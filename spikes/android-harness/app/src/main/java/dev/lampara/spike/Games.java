@@ -162,6 +162,8 @@ final class Games {
         if (!run.isDirectory() && !run.mkdirs()) throw new IOException("cannot create " + run);
         pc = linux(c, "/bin/bash", "-c", "exec /bin/bash -i >& /dev/tcp/\"$0\"/\"$1\" 0>&1", host, String.valueOf(port))
                 .redirectOutput(new File(root(c), Display.RUN_DIR.substring(1) + "/pc.log")).start();
+        // Kept running while Sulo is not on screen (the PC's shell is how it is debugged then).
+        c.startForegroundService(new Intent(c, SessionService.class));
     }
 
     static synchronized void disconnect() {
