@@ -172,6 +172,7 @@ struct client {
     struct object *hwbs[8];          // lampara_hardware_buffer_v1 objects, told the native size
     int npointers, nkeyboards, noutputs, nxdg_outputs, nhwbs;
     bool dead, want_out;
+    bool hw_client;     // has hardware buffers: its requests count in the server's frame cost
     struct client *next;
 };
 
@@ -197,6 +198,15 @@ static bool have_target;
 static struct ld_platform platform;
 static bool hw_shown;            // the display shows a hardware buffer now
 static int native_w, native_h;   // the screen's own pixels (ld_set_native), 0 unknown
+// The server's own time on hardware frames (reading the GPU clients' requests, choosing what
+// to show), less the platform's present_hw: ld_take_server_cost.
+static double server_cost_sum, present_hw_time;
+static long server_cost_frames;
+static double mono(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
+}
 static bool hw_frames_pending;   // frame callbacks wait for ld_hw_presented
 
 // pointer and keyboard
@@ -831,7 +841,10 @@ static bool render_hw(void) {
         b->on_display = true;
         int fence = s->fence;
         s->fence = -1;
+        double p0 = mono();
         target.present_hw(target.ctx, b->hw, fence, b->width, b->height, b);
+        present_hw_time += mono() - p0;
+        server_cost_frames++;
         hw_shown = true;
         hw_frames_pending = true;
         __atomic_add_fetch(&frame_count, 1, __ATOMIC_RELAXED);
@@ -840,10 +853,12 @@ static bool render_hw(void) {
 }
 
 static void render(void) {
+    double r0 = mono();
     dirty = false;
     layout();
     pthread_mutex_lock(&target_lock);
     if (have_target && render_hw()) {
+        server_cost_sum += mono() - r0;
         pthread_mutex_unlock(&target_lock);
         return; // frame callbacks: when the display has it (ld_hw_presented)
     }
@@ -1500,6 +1515,7 @@ static void req_hardware_buffer(struct client *c, struct object *o, int op, unio
             return;
         }
         b->hw = hw;
+        c->hw_client = true;
         b->width = a[2].i;
         b->height = a[3].i;
         b->obj = new_obj(c, a[0].u, IF_WL_BUFFER, 1, b);
@@ -2211,7 +2227,9 @@ static void *loop(void *unused) {
                 // a hardware buffer back from the display
             } else {
                 struct client *c = p;
+                double t0 = c->hw_client ? mono() : 0;
                 if (evs[i].events & EPOLLIN) client_read(c);
+                if (c->hw_client) server_cost_sum += mono() - t0;
                 if (evs[i].events & (EPOLLHUP | EPOLLERR)) c->dead = true;
             }
         }
@@ -2331,5 +2349,15 @@ void ld_hw_released(void *cookie, int fence) {
 void ld_hw_presented(void) { cmd_push(CMD_HW_PRESENTED, 0, 0); }
 
 void ld_set_native(int width, int height) { cmd_push(CMD_NATIVE, width, height); }
+
+// The server's own time per hardware frame since the last call (the platform's present_hw
+// left out), and the frames. Called on the server's thread (from present_hw).
+double ld_take_server_cost(long *frames) {
+    double own = server_cost_sum - present_hw_time;
+    *frames = server_cost_frames;
+    server_cost_sum = present_hw_time = 0;
+    server_cost_frames = 0;
+    return *frames ? own / *frames : 0;
+}
 int ld_window_count(void) { return __atomic_load_n(&window_count, __ATOMIC_RELAXED); }
 long ld_frame_count(void) { return __atomic_load_n(&frame_count, __ATOMIC_RELAXED); }

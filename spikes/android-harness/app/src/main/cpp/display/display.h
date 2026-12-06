@@ -37,6 +37,10 @@ void ld_set_platform(const struct ld_platform *p);
 // shown one to one); 0 when unknown. From any thread.
 void ld_set_native(int width, int height);
 
+// The server's own time per hardware frame (ms) since the last call, the platform's
+// present_hw left out; *frames: how many. On the server's thread (from present_hw).
+double ld_take_server_cost(long *frames);
+
 // From any thread: the display is done with the buffer `cookie` once `fence` signals (-1:
 // already; the server owns the fence); the last presented buffer is on screen.
 void ld_hw_released(void *cookie, int fence);

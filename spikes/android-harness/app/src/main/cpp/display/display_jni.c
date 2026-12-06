@@ -47,6 +47,17 @@ void ASurfaceTransaction_setBufferTransparency(ASurfaceTransaction *t, ASurfaceC
 #define VISIBILITY_SHOW 1
 #define TRANSPARENCY_OPAQUE 2
 
+// What a frame costs the server here (the transaction, built and applied), logged every 600
+// frames (logcat, tag lampara-display).
+static double cost_sum, cost_max, apply_sum;
+static char stats_path[512];   // <socket's directory>/hardware-frames.log: readable from Linux too
+static int cost_n;
+static double mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
+}
+
 static ANativeWindow *window;
 static int geom_w, geom_h;
 static int view_w, view_h;     // the window's own size, before the frames' geometry is set
@@ -99,16 +110,6 @@ static void on_complete(void *ctx, ASurfaceTransactionStats *st) {
     if (!set_on_commit) ld_hw_presented();
 }
 
-// What a frame costs the server here (the transaction, built and applied), logged every 600
-// frames (logcat, tag lampara-display).
-static double cost_sum, cost_max, apply_sum;
-static char stats_path[512];   // <socket's directory>/hardware-frames.log: readable from Linux too
-static int cost_n;
-static double mono_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
-}
 
 static void present_hw(void *ctx, void *hw, int fence, int width, int height, void *cookie) {
     (void)ctx;
@@ -153,8 +154,11 @@ static void present_hw(void *ctx, void *hw, int fence, int width, int height, vo
         if (stats_path[0]) {
             FILE *f = fopen(stats_path, "a");
             if (f) {
-                fprintf(f, "hardware frames: %.3f ms each on average (%.3f ms of it applying), %.3f ms at most (%d frames)\n",
-                        cost_sum / cost_n, apply_sum / cost_n, cost_max, cost_n);
+                long frames;
+                double own = ld_take_server_cost(&frames);
+                fprintf(f, "hardware frames: present %.3f ms each on average (%.3f ms of it applying), %.3f ms at most; "
+                           "the server's own work %.3f ms (%d frames)\n",
+                        cost_sum / cost_n, apply_sum / cost_n, cost_max, own, cost_n);
                 fclose(f);
             }
         }
@@ -190,6 +194,7 @@ static void layer_drop(void) {
     layer_cookie = NULL;
 }
 
+
 static uint32_t *lock_window(void *ctx, int w, int h, int *stride) {
     (void)ctx;
     if (!window) return NULL;
@@ -208,9 +213,30 @@ static uint32_t *lock_window(void *ctx, int w, int h, int *stride) {
     return b.bits;
 }
 
+// Android's own way an app shows a frame (queueBuffer, then its transaction), timed for
+// comparison with the hardware frames' present (hardware-frames.log).
+static double post_sum, post_max;
+static int post_n;
+
 static void post_window(void *ctx) {
     (void)ctx;
+    double t0 = mono_ms();
     ANativeWindow_unlockAndPost(window);
+    double c = mono_ms() - t0;
+    post_sum += c;
+    if (c > post_max) post_max = c;
+    if (++post_n == 600) {
+        if (stats_path[0]) {
+            FILE *f = fopen(stats_path, "a");
+            if (f) {
+                fprintf(f, "CPU frames, Android's own present (ANativeWindow_unlockAndPost): %.3f ms each on average, %.3f ms at most (%d frames)\n",
+                        post_sum / post_n, post_max, post_n);
+                fclose(f);
+            }
+        }
+        post_sum = post_max = 0;
+        post_n = 0;
+    }
 }
 
 static const struct ld_target TARGET = {NULL, lock_window, post_window, present_hw, hide_hw};
