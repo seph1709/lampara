@@ -256,6 +256,18 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         // an 80-column grid and was cut when it narrowed to the screen ("Choose a Linux distr").
         whenLaidOut(() -> {
             showLastCrash();
+            if (Flavor.SULO) {
+                // Sulo's Developer screen: its one Ubuntu, installed and set up for games on
+                // the first visit (Set up, on the game library), its shell after that.
+                if (installed(Distro.UBUNTU)) {
+                    distro = Distro.UBUNTU;
+                    startShell();
+                    showStatus();
+                } else {
+                    startInstall(Distro.UBUNTU);
+                }
+                return;
+            }
             Distro d = chosen();
             if (d != null) {
                 distro = d;
@@ -1359,6 +1371,12 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
             term.attach(s, this);
         }
         User u = userOf(rootfs(tab.distro));
+        if (Flavor.SULO && code == 0 && u != null) {
+            // Set up: back to the games (the shell stays, on the Developer screen).
+            startShellIn(s, tab.distro);
+            startActivity(new Intent(this, GamesActivity.class));
+            return;
+        }
         if (code == 0 && u != null && u.uid != 0) {
             system(s, "Signed in as " + u.name + ". Administrator commands: sudo, with " + u.name + "'s password.");
         } else if (code == 0) {
@@ -1413,7 +1431,13 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
                 // The first time: create the system's user (and install sudo) in this terminal,
                 // as a desktop installer does; the shell then starts again as that user.
                 tab.settingUp = true;
-                argv = new String[] {loader, "--root", root.getAbsolutePath(), "/bin/sh", "/.lampara/user-setup.sh", d.name};
+                if (Flavor.SULO) {
+                    // Sulo: set up for games, no questions (sulo-setup.sh); again until it ends well.
+                    suloBundle(root);
+                    argv = new String[] {loader, "--root", root.getAbsolutePath(), "/bin/sh", "/.lampara/sulo-setup.sh"};
+                } else {
+                    argv = new String[] {loader, "--root", root.getAbsolutePath(), "/bin/sh", "/.lampara/user-setup.sh", d.name};
+                }
                 env = linuxEnv(root);
                 cwd = new File(root, "root").getAbsolutePath();
             } else {
@@ -1777,6 +1801,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
             if (d.wrapper != null) liftWrapper(stage, d.wrapper.replace("{arch}", arch));
 
             setup(d, stage);
+            if (Flavor.SULO) suloBundle(stage);
             if (d.firstRun != null) {
                 setStatus("Setting up " + d.name + "…");
                 int rc = runInside(stage, d.firstRun, out);
@@ -2751,6 +2776,18 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
     }
 
     /** Refreshes Lampara's own tools inside the rootfs (they ship with the APK). */
+    /**
+     * Sulo's bundle (sulo/scripts/bundle.sh, in the APK) where sulo-setup.sh takes it from:
+     * /.lampara/sulo-bundle.tar, unless it is there already (a setup that did not finish).
+     */
+    void suloBundle(File root) throws IOException {
+        File f = new File(root, ".lampara/sulo-bundle.tar");
+        if (f.isFile()) return;
+        File part = new File(f.getPath() + ".part"); // whole or not at all
+        copyAsset("sulo-bundle.tar", part);
+        if (!part.renameTo(f)) throw new IOException("cannot place " + f);
+    }
+
     private void installTools(File root) throws IOException {
         File tools = new File(root, ".lampara");
         ownerAccess(root);
@@ -2771,6 +2808,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         copyAsset("desktop.sh", new File(tools, "desktop.sh"));
         copyAsset("bashrc", new File(tools, "bashrc"));
         copyAsset("user-setup.sh", new File(tools, "user-setup.sh")); // the first user, made in the terminal
+        if (Flavor.SULO) copyAsset("sulo-setup.sh", new File(tools, "sulo-setup.sh")); // Sulo's, in its place
         File bin = new File(tools, "bin");
         if (!bin.isDirectory() && !bin.mkdirs()) throw new IOException("cannot create " + bin);
         for (String name : new String[] {"lampara-open", "xdg-open"}) {

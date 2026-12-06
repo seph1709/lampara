@@ -41,7 +41,7 @@ public final class GamesActivity extends Activity {
             DIM = Color.rgb(150, 150, 165), ACCENT = Color.rgb(250, 190, 60);
 
     private GridLayout grid;
-    private TextView status, empty;
+    private TextView status, empty, setUp;
     private boolean busy;
 
     @Override
@@ -58,9 +58,14 @@ public final class GamesActivity extends Activity {
         LinearLayout head = new LinearLayout(this);
         head.setGravity(Gravity.CENTER_VERTICAL);
         TextView title = new TextView(this);
-        title.setText("Games");
+        title.setText(Flavor.SULO ? "Sulo" : "Games");
         Theme.ui(title, 28, true);
         title.setTextColor(INK);
+        // The Developer screen: a long press on the title (no gamer needs it).
+        title.setOnLongClickListener(v -> {
+            developer();
+            return true;
+        });
         head.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         head.addView(button("Get games", true, v -> showCatalog()));
         head.addView(button("Add a file", false, v -> pickFile()));
@@ -79,6 +84,14 @@ public final class GamesActivity extends Activity {
         empty.setPadding(0, dp(28), 0, 0);
         empty.setVisibility(View.GONE);
         page.addView(empty);
+
+        // Sulo, the first time: one tap sets everything up (UbuntuActivity, sulo-setup.sh).
+        setUp = button("Set up Sulo", true, v -> startActivity(new Intent(this, UbuntuActivity.class)));
+        LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sp.topMargin = dp(18);
+        setUp.setLayoutParams(sp);
+        setUp.setVisibility(View.GONE);
+        page.addView(setUp);
 
         ScrollView scroll = new ScrollView(this);
         grid = new GridLayout(this);
@@ -124,10 +137,14 @@ public final class GamesActivity extends Activity {
     private void refresh() {
         if (!Games.ready(this)) {
             grid.removeAllViews();
-            empty.setText("Games need Ubuntu with sulo set up. Open Lampara, install Ubuntu, then sulo (sulo/launch/install.sh).");
+            empty.setText(Flavor.SULO
+                    ? "One time setup: Sulo downloads Ubuntu and the game packages (about 300 MB), then sets up its game drivers. Keep Wi-Fi on; it takes a few minutes."
+                    : "Games need Ubuntu with sulo set up. Install Ubuntu, then sulo (sulo/launch/install.sh).");
             empty.setVisibility(View.VISIBLE);
+            setUp.setVisibility(Flavor.SULO ? View.VISIBLE : View.GONE);
             return;
         }
+        setUp.setVisibility(View.GONE);
         new Thread(() -> {
             try {
                 List<Games.Game> games = Games.list(this);
@@ -356,6 +373,54 @@ public final class GamesActivity extends Activity {
                 refresh();
             });
         }, "games-work").start();
+    }
+
+    // ------------------------------------------------------------------ developer
+
+    private static final String DEV_PREFS = "developer", DEV_PC = "pc";
+
+    /** The Developer screen: the terminal, and a shell for a PC to debug through. */
+    private void developer() {
+        Sheet s = new Sheet(this, "Developer");
+        s.row("Terminal", "Ubuntu's shell in this app", () -> startActivity(new Intent(this, UbuntuActivity.class)));
+        if (Games.connected()) {
+            s.danger("Disconnect from PC", "Ends the shell the PC is using", () -> {
+                Games.disconnect();
+                say("Disconnected");
+            });
+        } else {
+            String last = getSharedPreferences(DEV_PREFS, MODE_PRIVATE).getString(DEV_PC, "");
+            s.row("Connect to PC", last.isEmpty() ? "A shell for a PC on this Wi-Fi (its address and port)" : last, this::askPc);
+        }
+        s.show();
+    }
+
+    private void askPc() {
+        android.widget.EditText in = new android.widget.EditText(this);
+        in.setSingleLine(true);
+        in.setHint("192.168.1.10:9999");
+        in.setText(getSharedPreferences(DEV_PREFS, MODE_PRIVATE).getString(DEV_PC, ""));
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("Connect to PC")
+                .setMessage("The PC's address and port. It gets a shell in Sulo's Ubuntu, as the player.")
+                .setView(in)
+                .setPositiveButton("Connect", (d, w) -> {
+                    String pc = in.getText().toString().trim();
+                    java.util.regex.Matcher m = java.util.regex.Pattern.compile("^([0-9A-Za-z.\\-]+):([0-9]{1,5})$").matcher(pc);
+                    if (!m.matches()) {
+                        say("Not an address:port: " + pc);
+                        return;
+                    }
+                    getSharedPreferences(DEV_PREFS, MODE_PRIVATE).edit().putString(DEV_PC, pc).apply();
+                    try {
+                        Games.connect(this, m.group(1), Integer.parseInt(m.group(2)));
+                        say("Connected to " + pc + " (Developer, to disconnect)");
+                    } catch (Exception e) {
+                        say("Cannot connect: " + e.getMessage());
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
     }
 
     private void say(String s) {

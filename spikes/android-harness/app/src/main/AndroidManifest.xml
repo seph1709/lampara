@@ -32,16 +32,12 @@
             android:launchMode="singleTask"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density"
             android:exported="true"
-            android:windowSoftInputMode="adjustResize">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-        </activity>
+            android:windowSoftInputMode="adjustResize" />
+        <!-- Each app's home-screen entry is in its own manifest (src/lampara, src/sulo). -->
         <!-- lampara-open: files handed to other apps, read-only, one grant per open -->
         <provider
             android:name=".LinuxFiles"
-            android:authorities="dev.lampara.spike.files"
+            android:authorities="${applicationId}.files"
             android:exported="false"
             android:grantUriPermissions="true" />
         <service
@@ -63,35 +59,6 @@
             <!-- Developer self-test: started with adb (am start), not shown in the launcher -->
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
-            </intent-filter>
-        </activity>
-        <!-- The game library: its own icon on the phone's home screen (GamesActivity, Games). -->
-        <activity
-            android:name=".GamesActivity"
-            android:label="Games"
-            android:launchMode="singleTask"
-            android:taskAffinity="dev.lampara.spike.games"
-            android:exported="true"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-            <!-- A downloaded game opened or shared with lampara. -->
-            <intent-filter>
-                <action android:name="android.intent.action.VIEW" />
-                <action android:name="android.intent.action.SEND" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <data android:mimeType="application/zip" />
-                <data android:mimeType="application/x-zip-compressed" />
-                <data android:mimeType="application/gzip" />
-                <data android:mimeType="application/x-gzip" />
-                <data android:mimeType="application/x-compressed-tar" />
-                <data android:mimeType="application/x-tar" />
-                <data android:mimeType="application/x-xz" />
-                <data android:mimeType="application/x-bzip2" />
-                <data android:mimeType="application/vnd.debian.binary-package" />
-                <data android:mimeType="application/x-debian-package" />
             </intent-filter>
         </activity>
         <!-- The Linux desktop, full screen and landscape (Display, DisplayActivity). -->

@@ -14,13 +14,13 @@ import java.io.FileNotFoundException;
 import java.io.IOException;
 
 /**
- * Hands a Linux file to another app (lampara-open): content://dev.lampara.spike.files/<path>,
+ * Hands a Linux file to another app (lampara-open): content://<app id>.files/<path>,
  * read-only, granted per open. Only files inside the app's own storage (the distributions) or
  * the phone's shared storage are served, checked on the canonical path, so a link cannot lead
  * elsewhere. Not exported: other apps reach it only through the grant on the open intent.
  */
 public final class LinuxFiles extends ContentProvider {
-    static final String AUTHORITY = "dev.lampara.spike.files";
+    static final String AUTHORITY = BuildConfig.APPLICATION_ID + ".files"; // each app its own
 
     static Uri uriFor(File f) {
         return new Uri.Builder().scheme("content").authority(AUTHORITY).path(f.getAbsolutePath()).build();

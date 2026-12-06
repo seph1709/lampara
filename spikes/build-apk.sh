@@ -46,21 +46,29 @@ for abi in "${!TARGET[@]}"; do
   rm -rf "$tmp"
 done
 
-echo "==> APK"
+# Sulo's bundle (sulo/scripts/bundle.sh): what its setup unpacks to ~/sulo, inside the APK.
+SULO_BUNDLE="${SULO_BUNDLE:-$ROOT/../sulo/out/sulo-bundle.tar}"
+[ -f "$SULO_BUNDLE" ] || { echo "missing Sulo's bundle: $SULO_BUNDLE (sulo/scripts/bundle.sh)" >&2; exit 1; }
+mkdir -p "$HARNESS/app/src/sulo/assets"
+cp "$SULO_BUNDLE" "$HARNESS/app/src/sulo/assets/sulo-bundle.tar"
+
+echo "==> APKs (lampara, Sulo)"
 printf 'sdk.dir=%s\n' "${ANDROID_HOME:?}" > "$HARNESS/local.properties"
 # Gates before an APK exists, so these failures never reach a device:
 #  - lint: errors such as an API newer than minSdk (Android 12 crashed on readAllBytes, API 33);
 #  - unit tests: Robolectric launch tests on the real Android UI framework (the console crashed
 #    at launch on a null editable buffer).
-(cd "$HARNESS" && ./gradlew --quiet lintDebug testDebugUnitTest assembleDebug assembleRelease) || {
+(cd "$HARNESS" && ./gradlew --quiet lintLamparaDebug lintSuloDebug testLamparaDebugUnitTest \
+    assembleLamparaDebug assembleLamparaRelease assembleSuloRelease) || {
   echo "lint, tests or build failed; reports under $HARNESS/app/build/reports/" >&2
   exit 1
 }
 mkdir -p "$ROOT/out"
 # The APK to install (release: shrunk), and the debuggable one for emulator testing (run-as).
-cp "$HARNESS/app/build/outputs/apk/release/app-release.apk" "$ROOT/out/lampara-spike.apk"
-cp "$HARNESS/app/build/outputs/apk/debug/app-debug.apk" "$ROOT/out/lampara-debug.apk"
-(cd "$ROOT/out" && sha256sum lampara-spike.apk | tee lampara-spike.apk.sha256)
+cp "$HARNESS/app/build/outputs/apk/lampara/release/app-lampara-release.apk" "$ROOT/out/lampara-spike.apk"
+cp "$HARNESS/app/build/outputs/apk/lampara/debug/app-lampara-debug.apk" "$ROOT/out/lampara-debug.apk"
+cp "$HARNESS/app/build/outputs/apk/sulo/release/app-sulo-release.apk" "$ROOT/out/sulo.apk"
+(cd "$ROOT/out" && sha256sum lampara-spike.apk sulo.apk | tee lampara-spike.apk.sha256)
 
 # The APKs on the local network, to download on the phone: out/ is served on port 8765 by the
 # user service lampara-apk (started here if it is installed and stopped).
@@ -68,4 +76,5 @@ if systemctl --user cat lampara-apk.service >/dev/null 2>&1; then
   systemctl --user is-active --quiet lampara-apk.service || systemctl --user start lampara-apk.service
   ip_addr="$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p')"
   echo "==> On the phone (same Wi-Fi): http://${ip_addr:-<this-pc>}:8765/lampara-spike.apk"
+  echo "==> Sulo: http://${ip_addr:-<this-pc>}:8765/sulo.apk"
 fi

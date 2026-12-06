@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Sulo: a game controller, its A button the one warm light (lampara's lamp amber).
+     108dp adaptive canvas; the art stays inside the 66dp safe circle. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <!-- the body: two grips joined by a bridge -->
+    <path android:fillColor="#F3EDE2" android:pathData="M36,38 L72,38 C82,38 88,45 90,56 L93,70 C94.5,77 87,82 81,77 L73,69 L35,69 L27,77 C21,82 13.5,77 15,70 L18,56 C20,45 26,38 36,38 Z" />
+    <!-- the cross (left) -->
+    <path android:fillColor="#1B1B22" android:pathData="M31,47 L36,47 L36,52 L41,52 L41,57 L36,57 L36,62 L31,62 L31,57 L26,57 L26,52 L31,52 Z" />
+    <!-- the buttons (right): A lit -->
+    <path android:fillColor="#F5A524" android:pathData="M76,59 a4,4 0 1,0 0.01,0 Z" />
+    <path android:fillColor="#1B1B22" android:pathData="M76,45 a4,4 0 1,0 0.01,0 Z" />
+    <path android:fillColor="#1B1B22" android:pathData="M69,52 a4,4 0 1,0 0.01,0 Z" />
+    <path android:fillColor="#1B1B22" android:pathData="M83,52 a4,4 0 1,0 0.01,0 Z" />
+</vector>

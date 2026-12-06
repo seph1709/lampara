@@ -19,6 +19,26 @@ android {
         }
     }
 
+    // Two apps from this code: lampara (the Linux desktop and terminal) and Sulo (games only:
+    // its own Ubuntu, set up for games without questions; the terminal is its hidden
+    // Developer screen). Installed side by side, each with its own data.
+    flavorDimensions += "app"
+    productFlavors {
+        create("lampara") {
+            dimension = "app"
+            applicationId = "dev.lampara.spike"
+        }
+        create("sulo") {
+            dimension = "app"
+            applicationId = "dev.sulo.games"
+            versionName = "0.1.0"
+        }
+    }
+
+    buildFeatures {
+        buildConfig = true
+    }
+
     packaging {
         jniLibs {
             // Extract native libraries to nativeLibraryDir on install: the loader is executed

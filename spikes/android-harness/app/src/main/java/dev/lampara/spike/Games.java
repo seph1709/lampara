@@ -74,6 +74,16 @@ final class Games {
     /** `sulo-games args...` as the user, its output and errors together. */
     static ProcessBuilder tool(Context c, String... args) {
         File root = root(c);
+        String[] a = new String[args.length + 2];
+        a[0] = "/bin/bash";
+        a[1] = user(root).home + "/.local/bin/sulo-games";
+        System.arraycopy(args, 0, a, 2, args.length);
+        return linux(c, a);
+    }
+
+    /** A Linux program in the app's Ubuntu, as its user, output and errors together. */
+    static ProcessBuilder linux(Context c, String... argv) {
+        File root = root(c);
         UbuntuActivity.User user = user(root);
         List<String> a = new ArrayList<>();
         a.add(new File(c.getApplicationInfo().nativeLibraryDir, "libgloader.so").getAbsolutePath());
@@ -84,9 +94,7 @@ final class Games {
             a.add("--ids");
             a.add(u + ":" + u + ":" + u + ":" + g + ":" + g + ":" + g + ":" + user.groups);
         }
-        a.add("/bin/bash");
-        a.add(user.home + "/.local/bin/sulo-games");
-        for (String s : args) a.add(s);
+        for (String s : argv) a.add(s);
         File home = inLinux(root, user.home);
         ProcessBuilder pb = new ProcessBuilder(a).directory(home.isDirectory() ? home : root).redirectErrorStream(true);
         java.util.Map<String, String> env = pb.environment();
@@ -132,6 +140,33 @@ final class Games {
     /** The keys the left stick presses: WASD for shooters, the arrows for the rest. */
     static String stickKeys(String id) {
         return id.equals("openarena") || id.contains("quake") || id.contains("xonotic") ? "wasd" : "arrows";
+    }
+
+    // ------------------------------------------------------------------ developer: a PC's shell
+
+    private static Process pc;
+
+    static synchronized boolean connected() {
+        return pc != null && pc.isAlive();
+    }
+
+    /**
+     * A shell for a PC (Developer, Connect to PC): bash in the app's Ubuntu, as its user, its
+     * input and output a TCP connection to host:port, where the PC listens. Ends when the PC
+     * closes it or on Disconnect.
+     */
+    static synchronized void connect(Context c, String host, int port) throws IOException {
+        disconnect();
+        if (!inLinux(root(c), "bin/bash").exists()) throw new IOException("Ubuntu is not set up yet");
+        File run = new File(root(c), Display.RUN_DIR.substring(1));
+        if (!run.isDirectory() && !run.mkdirs()) throw new IOException("cannot create " + run);
+        pc = linux(c, "/bin/bash", "-c", "exec /bin/bash -i >& /dev/tcp/\"$0\"/\"$1\" 0>&1", host, String.valueOf(port))
+                .redirectOutput(new File(root(c), Display.RUN_DIR.substring(1) + "/pc.log")).start();
+    }
+
+    static synchronized void disconnect() {
+        if (pc != null) pc.destroy();
+        pc = null;
     }
 
     // ------------------------------------------------------------------ the running game
