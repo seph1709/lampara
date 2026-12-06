@@ -1554,7 +1554,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
     }
 
     /** The environment for `user`'s programs: their home, names and ~/.local/bin. */
-    private String[] linuxEnv(File root, User user) {
+    static String[] linuxEnv(File root, User user) {
         String[] env = rootEnv(root);
         if (user.uid == 0) return env;
         for (int i = 0; i < env.length; i++) {
@@ -1567,7 +1567,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         return env;
     }
 
-    private String[] rootEnv(File root) {
+    static String[] rootEnv(File root) {
         return new String[] {
                 // Nothing of Android's environment leaks into Linux. ~/.local/bin first, as
                 // Ubuntu's ~/.profile does: user installers (pipx, uv, Claude Code) put
@@ -2081,6 +2081,34 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         startDesktop(root, d);
     }
 
+    /**
+     * The display server's output for this phone: landscape, about 720 pixels tall (legible on
+     * a phone, sharp on a tablet), the screen less the camera's cutout. The desktop and games
+     * share it.
+     */
+    static int[] displaySize(android.app.Activity a) {
+        android.graphics.Rect r;
+        int cutW = 0, cutH = 0;
+        if (Build.VERSION.SDK_INT >= 30) {
+            android.view.WindowMetrics m = a.getWindowManager().getMaximumWindowMetrics();
+            r = m.getBounds();
+            // The desktop screen stays out of the camera's cutout: its view is the display less
+            // the cutout, and the desktop has the view's shape (from the whole display, the
+            // first phone's desktop was stretched 5%).
+            android.graphics.Insets c = m.getWindowInsets().getInsetsIgnoringVisibility(android.view.WindowInsets.Type.displayCutout());
+            cutW = c.left + c.right;
+            cutH = c.top + c.bottom;
+        } else {
+            r = new android.graphics.Rect(0, 0, a.getResources().getDisplayMetrics().widthPixels, a.getResources().getDisplayMetrics().heightPixels);
+        }
+        // In landscape the cutout is on a long side's end: whichever insets the portrait
+        // metrics give, the larger is taken off the width.
+        int cut = Math.max(cutW, cutH);
+        int pw = Math.max(r.width(), r.height()) - cut, ph = Math.min(r.width(), r.height());
+        float scale = Math.max(1f, Math.round(ph / 720f * 4) / 4f);
+        return new int[] {Math.round(pw / scale) & ~1, Math.round(ph / scale) & ~1};
+    }
+
     private void startDesktop(File root, Distro d) {
         desktopOf = d;
         new Thread(() -> {
@@ -2088,27 +2116,8 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
                 installTools(root);
                 displayLoaded = true;
                 if (!Display.serving(root)) {
-                    // Landscape, about 720 pixels tall: legible on a phone, sharp on a tablet.
-                    android.graphics.Rect r;
-                    int cutW = 0, cutH = 0;
-                    if (Build.VERSION.SDK_INT >= 30) {
-                        android.view.WindowMetrics m = getWindowManager().getMaximumWindowMetrics();
-                        r = m.getBounds();
-                        // The desktop screen stays out of the camera's cutout: its view is the
-                        // display less the cutout, and the desktop has the view's shape (from the
-                        // whole display, the first phone's desktop was stretched 5%).
-                        android.graphics.Insets c = m.getWindowInsets().getInsetsIgnoringVisibility(android.view.WindowInsets.Type.displayCutout());
-                        cutW = c.left + c.right;
-                        cutH = c.top + c.bottom;
-                    } else {
-                        r = new android.graphics.Rect(0, 0, getResources().getDisplayMetrics().widthPixels, getResources().getDisplayMetrics().heightPixels);
-                    }
-                    // In landscape the cutout is on a long side's end: whichever insets the
-                    // portrait metrics give, the larger is taken off the width.
-                    int cut = Math.max(cutW, cutH);
-                    int pw = Math.max(r.width(), r.height()) - cut, ph = Math.min(r.width(), r.height());
-                    float scale = Math.max(1f, Math.round(ph / 720f * 4) / 4f);
-                    Display.serve(root, Math.round(pw / scale) & ~1, Math.round(ph / scale) & ~1, readAsset("keymap.xkb"));
+                    int[] size = displaySize(this);
+                    Display.serve(root, size[0], size[1], readAsset("keymap.xkb"));
                 }
                 if (!Display.sessionAlive()) {
                     ProcessBuilder pb = new ProcessBuilder(loader().getAbsolutePath(), "--root", root.getAbsolutePath(),

@@ -30,6 +30,10 @@ final class Display {
     static native void motion(float x, float y);
     static native void button(int code, boolean down);
     static native void axis(float dx, float dy);
+    // Raw motion in desktop pixels: a game's mouse look (relative pointer), the pointer too.
+    static native void relative(float dx, float dy);
+    // Whether a game locked the pointer (mouse look on).
+    static native boolean pointerLocked();
     static native void key(int code, boolean down);
     static native void closeFocused();
     static native int windowCount();

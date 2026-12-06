@@ -65,6 +65,11 @@ void ld_resize(int width, int height);
 void ld_pointer_motion(double x, double y);
 void ld_pointer_button(int button, int pressed);
 void ld_pointer_axis(double dx, double dy); // scroll, in pixels: positive is down / right
+// Raw motion in output pixels (a camera drag, the gyroscope): relative-pointer clients get it
+// as it is; the pointer moves with it unless a game locked it.
+void ld_pointer_relative(double dx, double dy);
+// Whether a game holds the pointer locked (its mouse look is on).
+int ld_pointer_locked(void);
 void ld_key(int key, int pressed);
 
 // Asks the focused window to close (xdg_toplevel.close).

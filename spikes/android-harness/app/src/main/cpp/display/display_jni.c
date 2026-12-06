@@ -368,6 +368,16 @@ JNIEXPORT void JNICALL Java_dev_lampara_spike_Display_axis(JNIEnv *env, jclass c
     ld_pointer_axis(dx, dy);
 }
 
+JNIEXPORT void JNICALL Java_dev_lampara_spike_Display_relative(JNIEnv *env, jclass cls, jfloat dx, jfloat dy) {
+    (void)env; (void)cls;
+    ld_pointer_relative(dx, dy);
+}
+
+JNIEXPORT jboolean JNICALL Java_dev_lampara_spike_Display_pointerLocked(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls;
+    return ld_pointer_locked() ? JNI_TRUE : JNI_FALSE;
+}
+
 JNIEXPORT void JNICALL Java_dev_lampara_spike_Display_key(JNIEnv *env, jclass cls, jint code, jboolean down) {
     (void)env; (void)cls;
     ld_key(code, down);

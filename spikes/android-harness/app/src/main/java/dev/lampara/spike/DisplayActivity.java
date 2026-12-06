@@ -35,11 +35,16 @@ import android.widget.TextView;
  * keyboard, and back to the terminal (the desktop keeps running).
  */
 public final class DisplayActivity extends Activity implements SurfaceHolder.Callback {
+    /** A game screen rather than the desktop: the game's id, name and stick keys (Games). */
+    static final String GAME = "game", GAME_NAME = "game_name", GAME_KEYS = "game_keys";
     private DesktopView view;
     private TextView status;
     private android.widget.ScrollView statusBox;
     private long openedAt;
-    private float scaleX = 1, scaleY = 1; // desktop pixels per view pixel
+    float scaleX = 1, scaleY = 1; // desktop pixels per view pixel
+    private String game, gameName;
+    private GamePad pad;
+    private boolean gameShown;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -64,8 +69,16 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
             @Override public void surfaceDestroyed(SurfaceHolder h) { Display.setHwSurface(null, 0, 0); }
         });
         root.addView(hw, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        game = getIntent().getStringExtra(GAME);
+        gameName = getIntent().getStringExtra(GAME_NAME);
+        if (game != null) {
+            // The game's controls over everything; they take every touch.
+            pad = new GamePad(this, getIntent().getStringExtra(GAME_KEYS));
+            root.addView(pad, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        }
         root.addView(statusView(), new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
-        root.addView(controls(), new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.END));
+        root.addView(game != null ? gameControls() : controls(), new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                game != null ? Gravity.TOP | Gravity.END : Gravity.BOTTOM | Gravity.END));
         setContentView(root);
         immersive();
         view.requestFocus();
@@ -105,6 +118,11 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
     private final Runnable tick = new Runnable() {
         @Override
         public void run() {
+            if (game != null) {
+                gameTick();
+                view.postDelayed(this, 1000);
+                return;
+            }
             int windows = Display.windowCount();
             long secs = (android.os.SystemClock.uptimeMillis() - openedAt) / 1000;
             if (windows > 0) {
@@ -127,6 +145,65 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
         }
     };
 
+    /** The game screen's status: starting, or why it stopped; it closes when the game quits. */
+    private void gameTick() {
+        boolean alive = game.equals(Games.running());
+        int windows = Display.windowCount();
+        if (alive && windows > 0) {
+            gameShown = true;
+            statusBox.setVisibility(View.GONE);
+            return;
+        }
+        if (!alive && gameShown) { // the player quit from the game's own menu
+            finish();
+            return;
+        }
+        long secs = (android.os.SystemClock.uptimeMillis() - openedAt) / 1000;
+        statusBox.setVisibility(View.VISIBLE);
+        StringBuilder t = new StringBuilder();
+        if (alive) t.append("Starting ").append(gameName).append("\u2026 ").append(secs).append(" s\n");
+        else t.append(gameName).append(" stopped before showing a window. What it said:\n\n");
+        if (!alive || secs >= 20) t.append(Display.logs());
+        status.setText(t);
+    }
+
+    private void confirmQuit() {
+        new Sheet(this, "Quit " + gameName + "?")
+                .text("Unsaved progress in the game is lost.")
+                .danger("Quit", null, () -> {
+                    view.removeCallbacks(tick);
+                    Games.stop();
+                    finish();
+                })
+                .row("Keep playing", null, () -> {})
+                .show();
+    }
+
+    /** The game screen's corner: controls on/off, gyro on/off, keyboard, quit. */
+    private View gameControls() {
+        LinearLayout bar = new LinearLayout(this);
+        int pad0 = Theme.dp(this, 6);
+        bar.setPadding(pad0, pad0, pad0, pad0);
+        TextView[] gyro = new TextView[1];
+        bar.addView(control("\uD83C\uDFAE", "Show or hide the controls", v -> {
+            pad.setShown(!pad.shown());
+            v.setAlpha(pad.shown() ? 1f : 0.5f);
+        }));
+        gyro[0] = control("\u29BF", "Gyro aiming on or off", v -> {
+            pad.setGyro(!pad.gyro());
+            v.setAlpha(pad.gyro() ? 1f : 0.5f);
+        });
+        gyro[0].setAlpha(pad.gyro() ? 1f : 0.5f);
+        bar.addView(gyro[0]);
+        bar.addView(control("\u2328", "Keyboard", v -> {
+            InputMethodManager im = getSystemService(InputMethodManager.class);
+            view.requestFocus();
+            im.toggleSoftInput(InputMethodManager.SHOW_FORCED, 0);
+        }));
+        bar.addView(control("\u2715", "Quit the game", v -> confirmQuit()));
+        return bar;
+    }
+
     /**
      * The close button: the desktop ends completely (its programs with it), or is kept
      * running behind the terminal. The back gesture keeps it running.
@@ -148,6 +225,10 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
     @android.annotation.SuppressLint("GestureBackNavigation")
     public void onBackPressed() {
         if (Sheet.back()) return;
+        if (game != null) {
+            confirmQuit();
+            return;
+        }
         super.onBackPressed(); // back to the terminal; the desktop keeps running
     }
 
@@ -208,6 +289,7 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
         if (openedAt == 0) openedAt = android.os.SystemClock.uptimeMillis();
         view.removeCallbacks(tick);
         view.post(tick);
+        if (pad != null) pad.sensors(true);
     }
 
     @Override
@@ -215,6 +297,10 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
         super.onPause();
         Capture.setScreen(null);
         view.removeCallbacks(tick);
+        if (pad != null) {
+            pad.sensors(false);
+            pad.releaseAll();
+        }
     }
 
     // ------------------------------------------------------------------ touch and mouse
@@ -230,7 +316,7 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
         view.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
     };
 
-    private void moveTo(float x, float y) {
+    void moveTo(float x, float y) {
         Display.motion(x * scaleX, y * scaleY);
     }
 
@@ -395,11 +481,13 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
 
         @Override
         public boolean onGenericMotionEvent(MotionEvent e) {
+            if (pad != null && pad.motion(e)) return true;
             return (e.isFromSource(InputDevice.SOURCE_MOUSE) && mouse(e)) || super.onGenericMotionEvent(e);
         }
 
         @Override
         public boolean dispatchKeyEvent(KeyEvent e) {
+            if (pad != null && pad.key(e)) return true;
             return keyEvent(e) || super.dispatchKeyEvent(e);
         }
 

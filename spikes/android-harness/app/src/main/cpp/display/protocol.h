@@ -32,6 +32,11 @@ enum iface {
     IF_ZXDG_OUTPUT_MANAGER_V1,
     IF_ZXDG_OUTPUT_V1,
     IF_LAMPARA_HARDWARE_BUFFER_V1,
+    IF_ZWP_RELATIVE_POINTER_MANAGER_V1,
+    IF_ZWP_RELATIVE_POINTER_V1,
+    IF_ZWP_POINTER_CONSTRAINTS_V1,
+    IF_ZWP_LOCKED_POINTER_V1,
+    IF_ZWP_CONFINED_POINTER_V1,
     IF_COUNT
 };
 
@@ -527,6 +532,35 @@ static const char *const zxdg_output_v1_requests[] = {""};
 #define LAMPARA_HARDWARE_BUFFER_V1_ERROR_BAD_BUFFER 0
 static const char *const lampara_hardware_buffer_v1_requests[] = {"", "nhii", "oh", "oiiii"};
 
+#define ZWP_RELATIVE_POINTER_MANAGER_V1_REQ_DESTROY 0
+#define ZWP_RELATIVE_POINTER_MANAGER_V1_REQ_GET_RELATIVE_POINTER 1
+static const char *const zwp_relative_pointer_manager_v1_requests[] = {"", "no"};
+
+#define ZWP_RELATIVE_POINTER_V1_REQ_DESTROY 0
+#define ZWP_RELATIVE_POINTER_V1_EVT_RELATIVE_MOTION 0
+static const char *const zwp_relative_pointer_v1_requests[] = {""};
+
+#define ZWP_POINTER_CONSTRAINTS_V1_REQ_DESTROY 0
+#define ZWP_POINTER_CONSTRAINTS_V1_REQ_LOCK_POINTER 1
+#define ZWP_POINTER_CONSTRAINTS_V1_REQ_CONFINE_POINTER 2
+#define ZWP_POINTER_CONSTRAINTS_V1_ERROR_ALREADY_CONSTRAINED 1
+#define ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_ONESHOT 1
+#define ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT 2
+static const char *const zwp_pointer_constraints_v1_requests[] = {"", "noo?ou", "noo?ou"};
+
+#define ZWP_LOCKED_POINTER_V1_REQ_DESTROY 0
+#define ZWP_LOCKED_POINTER_V1_REQ_SET_CURSOR_POSITION_HINT 1
+#define ZWP_LOCKED_POINTER_V1_REQ_SET_REGION 2
+#define ZWP_LOCKED_POINTER_V1_EVT_LOCKED 0
+#define ZWP_LOCKED_POINTER_V1_EVT_UNLOCKED 1
+static const char *const zwp_locked_pointer_v1_requests[] = {"", "ff", "?o"};
+
+#define ZWP_CONFINED_POINTER_V1_REQ_DESTROY 0
+#define ZWP_CONFINED_POINTER_V1_REQ_SET_REGION 1
+#define ZWP_CONFINED_POINTER_V1_EVT_CONFINED 0
+#define ZWP_CONFINED_POINTER_V1_EVT_UNCONFINED 1
+static const char *const zwp_confined_pointer_v1_requests[] = {"", "?o"};
+
 struct iface_info { const char *name; int version; int nrequests; const char *const *requests; };
 static const struct iface_info IFACES[IF_COUNT] = {
     {"wl_display", 1, 2, wl_display_requests},
@@ -559,4 +593,9 @@ static const struct iface_info IFACES[IF_COUNT] = {
     {"zxdg_output_manager_v1", 3, 2, zxdg_output_manager_v1_requests},
     {"zxdg_output_v1", 3, 1, zxdg_output_v1_requests},
     {"lampara_hardware_buffer_v1", 3, 4, lampara_hardware_buffer_v1_requests},
+    {"zwp_relative_pointer_manager_v1", 1, 2, zwp_relative_pointer_manager_v1_requests},
+    {"zwp_relative_pointer_v1", 1, 1, zwp_relative_pointer_v1_requests},
+    {"zwp_pointer_constraints_v1", 1, 3, zwp_pointer_constraints_v1_requests},
+    {"zwp_locked_pointer_v1", 1, 3, zwp_locked_pointer_v1_requests},
+    {"zwp_confined_pointer_v1", 1, 2, zwp_confined_pointer_v1_requests},
 };

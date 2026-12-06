@@ -17,3 +17,4 @@ local.properties
 
 # Design reference images (third-party, from the design tool; not ours to redistribute)
 /.impeccable/reference/
+graphify-out/

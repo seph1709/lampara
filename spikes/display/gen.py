@@ -25,9 +25,12 @@ WANT = {
     "wp_viewporter": 1, "wp_viewport": 1,
     "zxdg_output_manager_v1": 3, "zxdg_output_v1": 3,
     "lampara_hardware_buffer_v1": 3,
+    "zwp_relative_pointer_manager_v1": 1, "zwp_relative_pointer_v1": 1,
+    "zwp_pointer_constraints_v1": 1, "zwp_locked_pointer_v1": 1, "zwp_confined_pointer_v1": 1,
 }
 FILES = ["wayland.xml", "xdg-shell.xml", "viewporter.xml", "xdg-output-unstable-v1.xml",
-         "lampara-hardware-buffer-v1.xml"]
+         "lampara-hardware-buffer-v1.xml", "relative-pointer-unstable-v1.xml",
+         "pointer-constraints-unstable-v1.xml"]
 TYPES = {"int": "i", "uint": "u", "fixed": "f", "string": "s", "object": "o", "new_id": "n", "array": "a", "fd": "h"}
 
 

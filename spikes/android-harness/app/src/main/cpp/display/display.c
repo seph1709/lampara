@@ -172,7 +172,8 @@ struct client {
     uint32_t nobjs;
     struct object *pointers[8], *keyboards[8], *outputs[8], *xdg_outputs[8];
     struct object *hwbs[8];          // lampara_hardware_buffer_v1 objects, told the native size
-    int npointers, nkeyboards, noutputs, nxdg_outputs, nhwbs;
+    struct object *relptrs[8];       // zwp_relative_pointer_v1: told the pointer's raw motion
+    int npointers, nkeyboards, noutputs, nxdg_outputs, nhwbs, nrelptrs;
     bool dead, want_out;
     bool hw_client;     // has hardware buffers: its requests count in the server's frame cost
     struct client *next;
@@ -238,6 +239,11 @@ static int buttons_down;
 static struct surface *kb_focus;
 static uint32_t keys_down[64];
 static int nkeys_down;
+// A pointer lock (zwp_locked_pointer_v1, a game's mouse look): while it holds, motion goes only
+// to the relative pointers and the pointer stays where it was.
+static struct object *lock_o;
+static struct surface *lock_s;
+static volatile int locked_now;   // read by the app's thread (ld_pointer_locked)
 static uint32_t mods_depressed, mods_locked;
 static int window_count;
 static long frame_count;
@@ -1193,6 +1199,36 @@ static void key_event(int key, int pressed) {
     }
 }
 
+// Raw pointer motion (a camera drag, the gyroscope): to the focused client's relative
+// pointers; the pointer itself moves too unless a lock holds it.
+static void pointer_relative(double dx, double dy) {
+    struct surface *s = lock_s ? lock_s : ptr_grab ? ptr_grab : ptr_focus;
+    if (!s) {
+        struct xdg *top = shown_toplevel();
+        s = top ? top->s : NULL;
+    }
+    if (!s) return;
+    if (!lock_s) {
+        double x = ptr_x + dx, y = ptr_y + dy;
+        if (x < 0) x = 0;
+        if (y < 0) y = 0;
+        if (x > W - 1) x = W - 1;
+        if (y > H - 1) y = H - 1;
+        pointer_motion(x, y);
+    } else {
+        pointer_enter(s);
+    }
+    struct client *c = s->obj->c;
+    if (!c->nrelptrs) return;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t us = (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+    for (int i = 0; i < c->nrelptrs; i++)
+        ev(c->relptrs[i], ZWP_RELATIVE_POINTER_V1_EVT_RELATIVE_MOTION, "uuffff", (uint32_t)(us >> 32), (uint32_t)us,
+           to_fixed(dx), to_fixed(dy), to_fixed(dx), to_fixed(dy));
+    pointer_frame(c);
+}
+
 // ------------------------------------------------------------------ globals
 
 struct global {
@@ -1203,6 +1239,7 @@ static const struct global GLOBALS[] = {
     {IF_WL_COMPOSITOR}, {IF_WL_SUBCOMPOSITOR}, {IF_WL_SHM}, {IF_WL_OUTPUT}, {IF_WL_SEAT},
     {IF_WL_DATA_DEVICE_MANAGER}, {IF_XDG_WM_BASE}, {IF_WP_VIEWPORTER}, {IF_ZXDG_OUTPUT_MANAGER_V1},
     {IF_LAMPARA_HARDWARE_BUFFER_V1}, // only where the platform has hardware buffers
+    {IF_ZWP_RELATIVE_POINTER_MANAGER_V1}, {IF_ZWP_POINTER_CONSTRAINTS_V1},
 };
 
 static bool offered(enum iface f) { return f != IF_LAMPARA_HARDWARE_BUFFER_V1 || platform.hw_import; }
@@ -1662,6 +1699,39 @@ static void req_other(struct client *c, struct object *o, int op, union arg *a) 
     case IF_LAMPARA_HARDWARE_BUFFER_V1:
         req_hardware_buffer(c, o, op, a);
         break;
+    case IF_ZWP_RELATIVE_POINTER_MANAGER_V1:
+        if (op == ZWP_RELATIVE_POINTER_MANAGER_V1_REQ_DESTROY) destroy_obj(o);
+        else if (op == ZWP_RELATIVE_POINTER_MANAGER_V1_REQ_GET_RELATIVE_POINTER) {
+            struct object *r = new_obj(c, a[0].u, IF_ZWP_RELATIVE_POINTER_V1, 1, NULL);
+            if (r && c->nrelptrs < 8) c->relptrs[c->nrelptrs++] = r;
+        }
+        break;
+    case IF_ZWP_RELATIVE_POINTER_V1:
+        if (op == ZWP_RELATIVE_POINTER_V1_REQ_DESTROY) destroy_obj(o);
+        break;
+    case IF_ZWP_POINTER_CONSTRAINTS_V1:
+        if (op == ZWP_POINTER_CONSTRAINTS_V1_REQ_DESTROY) {
+            destroy_obj(o);
+        } else if (op == ZWP_POINTER_CONSTRAINTS_V1_REQ_LOCK_POINTER) {
+            // Granted at once: the game's window is the one on the screen.
+            struct surface *ls = surface_of(c, a[1].u);
+            struct object *l = new_obj(c, a[0].u, IF_ZWP_LOCKED_POINTER_V1, 1, ls);
+            if (!l) return;
+            if (lock_o) ev(lock_o, ZWP_LOCKED_POINTER_V1_EVT_UNLOCKED, "");
+            lock_o = l;
+            lock_s = ls;
+            locked_now = 1;
+            ev(l, ZWP_LOCKED_POINTER_V1_EVT_LOCKED, "");
+        } else if (op == ZWP_POINTER_CONSTRAINTS_V1_REQ_CONFINE_POINTER) {
+            // The pointer never leaves the screen: confined as asked.
+            struct object *f = new_obj(c, a[0].u, IF_ZWP_CONFINED_POINTER_V1, 1, NULL);
+            if (f) ev(f, ZWP_CONFINED_POINTER_V1_EVT_CONFINED, "");
+        }
+        break;
+    case IF_ZWP_LOCKED_POINTER_V1:
+    case IF_ZWP_CONFINED_POINTER_V1:
+        if (op == 0) destroy_obj(o); // destroy; hints and regions need nothing
+        break;
     case IF_WL_BUFFER:
         if (op == WL_BUFFER_REQ_DESTROY) destroy_obj(o);
         break;
@@ -1835,6 +1905,7 @@ static void destroy_data(struct object *o) {
             overlay_s = NULL;
             hw_dirty = true;
         }
+        if (lock_s == s) lock_s = NULL, locked_now = 0;
         buffer_drop(s->pend_buf);
         buffer_drop(s->buf);
         for (struct cb *f = s->pend_frames; f;) {
@@ -1918,6 +1989,12 @@ static void destroy_data(struct object *o) {
     }
     case IF_WL_POINTER:
         remove_from(c->pointers, &c->npointers, o);
+        break;
+    case IF_ZWP_RELATIVE_POINTER_V1:
+        remove_from(c->relptrs, &c->nrelptrs, o);
+        break;
+    case IF_ZWP_LOCKED_POINTER_V1:
+        if (lock_o == o) lock_o = NULL, lock_s = NULL, locked_now = 0;
         break;
     case IF_WL_KEYBOARD:
         remove_from(c->keyboards, &c->nkeyboards, o);
@@ -2178,7 +2255,7 @@ static void client_new(int fd) {
 
 // ------------------------------------------------------------------ commands from other threads
 
-enum cmd_kind { CMD_MOTION, CMD_BUTTON, CMD_AXIS, CMD_KEY, CMD_RESIZE, CMD_CLOSE, CMD_REDRAW, CMD_HW_RELEASED,
+enum cmd_kind { CMD_MOTION, CMD_BUTTON, CMD_AXIS, CMD_RELATIVE, CMD_KEY, CMD_RESIZE, CMD_CLOSE, CMD_REDRAW, CMD_HW_RELEASED,
                 CMD_HW_PRESENTED, CMD_NATIVE };
 
 struct cmd {
@@ -2261,6 +2338,7 @@ static void run_commands(void) {
         case CMD_MOTION: pointer_motion(m->a, m->b); break;
         case CMD_BUTTON: pointer_button((int)m->a, (int)m->b); break;
         case CMD_AXIS: pointer_axis(m->a, m->b); break;
+        case CMD_RELATIVE: pointer_relative(m->a, m->b); break;
         case CMD_KEY: key_event((int)m->a, (int)m->b); break;
         case CMD_REDRAW: dirty = true; break;
         case CMD_HW_RELEASED: hw_released(m->p, m->fd); break;
@@ -2442,6 +2520,8 @@ void ld_resize(int width, int height) { cmd_push(CMD_RESIZE, width, height); }
 void ld_pointer_motion(double x, double y) { cmd_push(CMD_MOTION, x, y); }
 void ld_pointer_button(int button, int pressed) { cmd_push(CMD_BUTTON, button, pressed); }
 void ld_pointer_axis(double dx, double dy) { cmd_push(CMD_AXIS, dx, dy); }
+void ld_pointer_relative(double dx, double dy) { cmd_push(CMD_RELATIVE, dx, dy); }
+int ld_pointer_locked(void) { return __atomic_load_n(&locked_now, __ATOMIC_RELAXED); }
 void ld_key(int key, int pressed) { cmd_push(CMD_KEY, key, pressed); }
 void ld_close_focused(void) { cmd_push(CMD_CLOSE, 0, 0); }
 
