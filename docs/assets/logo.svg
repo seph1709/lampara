@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" width="160" height="160" role="img" aria-label="Lampara logo">
+  <!-- From the app's launcher icon (res/drawable/ic_launcher_foreground.xml) -->
+  <rect width="108" height="108" rx="24" fill="#191714"/>
+  <g transform="translate(2.5 -0.5) translate(51.5 54.5) scale(0.78) translate(-51.5 -54.5)">
+    <path fill="#F5A524" fill-opacity="0.2" d="M82,18 a22,22 0 1,0 0.01,0 Z"/>
+    <path fill="#F5A524" d="M82,26 C88,34 89,39 86,44 C84.5,46.5 80.5,46.5 79,44 C76,39 77,34 82,26 Z"/>
+    <path fill="#F3EDE2" d="M22,64 C22,54 40,50 56,54 L78,47 C83,45.5 85,49 82,52 L68,63 C64,72 50,76 36,74 C27,73 22,69 22,64 Z"/>
+    <path fill="none" stroke="#F3EDE2" stroke-width="4.5" stroke-linecap="round" d="M28,59 C14,57 14,43 27,47"/>
+    <path fill="#F3EDE2" d="M36,74 L60,74 L64,83 L32,83 Z"/>
+  </g>
+</svg>

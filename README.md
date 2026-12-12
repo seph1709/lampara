@@ -1,6 +1,21 @@
-# Lampara
+<p align="center">
+  <img src="docs/assets/logo.svg" width="120" height="120" alt="Lampara logo">
+</p>
 
-**Real Linux distributions on Android, at native speed. No root, no proot.**
+<h1 align="center">Lampara</h1>
+
+<p align="center">
+  <strong>Real Linux distributions on Android, at native speed. No root, no proot.</strong>
+</p>
+
+<p align="center">
+  <a href="https://github.com/seph1709/lampara/releases"><img src="https://img.shields.io/github/v/release/seph1709/lampara?include_prereleases&label=release" alt="Latest release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/seph1709/lampara" alt="MIT license"></a>
+  <img src="https://img.shields.io/badge/Android-10%2B%20(API%2029)-3DDC84?logo=android&logoColor=white" alt="Android 10+">
+  <img src="https://img.shields.io/badge/arch-arm64%20%7C%20x86__64-555" alt="arm64 and x86_64">
+  <img src="https://img.shields.io/badge/built%20with-Rust-B7410E?logo=rust&logoColor=white" alt="Built with Rust">
+  <img src="https://img.shields.io/badge/root-not%20required-2ea44f" alt="No root required">
+</p>
 
 Lampara runs unmodified Linux programs (`bash`, `apt`, `gcc`, `python3`, `git`, `docker`,
 whole desktops) directly on the phone's CPU. Its own ELF loader starts each program, and a small
@@ -25,7 +40,7 @@ natively ([ADR-0021](docs/adr/0021-native-speed.md)).
 ## Features
 
 - **Distributions:** Ubuntu 24.04 LTS, Debian 13, Fedora, Rocky Linux 9, openSUSE Tumbleweed,
-  Arch Linux, Alpine Linux, Void Linux and Kali Linux. Images are downloaded and checked against
+  Arch Linux, Alpine Linux, Void Linux, Kali Linux, Parrot Security and BlackArch. Images are downloaded and checked against
   their published SHA-256 or PGP signature, then unpacked by the app.
 - **A real terminal:** pseudo-terminal plus an xterm-compatible emulator with 24-bit colour, the
   alternate screen and bracketed paste. vim, htop, tmux and job control work
@@ -45,6 +60,19 @@ natively ([ADR-0021](docs/adr/0021-native-speed.md)).
   gamepad is fed by the on-screen controller or a Bluetooth pad
   ([ADR-0025](docs/adr/0025-a-game-controller-for-games.md)).
 - **Two architectures:** arm64 and x86_64, Android 10+ (API 29).
+
+## Screenshots
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/assets/vulkan-cube.jpg" alt="vkcube running inside a Linux distribution on the phone's Vulkan driver"></td>
+    <td width="50%"><img src="docs/assets/on-screen-controller.jpg" alt="A Linux game with the on-screen controller"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>vkcube on the phone's own Vulkan driver</sub></td>
+    <td align="center"><sub>A Linux game with the on-screen controller</sub></td>
+  </tr>
+</table>
 
 ## How it works
 
