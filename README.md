@@ -61,19 +61,6 @@ natively ([ADR-0021](docs/adr/0021-native-speed.md)).
   ([ADR-0025](docs/adr/0025-a-game-controller-for-games.md)).
 - **Two architectures:** arm64 and x86_64, Android 10+ (API 29).
 
-## Screenshots
-
-<table>
-  <tr>
-    <td width="50%"><img src="docs/assets/vulkan-cube.jpg" alt="vkcube running inside a Linux distribution on the phone's Vulkan driver"></td>
-    <td width="50%"><img src="docs/assets/on-screen-controller.jpg" alt="A Linux game with the on-screen controller"></td>
-  </tr>
-  <tr>
-    <td align="center"><sub>vkcube on the phone's own Vulkan driver</sub></td>
-    <td align="center"><sub>A Linux game with the on-screen controller</sub></td>
-  </tr>
-</table>
-
 ## How it works
 
 ```text
