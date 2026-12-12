@@ -1,76 +1,117 @@
 # Lampara
 
-Real Ubuntu on Android, at native speed. No root, no proot.
+**Real Linux distributions on Android, at native speed. No root, no proot.**
 
-Lampara runs unmodified Ubuntu programs (`bash`, `apt`, `gcc`, `python3`, `git`) directly on the
-phone's CPU. Its own ELF loader starts each program, and a small in-process runtime intercepts
-only the system calls that use file paths; every other system call goes straight to the kernel.
+Lampara runs unmodified Linux programs (`bash`, `apt`, `gcc`, `python3`, `git`, `docker`,
+whole desktops) directly on the phone's CPU. Its own ELF loader starts each program, and a small
+in-process runtime intercepts only the system calls that name file paths. Every other system
+call goes straight to the kernel, untouched.
 
-**Identity:** highly optimized, extremely fast, fully functional. **Rule:** keep it simple.
-**Role:** the core engine that later projects build on.
+> *Lampara* is Filipino for "lamp".
 
-Status: M0, feasibility spikes. See the [engineering plan](https://claude.ai/artifact/S9Be7WTnuW1WXHkVUP1v8e).
+## Why
 
-## Layout
+| | proot-based apps | Termux | Lampara |
+| --- | --- | --- | --- |
+| Runs a real distribution's binaries | yes | no (own package set) | yes |
+| Needs root | no | no | no |
+| Cost per ordinary syscall | ptrace stop on every call | none | none |
+| Cost per path syscall | ptrace stop | none | in-process seccomp trap (~2-5 µs) |
+
+Measured on desktop x86_64 against the same Ubuntu run natively: CPU-bound work runs at 0.99x,
+untrapped syscalls such as `read` cost nothing extra, and `find /usr` takes ~140 ms against 76 ms
+natively ([ADR-0021](docs/adr/0021-native-speed.md)).
+
+## Features
+
+- **Distributions:** Ubuntu 24.04 LTS, Debian 13, Fedora, Rocky Linux 9, openSUSE Tumbleweed,
+  Arch Linux, Alpine Linux, Void Linux and Kali Linux. Images are downloaded and checked against
+  their published SHA-256 or PGP signature, then unpacked by the app.
+- **A real terminal:** pseudo-terminal plus an xterm-compatible emulator with 24-bit colour, the
+  alternate screen and bracketed paste. vim, htop, tmux and job control work
+  ([ADR-0014](docs/adr/0014-a-real-terminal.md)).
+- **Root inside the distribution:** `apt install`, `dpkg`, `sudo` and file ownership behave as on a
+  PC. Root identity is emulated for the app's own files
+  ([ADR-0008](docs/adr/0008-fake-identity-and-filesystem-changes.md),
+  [ADR-0013](docs/adr/0013-root-is-emulated-for-the-apps-own-files.md)).
+- **Graphical desktops:** a native Wayland compositor inside the app, with Xwayland for X11
+  desktops such as XFCE. No VNC and no second app
+  ([ADR-0022](docs/adr/0022-native-display-server.md)).
+- **Docker:** `lampara-docker` serves Docker's API on `/run/docker.sock`, so the official `docker`
+  CLI and `docker compose` work unchanged. It pulls images from registries and runs containers
+  in a runtime-level `chroot` ([ADR-0023](docs/adr/0023-docker-engine.md)).
+- **Phone hardware:** Android's own `/system` and `/vendor` trees are visible, so programs can
+  load the phone's Vulkan driver ([ADR-0024](docs/adr/0024-androids-own-trees.md)). One virtual
+  gamepad is fed by the on-screen controller or a Bluetooth pad
+  ([ADR-0025](docs/adr/0025-a-game-controller-for-games.md)).
+- **Two architectures:** arm64 and x86_64, Android 10+ (API 29).
+
+## How it works
+
+```text
+Android app process (untrusted_app, no root)
+
+  libgloader.so   maps the guest ELF and its ld.so into anonymous memory,
+                  installs a seccomp filter that traps path syscalls
+
+  guest program   unmodified bash, apt, python3, ...
+     read, write, mmap, futex, ...  ->  kernel, untouched
+     openat, stat, execve, ...      ->  SIGSYS  ->  runtime translates the path
+                                                    into the rootfs  ->  kernel
+```
+
+Each design decision has its own record in [`docs/adr/`](docs/adr/). Good starting points:
+[ADR-0001](docs/adr/0001-own-elf-loader-in-anonymous-memory.md) (the loader),
+[ADR-0004](docs/adr/0004-in-process-seccomp-trap.md) (the trap) and
+[ADR-0018](docs/adr/0018-where-android-differs-from-the-desktop.md) (where Android differs
+from a desktop).
+
+## Repository layout
 
 ```text
 crates/
   syscall-abi/   raw syscalls, numbers and constants for aarch64 and x86_64 (no libc)
-  loader/        libgloader.so: maps a guest ELF into anonymous memory and starts it;
-                 src/runtime/ is the guest runtime (seccomp filter + SIGSYS path translation)
+  loader/        libgloader.so: the ELF loader; src/runtime/ is the guest runtime
+                 (seccomp filter, SIGSYS handler, path translation, emulated devices)
 docs/adr/        architecture decision records
 spikes/
-  android-harness/  minimal app that runs spikes in the real app security domain
-  run-spike.sh      build, install and run a spike on the connected device or emulator
-  desktop-tests.sh  loader checks on desktop Linux against real Ubuntu binaries
-  trap-cost/        measures the cost of the in-process seccomp trap
+  android-harness/  the Android app (Java + JNI): terminal, display server, installer
+  guest/            programs that run inside the distribution (lampara-docker, helpers)
+  display/          Wayland protocol code generator
+  desktop-tests.sh  loader and runtime checks on desktop Linux against real Ubuntu binaries
+  build-apk.sh      builds the APK for arm64 and x86_64
+  regress/          regression programs and benchmarks
 ```
 
 ## Build
 
-Requires the toolchain pinned in `rust-toolchain.toml`, the Android NDK and `cargo-ndk`.
+Requires the Rust toolchain pinned in `rust-toolchain.toml`, the Android NDK, `cargo-ndk`,
+and the Android SDK for the APK.
 
 ```sh
-# Desktop Linux (fast feedback; the loader only uses Linux syscalls)
+# Desktop Linux: fast feedback, since the loader only uses Linux syscalls
 cargo build -p loader --target x86_64-unknown-linux-gnu
-target/x86_64-unknown-linux-gnu/debug/gloader /path/to/static-program args...
+spikes/desktop-tests.sh            # LAMPARA_NET_TESTS=1 adds apt against Ubuntu's archive
 
-# Android
-cargo ndk -t x86_64-linux-android -P 29 build -p loader --release
+# Android libraries
 cargo ndk -t aarch64-linux-android -P 29 build -p loader --release
+cargo ndk -t x86_64-linux-android  -P 29 build -p loader --release
 
-# On a device or emulator, inside a real app. The project's emulator is `lampara-api35`
-# (Android 15, x86_64, Pixel 6 profile, 2 GB RAM, 4 cores):
-#   emulator -avd lampara-api35 &
-spikes/run-spike.sh spikes/fixtures/amd64/pkg/usr/bin/busybox loader echo hello
+# The APK (written to out/)
+spikes/build-apk.sh
 ```
 
-## Spike results
+Syscall numbers for both architectures are checked against `libc` at compile time
+(`cargo test -p syscall-abi`).
 
-| Spike | Desktop x86_64 | Android x86_64 (emulator) | Android arm64 (Huawei GOA-LX9, Android 12) |
-| --- | --- | --- | --- |
-| 1. Static Ubuntu binary (`busybox-static`) through the loader | pass | blocked (see below) | **pass** (M0 loader gate: GO) |
-| 1b. Static-PIE glibc program | pass | blocked | pending |
-| 2a. Dynamic programs (`bash`, `python3`) with their `ld.so` | pass | blocked | pending |
-| 2b. `--root`: Ubuntu 24.04 rootfs, `..` and absolute symlinks confined (`openat2`) | pass | blocked | pending |
-| 3. Cost of the seccomp trap (ADR-0004) | allowed +0 ns, trapped +1.22 us | blocked | pending |
-| 4. Guest runtime: libraries, exec chains, `cd`, scripts, signals, threads, `dpkg` (ADR-0005) | pass | blocked | pending |
-| 6. Android's own filter traps answered with ENOSYS (ADR-0006) | pass (android-like filter) | blocked | **pass** |
-| 7. Confined paths without `openat2`/`faccessat2` (kernel < 5.6, ADR-0007) | pass (fallback + device modes) | blocked | pending (needs M1 rootfs on device) |
-| 8. `apt-get update` / `install gcc`, compile and run C; fake root identity; file changes (ADR-0008) | **pass** | blocked | pending (M1 APK) |
-| 9. M1 on device: download + verify + unpack Ubuntu Base, console into Ubuntu bash (`Lampara Ubuntu` app) | flow pass (fresh install, device mode) | blocked | install, `os`, `apt-get update` download **pass**; rename fixed, retest |
-| 10. Every kernel path syscall translated or refused; on-device **diagnose** suite (ADR-0010) | pass (audit + coverage in 3 modes) | blocked | **ready to test** |
-| 5. Workloads vs native: CPU-bound / fork+exec (target <= 1.5x) | 0.99x / **1.74x** | blocked | pending |
+## Status
 
-Syscall numbers for both architectures are checked at compile time against `libc`
-(`cargo test -p syscall-abi`; `cargo ndk -t aarch64-linux-android test --no-run -p syscall-abi`).
-Desktop checks run with `spikes/desktop-tests.sh` (115 checks; 128 with `LAMPARA_NET_TESTS=1`,
-which adds `apt` against Ubuntu's archive and the app's fresh-install flow). Runtime checks run in fast, fallback and device modes. Device checks: install
-`out/lampara-spike.apk` (built by `spikes/build-apk.sh`) and open it; no PC needed. Next optimization: program
-start-up, dominated by copying program images (~0.4 ms per MB per start, ADR-0005).
+Early and moving fast. Tested on a Huawei GOA-LX9 (arm64, Android 12) and desktop x86_64.
+There is no Play Store release yet; build the APK yourself. Expect rough edges and file issues
+for anything that breaks.
 
-**Open: emulator.** `lampara-api35` (Android 15, x86_64) boots its kernel and Android services,
-then shuts itself down after about 20 seconds, under every launch method tried (tool
-background task, `systemd-run`, foreground, headless, 1 GB RAM, Gradle daemons stopped). The
-host's swap was 99% full at the time. Next step: free host memory or reboot, then launch
-`emulator -avd lampara-api35` from a desktop terminal and run `spikes/run-spike.sh`.
+## License
+
+[MIT](LICENSE). Bundled third-party code keeps its own license: JetBrains Mono (SIL OFL 1.1,
+[`JetBrainsMono-OFL.txt`](spikes/android-harness/app/src/main/assets/fonts/JetBrainsMono-OFL.txt))
+and zstd (BSD, [`LICENSE`](spikes/guest/docker/third_party/zstd/LICENSE)).
