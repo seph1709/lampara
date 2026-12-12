@@ -107,7 +107,8 @@ Syscall numbers for both architectures are checked against `libc` at compile tim
 ## Status
 
 Early and moving fast. Tested on a Huawei GOA-LX9 (arm64, Android 12) and desktop x86_64.
-There is no Play Store release yet; build the APK yourself. Expect rough edges and file issues
+Download the APK from [Releases](https://github.com/seph1709/lampara/releases) (no Play Store yet), or
+build it yourself. Expect rough edges and file issues
 for anything that breaks.
 
 ## License
