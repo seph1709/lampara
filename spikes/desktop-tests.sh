@@ -32,6 +32,7 @@ cc -O2 -static -o "$RFS/tmp/.t-ttypipe" "$ROOT/spikes/regress/tty_on_pipe.c" || 
 cc -O2 -static -Wno-unused-result -o "$RFS/tmp/.t-pad" "$ROOT/spikes/regress/gamepad.c" || exit 1
 cc -O2 -static -o "$RFS/tmp/.t-o2" "$ROOT/spikes/regress/openat2_beneath.c" || exit 1
 cc -O2 -static -o "$RFS/tmp/.t-sockown" "$ROOT/spikes/regress/socket_owner.c" || exit 1
+cc -O2 -static -Wno-unused-result -o "$RFS/tmp/.t-ownviews" "$ROOT/spikes/regress/owner_views.c" || exit 1
 cc -std=gnu11 -O2 -static -o "$RFS/tmp/.t-untar" "$ROOT/spikes/regress/untar_main.c" "$ROOT/spikes/guest/docker/untar.c" || exit 1
 python3 -I "$ROOT/spikes/regress/untar_layers.py" "$RFS/tmp" || exit 1   # lower.tar, upper.tar
 mkdir -p "$RFS/.lampara"   # as the app makes it: owners are recorded once /.lampara/owners exists
@@ -161,6 +162,7 @@ runtime_checks() {
   check "[$mode] chown is recorded and shown by stat (user.lampara.owner)" 0 "1234:5678" "${G[@]}" /bin/sh -c 'rm -f /tmp/.t-chown; touch /tmp/.t-chown && chown 1234:5678 /tmp/.t-chown && stat -c %u:%g /tmp/.t-chown; rm -f /tmp/.t-chown'
   check "[$mode] supplementary groups pass to programs (--ids ...:g1,g2)" 0 "1000 27" "${G[@]:0:$((${#G[@]}-2))}" --ids 1000:1000:1000:1000:1000:1000:1000,27 "${G[@]: -2}" /bin/sh -c 'id -G'
   check "[$mode] a normal user's new socket is theirs (Wine's server socket)" 0 "ok" "${G[@]:0:$((${#G[@]}-2))}" --ids 1234:1234:1234:1234:1234:1234:1234 "${G[@]: -2}" /tmp/.t-sockown
+  check "[$mode] a normal user's files are theirs by descriptor and empty path, symlinks and FIFOs too (Claude Code's temp dir)" 0 "ok" "${G[@]:0:$((${#G[@]}-2))}" --ids 1234:1234:1234:1234:1234:1234:1234 "${G[@]: -2}" /tmp/.t-ownviews
   check "[$mode] read-only paths refuse writes, writable mounts take them (LAMPARA_RO)" 0 "Read-only file system|ok" env LAMPARA_RO='/=ro;/tmp=rw' "${G[@]}" /bin/sh -c 'echo "$(touch /.t-ro 2>&1 | grep -o "Read-only file system")|$(touch /tmp/.t-rw && echo ok)"'
   check "[$mode] a container's hostname answers uname (LAMPARA_HOSTNAME)" 0 "box-1" env LAMPARA_HOSTNAME=box-1 "${G[@]}" /bin/sh -c 'uname -n'
   check "[$mode] privileged ports move up 8000 (listen 80 -> 8080; localhost:80 reaches it)" 0 "hello over port 80" "${G[@]}" /usr/bin/perl -MIO::Socket::INET -e 'my $s = IO::Socket::INET->new(LocalAddr => "127.0.0.1", LocalPort => 80, Listen => 1, ReuseAddr => 1) or die "listen: $!"; if (!fork) { my $c = IO::Socket::INET->new(PeerAddr => "127.0.0.1", PeerPort => 80) or die "connect: $!"; print $c "hello over port 80\n"; exit 0 } my $c = $s->accept; print scalar <$c>; wait'

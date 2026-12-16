@@ -350,7 +350,11 @@ unsafe fn dispatch(number: usize, a: [usize; 6], ctx: *mut u8) -> isize {
                 let r = pass(nr::FSTAT, a);
                 if r == 0 {
                     let mode = ((a[1] + STAT_MODE) as *const u32).read_unaligned();
-                    own(a[1], STAT_UID, special_mode(mode), || stored_owner(a[0] as i32));
+                    if named_on_dir(mode) {
+                        own(a[1], STAT_UID, false, || special_owner_fd(a[0] as i32));
+                    } else {
+                        own(a[1], STAT_UID, special_mode(mode), || stored_owner(a[0] as i32));
+                    }
                     add_links(a[1], false);
                 }
                 r
@@ -811,7 +815,7 @@ unsafe fn stat_at(ptr: usize, buf: usize, flags: usize, a: [usize; 6]) -> isize 
             // SAFETY: as above.
             unsafe {
                 let mode = ((buf + STAT_MODE) as *const u32).read_unaligned();
-                if mode_is_sock_or_fifo(mode) {
+                if named_on_dir(mode) {
                     own(buf, STAT_UID, false, || special_owner(a[0], ptr));
                 } else {
                     own(buf, STAT_UID, special_mode(mode), || owner_by_name(a[0], ptr));
@@ -845,10 +849,11 @@ unsafe fn stat_at(ptr: usize, buf: usize, flags: usize, a: [usize; 6]) -> isize 
         });
         if r == 0 {
             let mode = ((buf + STAT_MODE) as *const u32).read_unaligned();
-            if mode_is_sock_or_fifo(mode) {
+            if named_on_dir(mode) {
                 own(buf, STAT_UID, false, || special_owner(a[0], ptr));
             } else {
-                own(buf, STAT_UID, special_mode(mode), || stored.get());
+                // An empty path (AT_EMPTY_PATH) went to the kernel as is: the descriptor's own.
+                own(buf, STAT_UID, special_mode(mode), || if empty_name(ptr) { owner_by_name(a[0], ptr) } else { stored.get() });
             }
             add_links(buf, false);
         }
@@ -892,7 +897,8 @@ fn owned_mode(fd: i32) -> Option<u32> {
 // (`ls -l /usr/bin/sudo`: "joseph"; sudo-check tools: "/etc/sudoers is owned by joseph") and
 // chown changed nothing. Recording starts with a system's first chown (the marker
 // /.lampara/owners): a system that never had one keeps the view below (identity::view_owner).
-// Symlinks, FIFOs and sockets cannot hold a user attribute: they show as root's.
+// Symlinks, FIFOs and sockets cannot hold a user attribute: their owner is recorded on their
+// directory (special_place), and one without a record is root's.
 
 const OWNER_XATTR: &[u8] = b"user.lampara.owner\0";
 const OWNERS_MARK: &[u8] = b".lampara/owners\0";
@@ -989,6 +995,96 @@ fn mode_is_sock_or_fifo(mode: u32) -> bool {
     matches!(mode & 0o170000, 0o140000 | 0o010000)
 }
 
+/// A socket, FIFO or symlink: its owner is recorded on its directory, never on itself.
+fn named_on_dir(mode: u32) -> bool {
+    matches!(mode & 0o170000, 0o140000 | 0o010000 | 0o120000)
+}
+
+/// An empty path (`AT_EMPTY_PATH`): the call is about `dirfd` itself.
+fn empty_name(ptr: usize) -> bool {
+    // SAFETY: the guest passed a NUL-terminated path; only its first byte is read.
+    ptr != 0 && unsafe { *(ptr as *const u8) } == 0
+}
+
+/// "user.lampara.owner.<name>" for the NUL-terminated host name `name`, in `attr`.
+fn special_attr(name: &[u8], attr: &mut [u8; 320]) -> bool {
+    let prefix = b"user.lampara.owner.";
+    if name.is_empty() || prefix.len() + name.len() + 1 > attr.len() {
+        return false;
+    }
+    attr[..prefix.len()].copy_from_slice(prefix);
+    attr[prefix.len()..prefix.len() + name.len()].copy_from_slice(name);
+    attr[prefix.len() + name.len()] = 0;
+    true
+}
+
+/// The recorded owner of the socket, FIFO or symlink a descriptor refers to (fstat, or
+/// fstatat/statx with an empty path): looked up on its directory, as special_owner does.
+fn special_owner_fd(fd: i32) -> Option<(u32, u32)> {
+    let mut host = PathBuf::new();
+    super::path::fd_path(fd, &mut host).ok()?;
+    let b = host.bytes();
+    if b.first() != Some(&b'/') {
+        return None; // "socket:[n]", "pipe:[n]": no name anywhere
+    }
+    let slash = b.iter().rposition(|&c| c == b'/')?;
+    let mut attr = [0u8; 320];
+    if !special_attr(&b[slash + 1..], &mut attr) {
+        return None;
+    }
+    let mut d = PathBuf::new();
+    d.push(&b[..slash.max(1)]).ok()?;
+    // A host path (the descriptor's own), opened as is: opath takes guest paths.
+    let dir = sys6(nr::OPENAT, [AT_FDCWD as isize as usize, d.as_ptr(), (O_PATH | O_DIRECTORY | O_CLOEXEC) as usize, 0, 0, 0]);
+    if dir < 0 {
+        return None;
+    }
+    let dir = dir as i32;
+    let r = attr_on(dir, &attr);
+    let _ = sys::close(dir);
+    r
+}
+
+/// The "uid:gid" stored as `attr` on the directory `dir`.
+fn attr_on(dir: i32, attr: &[u8; 320]) -> Option<(u32, u32)> {
+    let mut link = PathBuf::new();
+    fd_link(dir, &mut link).ok()?;
+    let mut v = [0u8; 24];
+    let n = sys6(nr::GETXATTR, [link.as_ptr(), attr.as_ptr() as usize, v.as_mut_ptr() as usize, v.len(), 0, 0]);
+    if n <= 0 {
+        return None;
+    }
+    parse_owner(&v[..n as usize])
+}
+
+/// A new socket, FIFO or symlink `name` in the directory `dir` (host descriptor and name, as
+/// `one` passes them): a normal user's is recorded as theirs; root's needs no record, and a
+/// record left by an earlier entry of that name is removed (it would show as that owner's).
+fn record_special_creator(dir: usize, name: usize) {
+    if !owners_on() || dir as isize as i32 == AT_FDCWD {
+        return;
+    }
+    // SAFETY: `one` passes a NUL-terminated name.
+    let n = unsafe { core::ffi::CStr::from_ptr(name as *const core::ffi::c_char) }.to_bytes();
+    let mut attr = [0u8; 320];
+    if !special_attr(n, &mut attr) {
+        return;
+    }
+    if identity::fs_root() {
+        clear_special(dir as i32, &attr);
+    } else {
+        let (u, g) = identity::fs_ids();
+        store_special(dir as i32, &attr, u, g);
+    }
+}
+
+fn clear_special(dir: i32, attr: &[u8; 320]) {
+    let mut link = PathBuf::new();
+    if fd_link(dir, &mut link).is_ok() {
+        let _ = sys6(nr::REMOVEXATTR, [link.as_ptr(), attr.as_ptr() as usize, 0, 0, 0, 0]);
+    }
+}
+
 /// The directory of the guest path `dirfd`/`ptr` (O_PATH) and its last name, in `attr` as
 /// "user.lampara.owner.<name>".
 unsafe fn special_place(dirfd: usize, ptr: usize, attr: &mut [u8; 320]) -> Option<i32> {
@@ -997,19 +1093,18 @@ unsafe fn special_place(dirfd: usize, ptr: usize, attr: &mut [u8; 320]) -> Optio
     let b = p.bytes();
     let slash = b.iter().rposition(|&c| c == b'/')?;
     let (dir, name) = (&b[..slash.max(1)], &b[slash + 1..]);
-    let prefix = b"user.lampara.owner.";
-    if name.is_empty() || prefix.len() + name.len() + 1 > attr.len() {
+    if !special_attr(name, attr) {
         return None;
     }
-    attr[..prefix.len()].copy_from_slice(prefix);
-    attr[prefix.len()..prefix.len() + name.len()].copy_from_slice(name);
-    attr[prefix.len() + name.len()] = 0;
     let mut d = PathBuf::new();
     d.push(dir).ok()?;
     opath(&d, false).ok()
 }
 
 unsafe fn special_owner(dirfd: usize, ptr: usize) -> Option<(u32, u32)> {
+    if empty_name(ptr) {
+        return special_owner_fd(dirfd as isize as i32);
+    }
     let mut attr = [0u8; 320];
     // SAFETY: forwarded.
     let fd = unsafe { special_place(dirfd, ptr, &mut attr) }?;
@@ -1178,7 +1273,7 @@ unsafe fn chown_at(dirfd: usize, ptr: usize, uid: usize, gid: usize, flags: usiz
             Ok(fd) => {
                 let mut st = [0u8; 256];
                 let sock = sys6(nr::NEWFSTATAT, [fd as usize, EMPTY.as_ptr() as usize, st.as_mut_ptr() as usize, AT_EMPTY_PATH as usize, 0, 0]) == 0
-                    && mode_is_sock_or_fifo(u32::from_ne_bytes([st[STAT_MODE], st[STAT_MODE + 1], st[STAT_MODE + 2], st[STAT_MODE + 3]]));
+                    && named_on_dir(u32::from_ne_bytes([st[STAT_MODE], st[STAT_MODE + 1], st[STAT_MODE + 2], st[STAT_MODE + 3]]));
                 let r = if sock {
                     // SAFETY: forwarded.
                     unsafe { chown_special(dirfd, ptr, uid as u32, gid as u32) }
@@ -1305,6 +1400,15 @@ unsafe fn own(buf: usize, off: usize, special: bool, stored: impl FnOnce() -> Op
 
 /// The recorded owner of the guest's `dirfd`/`name` (a name the kernel resolves itself).
 fn owner_by_name(dirfd: usize, name: usize) -> Option<(u32, u32)> {
+    if empty_name(name) {
+        // fstatat/statx(fd, "", AT_EMPTY_PATH), as Node and Bun do fstat: the descriptor's
+        // own file. Opened by name, "" failed and every such file showed as root's (Claude
+        // Code: "Temp directory /tmp/claude-1000 is owned by uid 0, expected 1000").
+        if dirfd as isize as i32 != AT_FDCWD {
+            return stored_owner(dirfd as i32);
+        }
+        return owner_by_name(dirfd, b".\0".as_ptr() as usize);
+    }
     let fd = sys6(nr::OPENAT, [dirfd, name, (O_PATH | O_CLOEXEC | O_NOFOLLOW) as usize, 0, 0, 0]);
     if fd < 0 {
         return None;
@@ -1336,7 +1440,7 @@ unsafe fn statx_at(a: [usize; 6]) -> isize {
             // SAFETY: as above.
             unsafe {
                 let mode = ((a[4] + 28) as *const u16).read_unaligned() as u32;
-                if mode_is_sock_or_fifo(mode) {
+                if named_on_dir(mode) {
                     own(a[4], STATX_UID, false, || special_owner(a[0], a[1]));
                 } else {
                     own(a[4], STATX_UID, special_mode(mode), || owner_by_name(a[0], a[1]));
@@ -1370,10 +1474,11 @@ unsafe fn statx_at(a: [usize; 6]) -> isize {
         });
         if r == 0 {
             let mode = ((a[4] + 28) as *const u16).read_unaligned() as u32;
-            if mode_is_sock_or_fifo(mode) {
+            if named_on_dir(mode) {
                 own(a[4], STATX_UID, false, || special_owner(a[0], a[1]));
             } else {
-                own(a[4], STATX_UID, special_mode(mode), || stored.get());
+                // An empty path (AT_EMPTY_PATH) went to the kernel as is: the descriptor's own.
+                own(a[4], STATX_UID, special_mode(mode), || if empty_name(a[1]) { owner_by_name(a[0], a[1]) } else { stored.get() });
             }
             add_links(a[4], true);
         }
@@ -2006,7 +2111,19 @@ unsafe fn mknodat(a: [usize; 6]) -> isize {
     // resolve them and pass our own descriptor and name to the kernel.
     unsafe {
         one(a[0], a[1], false, |d, n| {
-            sys6(nr::MKNODAT, [d, n, a[2], a[3], 0, 0])
+            let r = sys6(nr::MKNODAT, [d, n, a[2], a[3], 0, 0]);
+            let kind = a[2] as u32 & 0o170000;
+            if r == 0 && mode_is_sock_or_fifo(kind) {
+                record_special_creator(d, n);
+            } else if r == 0 && (kind == 0 || kind == 0o100000) && !identity::fs_root() && owners_on() {
+                // mknod of a regular file: a normal user's is theirs, as with open's O_CREAT.
+                let fd = sys6(nr::OPENAT, [d, n, (O_PATH | O_CLOEXEC | O_NOFOLLOW) as usize, 0, 0, 0]);
+                if fd >= 0 {
+                    record_creator(fd as i32);
+                    let _ = sys::close(fd as i32);
+                }
+            }
+            r
         })
     }
 }
@@ -2585,7 +2702,7 @@ unsafe fn unix_address(number: usize, a: [usize; 6]) -> isize {
 /// a socket holds no user attribute of its own. Wine's clients refuse a server socket that is
 /// not their user's ("socket is not owned by you").
 fn record_socket_creator(path: &[u8]) {
-    if identity::fs_root() || !owners_on() || path.len() >= 108 {
+    if !owners_on() || path.len() >= 108 {
         return;
     }
     let mut c = [0u8; 109];
@@ -2594,7 +2711,11 @@ fn record_socket_creator(path: &[u8]) {
     let mut attr = [0u8; 320];
     // SAFETY: our own NUL-terminated copy of the guest's socket path.
     let Some(fd) = (unsafe { special_place(AT_FDCWD as isize as usize, c.as_ptr() as usize, &mut attr) }) else { return };
-    store_special(fd, &attr, u, g);
+    if identity::fs_root() {
+        clear_special(fd, &attr); // root's is the default; an earlier socket's record goes
+    } else {
+        store_special(fd, &attr, u, g);
+    }
     let _ = sys::close(fd);
 }
 
@@ -3302,7 +3423,11 @@ unsafe fn symlinkat(a: [usize; 6]) -> isize {
     // resolve them and pass our own descriptor and name to the kernel.
     unsafe {
         one(a[1], a[2], false, |d, n| {
-            sys6(nr::SYMLINKAT, [a[0], d, n, 0, 0, 0])
+            let r = sys6(nr::SYMLINKAT, [a[0], d, n, 0, 0, 0]);
+            if r == 0 {
+                record_special_creator(d, n);
+            }
+            r
         })
     }
 }
