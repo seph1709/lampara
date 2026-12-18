@@ -1,5 +1,15 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
+}
+
+// The release key, kept outside the repository: ~/.android/lampara-release.properties names its
+// storeFile, storePassword, keyAlias and keyPassword. Every machine that has it signs releases
+// alike, so an update installs over the last one. Without it, releases take the debug key.
+val releaseKey = Properties().apply {
+    val f = file(System.getProperty("user.home") + "/.android/lampara-release.properties")
+    if (f.isFile) f.inputStream().use { load(it) }
 }
 
 android {
@@ -47,15 +57,26 @@ android {
         }
     }
 
+    signingConfigs {
+        if (!releaseKey.isEmpty()) {
+            create("release") {
+                storeFile = file(releaseKey.getProperty("storeFile"))
+                storePassword = releaseKey.getProperty("storePassword")
+                keyAlias = releaseKey.getProperty("keyAlias")
+                keyPassword = releaseKey.getProperty("keyPassword")
+            }
+        }
+    }
+
     buildTypes {
         // The APK to install: R8 shrinks and optimizes the app's code (the debug build carries
-        // it all unshrunk), signed with the debug key for sideloading. JNI entry points
-        // (native methods) are kept by the default rules.
+        // it all unshrunk), signed with the release key (above) for sideloading. JNI entry
+        // points (native methods) are kept by the default rules.
         release {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName(if (releaseKey.isEmpty()) "debug" else "release")
         }
     }
 
