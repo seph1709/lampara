@@ -41,6 +41,8 @@ for abi in "${!TARGET[@]}"; do
   # systemctl, journalctl and service for systems without a running systemd (spikes/guest).
   "$cc" -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-format-truncation -static -s \
     -o "$MAIN/assets/guest/$abi/lampara-svc" "$ROOT/spikes/guest/lampara_svc.c"
+  # lampara-ctl: the display's control channel from scripts (windows, taps, keys; Control.java).
+  "$cc" -std=gnu11 -O2 -Wall -Wextra -Werror -static -s -o "$MAIN/assets/guest/$abi/lampara-ctl" "$ROOT/spikes/display/lampara-ctl.c"
   # The Docker engine (spikes/guest/docker, ADR-0023).
   "$ROOT/spikes/guest/docker/build-engine.sh" "$cc" "$MAIN/assets/guest/$abi/lampara-docker"
   rm -rf "$tmp"

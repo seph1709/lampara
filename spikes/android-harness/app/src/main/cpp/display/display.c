@@ -148,6 +148,11 @@ struct xdg {
     uint32_t serial;
     int32_t gx, gy, gw, gh, pgx, pgy, pgw, pgh;
     bool has_geom, pend_geom;
+    // toplevel: the platform's name for it (ld_windows), never reused; hidden (minimized, it
+    // runs on); restored (not maximized: its own smaller size, centred); its title
+    uint32_t id;
+    bool minimized, restored;
+    char title[128];
     // popup
     struct xdg *parent;
     struct positioner pos;
@@ -247,6 +252,10 @@ static volatile int locked_now;   // read by the app's thread (ld_pointer_locked
 static uint32_t mods_depressed, mods_locked;
 static int window_count;
 static long frame_count;
+// The windows as the platform reads them (ld_windows): written on the server's thread.
+static pthread_mutex_t windows_lock = PTHREAD_MUTEX_INITIALIZER;
+static char windows_text[8192];
+static uint32_t next_window_id = 1; // not reset by ld_start: the platform remembers ids it saw
 
 static uint32_t next_serial(void) { return serial_counter++; }
 
@@ -507,14 +516,30 @@ static void list_append(struct xdg **list, struct xdg *x) {
 static struct xdg *shown_toplevel(void) {
     struct xdg *top = NULL;
     for (struct xdg *t = toplevels; t; t = t->next) {
-        if (t->mapped) top = t;
+        if (t->mapped && !t->minimized) top = t;
     }
     return top;
 }
 
+// The window count and list for the platform, after any window changed.
 static void count_windows(void) {
     int n = 0;
-    for (struct xdg *t = toplevels; t; t = t->next) n += t->mapped;
+    struct xdg *top = shown_toplevel();
+    char text[sizeof windows_text];
+    size_t len = 0;
+    text[0] = 0;
+    for (struct xdg *t = toplevels; t; t = t->next) {
+        if (!t->mapped) continue;
+        n++;
+        int k = snprintf(text + len, sizeof text - len, "%u %c%c%c %s\n", t->id, t == top ? 's' : '-',
+                         t->minimized ? 'h' : '-', t->restored ? '-' : 'm', t->title);
+        if (k < 0 || (size_t)k >= sizeof text - len) break;
+        len += (size_t)k;
+    }
+    text[len] = 0;
+    pthread_mutex_lock(&windows_lock);
+    memcpy(windows_text, text, len + 1);
+    pthread_mutex_unlock(&windows_lock);
     __atomic_store_n(&window_count, n, __ATOMIC_RELAXED);
 }
 
@@ -538,34 +563,23 @@ static void send_popup_done(struct xdg *p) {
     if (p->role) ev(p->role, XDG_POPUP_EVT_POPUP_DONE, "");
 }
 
-static void xdg_unmap(struct xdg *x) {
-    if (x->kind == XDG_POPUP) {
-        // Its child popups go with it.
-        for (struct xdg *q = popups; q;) {
-            struct xdg *n = q->next;
-            if (q->parent == x) {
-                send_popup_done(q);
-                q->parent = NULL;
-                list_remove(&popups, q);
-                q->mapped = false;
-            }
-            q = n;
+// The popups of `x` are dismissed: it went away or was hidden.
+static void popups_done(struct xdg *x) {
+    for (struct xdg *q = popups; q;) {
+        struct xdg *n = q->next;
+        if (q->parent == x) {
+            send_popup_done(q);
+            q->parent = NULL;
+            list_remove(&popups, q);
+            q->mapped = false;
         }
-        list_remove(&popups, x);
-    } else {
-        list_remove(&toplevels, x);
-        // Popups of a toplevel that goes away are dismissed.
-        for (struct xdg *q = popups; q;) {
-            struct xdg *n = q->next;
-            if (q->parent == x) {
-                send_popup_done(q);
-                q->parent = NULL;
-                list_remove(&popups, q);
-                q->mapped = false;
-            }
-            q = n;
-        }
+        q = n;
     }
+}
+
+static void xdg_unmap(struct xdg *x) {
+    popups_done(x);
+    list_remove(x->kind == XDG_POPUP ? &popups : &toplevels, x);
     x->mapped = false;
     dirty = true;
     count_windows();
@@ -573,10 +587,13 @@ static void xdg_unmap(struct xdg *x) {
     pointer_refocus();
 }
 
+// A maximized window fills the output; a restored one is three quarters of it, centred.
 static void send_toplevel_configure(struct xdg *x) {
-    uint32_t states[2] = {XDG_TOPLEVEL_STATE_MAXIMIZED, XDG_TOPLEVEL_STATE_ACTIVATED};
+    uint32_t states[2] = {XDG_TOPLEVEL_STATE_ACTIVATED, XDG_TOPLEVEL_STATE_MAXIMIZED};
+    uint32_t n = x->restored ? 1 : 2;
+    int w = x->restored ? W * 3 / 4 : W, h = x->restored ? H * 3 / 4 : H;
     if (x->role->version >= 4) ev(x->role, XDG_TOPLEVEL_EVT_CONFIGURE_BOUNDS, "ii", W, H);
-    ev(x->role, XDG_TOPLEVEL_EVT_CONFIGURE, "iia", W, H, (uint32_t)sizeof states, states);
+    ev(x->role, XDG_TOPLEVEL_EVT_CONFIGURE, "iia", w, h, n * (uint32_t)sizeof states[0], states);
     x->serial = next_serial();
     ev(x->obj, XDG_SURFACE_EVT_CONFIGURE, "u", x->serial);
 }
@@ -609,12 +626,17 @@ static void place_popup(struct xdg *p) {
     }
     x += q->ox;
     y += q->oy;
-    // The parent's geometry on the output: the shown toplevel's is at 0,0; a popup's is where
-    // it was placed.
+    // The parent's geometry on the output: a popup's is where it was placed, from where its
+    // toplevel's is (0,0 when maximized).
     int bx = 0, by = 0;
-    for (struct xdg *a = p->parent; a && a->kind == XDG_POPUP; a = a->parent) {
+    struct xdg *a = p->parent;
+    for (; a && a->kind == XDG_POPUP; a = a->parent) {
         bx += a->px;
         by += a->py;
+    }
+    if (a) {
+        bx += a->gsx;
+        by += a->gsy;
     }
     int sx = bx + x, sy = by + y;
     if (sx + q->w > W) sx = W - q->w;
@@ -793,8 +815,8 @@ static void draw_surface(struct surface *s, uint32_t *fb, int stride) {
     }
 }
 
-// Positions on the output: the shown toplevel's window geometry at 0,0, popups where placed,
-// subsurfaces relative to their parents.
+// Positions on the output: the shown toplevel's window geometry at 0,0 (centred when
+// restored), popups where placed, subsurfaces relative to their parents.
 static void layout_tree(struct surface *s, int x, int y) {
     s->x = x;
     s->y = y;
@@ -815,15 +837,23 @@ static void layout(void) {
     clear_on_screen();
     struct xdg *top = shown_toplevel();
     if (top) {
-        top->gsx = top->gsy = 0;
-        layout_tree(top->s, top->has_geom ? -top->gx : 0, top->has_geom ? -top->gy : 0);
+        int w = top->gw, h = top->gh;
+        if (!top->has_geom) surface_size(top->s, &w, &h);
+        top->gsx = top->restored && w < W ? (W - w) / 2 : 0;
+        top->gsy = top->restored && h < H ? (H - h) / 2 : 0;
+        layout_tree(top->s, top->gsx - (top->has_geom ? top->gx : 0), top->gsy - (top->has_geom ? top->gy : 0));
     }
     for (struct xdg *p = popups; p; p = p->next) {
         if (!p->mapped) continue;
         int bx = 0, by = 0;
-        for (struct xdg *a = p; a && a->kind == XDG_POPUP; a = a->parent) {
+        struct xdg *a = p;
+        for (; a && a->kind == XDG_POPUP; a = a->parent) {
             bx += a->px;
             by += a->py;
+        }
+        if (a) {
+            bx += a->gsx;
+            by += a->gsy;
         }
         p->gsx = bx;
         p->gsy = by;
@@ -1497,6 +1527,38 @@ static void req_seat(struct client *c, struct object *o, int op, union arg *a) {
     }
 }
 
+// A window shown on top, hidden (it runs on), maximized or restored, by the platform's buttons
+// (ld_window) or the program's own; or asked to close.
+static void window_set(struct xdg *x, int action) {
+    switch (action) {
+    case LD_WINDOW_SHOW:
+        x->minimized = false;
+        if (x->mapped) list_append(&toplevels, x);
+        break;
+    case LD_WINDOW_MINIMIZE:
+        popups_done(x);
+        x->minimized = true;
+        break;
+    case LD_WINDOW_MAXIMIZE:
+    case LD_WINDOW_RESTORE:
+        // A new window fills the screen, whatever state the program starts in (Chromium asks
+        // for "not maximized" before its first frame).
+        if (action == LD_WINDOW_RESTORE && !x->mapped) return;
+        x->restored = action == LD_WINDOW_RESTORE;
+        if (x->initial_sent) send_toplevel_configure(x); // else the first configure says it
+        break;
+    case LD_WINDOW_CLOSE:
+        if (x->role) ev(x->role, XDG_TOPLEVEL_EVT_CLOSE, "");
+        return;
+    default:
+        return;
+    }
+    dirty = true;
+    count_windows();
+    update_keyboard_focus();
+    pointer_refocus();
+}
+
 static void req_xdg(struct client *c, struct object *o, int op, union arg *a) {
     switch (o->iface) {
     case IF_XDG_WM_BASE:
@@ -1548,9 +1610,12 @@ static void req_xdg(struct client *c, struct object *o, int op, union arg *a) {
                 return;
             }
             x->kind = XDG_TOPLEVEL;
+            x->id = next_window_id++;
             x->role = new_obj(c, a[0].u, IF_XDG_TOPLEVEL, o->version, x);
             if (x->role && x->role->version >= 5) {
-                uint32_t caps[1] = {XDG_TOPLEVEL_WM_CAPABILITIES_FULLSCREEN};
+                // Programs drawing their own title bar (Chromium, GTK) show these buttons.
+                uint32_t caps[3] = {XDG_TOPLEVEL_WM_CAPABILITIES_MAXIMIZE, XDG_TOPLEVEL_WM_CAPABILITIES_FULLSCREEN,
+                                    XDG_TOPLEVEL_WM_CAPABILITIES_MINIMIZE};
                 ev(x->role, XDG_TOPLEVEL_EVT_WM_CAPABILITIES, "a", (uint32_t)sizeof caps, caps);
             }
             break;
@@ -1584,10 +1649,28 @@ static void req_xdg(struct client *c, struct object *o, int op, union arg *a) {
         }
         break;
     }
-    case IF_XDG_TOPLEVEL:
-        if (op == XDG_TOPLEVEL_REQ_DESTROY) destroy_obj(o);
-        // Titles, sizes, maximize and fullscreen requests: every window fills the output.
+    case IF_XDG_TOPLEVEL: {
+        // The program's own title bar buttons; fullscreen is maximized here. Sizes it asks
+        // for are not taken: a window fills the output or three quarters of it.
+        struct xdg *x = o->data;
+        switch (op) {
+        case XDG_TOPLEVEL_REQ_DESTROY: destroy_obj(o); break;
+        case XDG_TOPLEVEL_REQ_SET_TITLE: {
+            const char *t = a[0].s ? a[0].s : "";
+            size_t i = 0;
+            for (; t[i] && i < sizeof x->title - 1; i++) x->title[i] = (unsigned char)t[i] < ' ' ? ' ' : t[i];
+            x->title[i] = 0;
+            count_windows();
+            break;
+        }
+        case XDG_TOPLEVEL_REQ_SET_MAXIMIZED: case XDG_TOPLEVEL_REQ_SET_FULLSCREEN: window_set(x, LD_WINDOW_MAXIMIZE); break;
+        case XDG_TOPLEVEL_REQ_UNSET_MAXIMIZED: window_set(x, LD_WINDOW_RESTORE); break;
+        case XDG_TOPLEVEL_REQ_UNSET_FULLSCREEN: window_set(x, x->restored ? LD_WINDOW_RESTORE : LD_WINDOW_MAXIMIZE); break;
+        case XDG_TOPLEVEL_REQ_SET_MINIMIZED: window_set(x, LD_WINDOW_MINIMIZE); break;
+        default: break;
+        }
         break;
+    }
     case IF_XDG_POPUP: {
         struct xdg *x = o->data;
         if (op == XDG_POPUP_REQ_DESTROY) {
@@ -2256,7 +2339,7 @@ static void client_new(int fd) {
 // ------------------------------------------------------------------ commands from other threads
 
 enum cmd_kind { CMD_MOTION, CMD_BUTTON, CMD_AXIS, CMD_RELATIVE, CMD_KEY, CMD_RESIZE, CMD_CLOSE, CMD_REDRAW, CMD_HW_RELEASED,
-                CMD_HW_PRESENTED, CMD_NATIVE, CMD_PAD };
+                CMD_HW_PRESENTED, CMD_NATIVE, CMD_PAD, CMD_WINDOW };
 
 // ------------------------------------------------------------------ the game controller
 
@@ -2472,6 +2555,14 @@ static void run_commands(void) {
             if (top && top->role) ev(top->role, XDG_TOPLEVEL_EVT_CLOSE, "");
             break;
         }
+        case CMD_WINDOW:
+            for (struct xdg *t = toplevels; t; t = t->next) {
+                if (t->id == (uint32_t)m->a) {
+                    window_set(t, (int)m->b);
+                    break;
+                }
+            }
+            break;
         }
     }
 }
@@ -2543,6 +2634,7 @@ int ld_start(const char *path, int width, int height, const char *keymap, size_t
     ncmds = 0;
     dirty = false;
     __atomic_store_n(&window_count, 0, __ATOMIC_RELAXED);
+    windows_text[0] = 0;
     if (strlen(path) >= sizeof sock_path) return -ENAMETOOLONG;
     W = width > 0 ? width : 1280;
     H = height > 0 ? height : 720;
@@ -2622,6 +2714,14 @@ void ld_pad(int type, int code, int value) { cmd_push(CMD_PAD, (double)((type <<
 int ld_pointer_locked(void) { return __atomic_load_n(&locked_now, __ATOMIC_RELAXED); }
 void ld_key(int key, int pressed) { cmd_push(CMD_KEY, key, pressed); }
 void ld_close_focused(void) { cmd_push(CMD_CLOSE, 0, 0); }
+void ld_window(int id, int action) { cmd_push(CMD_WINDOW, id, action); }
+
+int ld_windows(char *buf, size_t size) {
+    pthread_mutex_lock(&windows_lock);
+    int n = snprintf(buf, size, "%s", windows_text);
+    pthread_mutex_unlock(&windows_lock);
+    return n;
+}
 
 void ld_set_platform(const struct ld_platform *p) { platform = *p; }
 

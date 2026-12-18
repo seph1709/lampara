@@ -52,6 +52,11 @@ natively ([ADR-0021](docs/adr/0021-native-speed.md)).
 - **Graphical desktops:** a native Wayland compositor inside the app, with Xwayland for X11
   desktops such as XFCE. No VNC and no second app
   ([ADR-0022](docs/adr/0022-native-display-server.md)).
+- **Windows from the terminal:** headed Playwright, Selenium, Puppeteer, Chromium and Firefox
+  open their windows on the phone's screen with no setup. Each window can be minimized,
+  maximized, brought back or closed, from on-screen buttons or from scripts (`lampara-ctl
+  windows`). Headless runs work as before
+  ([ADR-0026](docs/adr/0026-windows-for-terminal-programs.md)).
 - **Docker:** `lampara-docker` serves Docker's API on `/run/docker.sock`, so the official `docker`
   CLI and `docker compose` work unchanged. It pulls images from registries and runs containers
   in a runtime-level `chroot` ([ADR-0023](docs/adr/0023-docker-engine.md)).

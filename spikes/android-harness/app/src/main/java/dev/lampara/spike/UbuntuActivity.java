@@ -456,12 +456,46 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
     protected void onStart() {
         super.onStart();
         visible = true;
+        status.post(windowWatch);
     }
 
     @Override
     protected void onStop() {
         visible = false;
+        status.removeCallbacks(windowWatch);
         super.onStop();
+    }
+
+    /**
+     * A program in a terminal put a window on screen (a browser Playwright or Selenium opened,
+     * one asked to show over the control channel): the window screen opens (ADR-0026).
+     */
+    private final Runnable windowWatch = new Runnable() {
+        @Override
+        public void run() {
+            if (displayLoaded) {
+                Display.Window w = Display.shown(Display.windows());
+                if (w != null && w.id != Display.seenShown) {
+                    Display.seenShown = w.id;
+                    startActivity(new Intent(UbuntuActivity.this, DisplayActivity.class).putExtra(DisplayActivity.WINDOWS, true));
+                }
+            }
+            status.postDelayed(this, 500);
+        }
+    };
+
+    /**
+     * The display server for the terminals' programs (ADR-0026), so their windows come up with
+     * no setup: until one connects, only a socket and a waiting thread.
+     */
+    private void serveWindows(File root) {
+        try {
+            int[] size = displaySize(this);
+            Display.serveIdle(root, size[0], size[1], readAsset("keymap.xkb"));
+            displayLoaded = true;
+        } catch (Throwable e) {
+            // no windows for terminal programs; the terminal works as ever
+        }
     }
 
     /**
@@ -929,6 +963,10 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         }
         m.section("Linux")
                 .row("Distributions", here ? distro.name + (sizeText(distro).isEmpty() ? "" : " \u00b7 " + sizeText(distro)) : "Install or manage systems", () -> showDistros(false));
+        int windows = displayLoaded ? Display.windows().size() : 0;
+        if (windows > 0) {
+            m.row("Windows", windows + " open", () -> startActivity(new Intent(this, DisplayActivity.class).putExtra(DisplayActivity.WINDOWS, true)));
+        }
         if (shell) {
             m.row("Desktop", "XFCE, full screen", this::openDesktop)
                     .row("Update packages", distro.update.split(" ")[0] + " update and upgrade", () -> runCommand(asAdmin(distro.update)));
@@ -1459,6 +1497,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
             homes.put(d.id, (user == null ? User.ROOT : user).home);
             s.start(loader, argv, env, cwd);
             keepRunning(true);
+            serveWindows(root);
             bootServices(root, loader, linuxEnv(root)); // services run as root, with root's environment
             if (s == session) showStatus();
         } catch (Throwable e) { // UnsatisfiedLinkError too: the terminal library is missing
@@ -1623,6 +1662,12 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
                 // /sys/fs/cgroup: the cgroup view Lampara's Docker engine keeps (its memory
                 // controller; empty until the engine runs). Android gives apps no cgroups.
                 "LAMPARA_CGROUP=/run/lampara-cgroup",
+                // Programs' windows on the phone's screen with no setup (ADR-0026): Lampara's
+                // display server, which runs while a terminal does. Chromium 140+ (Playwright,
+                // Selenium, Puppeteer), Firefox and GTK take Wayland in a Wayland session;
+                // Electron before 38 with its hint. Headless programs never connect.
+                "WAYLAND_DISPLAY=" + Display.RUN_DIR + "/wayland-0", "XDG_SESSION_TYPE=wayland",
+                "ELECTRON_OZONE_PLATFORM_HINT=auto",
             };
     }
 
@@ -2093,7 +2138,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
             }
             return;
         }
-        if (displayLoaded && Display.running() && !Display.serving(root)) {
+        if (displayLoaded && Display.running() && !Display.serving(root) && (Display.sessionAlive() || Display.windowCount() > 0)) {
             // One desktop at a time: opening this one closes the other and its windows.
             String other = desktopOf != null ? desktopOf.name + "'s" : "The other";
             new Sheet(this, "Close " + (desktopOf != null ? desktopOf.name + "'s" : "the other") + " desktop?")
@@ -2261,6 +2306,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         super.onResume();
         if (storageAllowed()) linkStorageEverywhere();
         refreshHome(); // sessions may have ended, or a system been added, while away
+        if (session != null && session.running()) serveWindows(rootfs()); // closing a desktop stops it
     }
 
     /** ~/storage in every installed system: allowing it is the app's switch, not one system's. */
@@ -2816,6 +2862,11 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
             copyAsset("lampara-open", f);
             f.setExecutable(true, false);
         }
+        // The control channel from scripts: lampara-ctl windows, lampara-ctl window ID minimize
+        // (Control.java).
+        File ctl = new File(bin, "lampara-ctl");
+        copyAsset("guest/" + abi + "/lampara-ctl", ctl);
+        ctl.setExecutable(true, false);
         File log = new File(bin, "lampara-desktop-log");
         copyAsset("lampara-desktop-log", log);
         log.setExecutable(true, false);
@@ -2853,6 +2904,12 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
             write(new File(profile, "lampara-path.sh"),
                     "# Lampara: its tools (sudo when the real one is not installed, lampara-open), last in PATH.\n"
                     + "case \":$PATH:\" in *:/.lampara/bin:*) ;; *) PATH=\"$PATH:/.lampara/bin\"; export PATH ;; esac\n");
+            // Windows on the phone's screen (ADR-0026), unless a desktop's display is set.
+            write(new File(profile, "lampara-display.sh"),
+                    "# Lampara: programs' windows on the phone's screen, unless a desktop's display is set.\n"
+                    + "if [ -z \"$DISPLAY\" ] && [ -z \"$WAYLAND_DISPLAY\" ]; then\n"
+                    + "    export WAYLAND_DISPLAY=" + Display.RUN_DIR + "/wayland-0 XDG_SESSION_TYPE=wayland ELECTRON_OZONE_PLATFORM_HINT=auto\n"
+                    + "fi\n");
         }
     }
 

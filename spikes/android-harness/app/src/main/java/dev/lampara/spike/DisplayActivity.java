@@ -31,12 +31,23 @@ import android.widget.TextView;
  *
  * <p>Touch works as a touch screen does: a tap clicks where the finger is, a drag drags (a
  * selection, a window, a scroll bar), a long press is a right click, two fingers scroll. A
- * mouse and a hardware keyboard work as on a computer. Two small buttons: the on-screen
- * keyboard, and back to the terminal (the desktop keeps running).
+ * mouse and a hardware keyboard work as on a computer. Small buttons in a corner: the windows,
+ * the on-screen keyboard, and the window on screen minimized, maximized or restored, or closed
+ * (ADR-0026). Back returns to the terminal; everything keeps running.
+ *
+ * <p>Also the screen for the windows the terminals' programs open (Chromium, Playwright,
+ * Selenium, Firefox; {@link #WINDOWS}): it opens when one comes up and closes when none is
+ * left on screen.
  */
 public final class DisplayActivity extends Activity implements SurfaceHolder.Callback {
     /** A game screen rather than the desktop: the game's id, name and stick keys (Games). */
     static final String GAME = "game", GAME_NAME = "game_name", GAME_KEYS = "game_keys", GAME_PAD = "game_pad";
+    /** Opened for a terminal program's window, not the desktop: without windows it closes. */
+    static final String WINDOWS = "windows";
+    private boolean forWindows;
+    private TextView maximize;
+    /** Until when the screen stays open with no window on it: a window asked to show is on its way. */
+    private long holdUntil;
     private DesktopView view;
     private TextView status;
     private android.widget.ScrollView statusBox;
@@ -71,6 +82,7 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
         root.addView(hw, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         game = getIntent().getStringExtra(GAME);
         gameName = getIntent().getStringExtra(GAME_NAME);
+        forWindows = getIntent().getBooleanExtra(WINDOWS, false);
         if (game != null) {
             // The game's controls over everything; they take every touch.
             pad = new GamePad(this, getIntent().getStringExtra(GAME_KEYS), getIntent().getBooleanExtra(GAME_PAD, false));
@@ -123,9 +135,21 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
                 view.postDelayed(this, 1000);
                 return;
             }
-            int windows = Display.windowCount();
-            long secs = (android.os.SystemClock.uptimeMillis() - openedAt) / 1000;
-            if (windows > 0) {
+            java.util.List<Display.Window> windows = Display.windows();
+            Display.Window shown = Display.shown(windows);
+            Display.seenShown = shown == null ? 0 : shown.id;
+            long now = android.os.SystemClock.uptimeMillis();
+            long secs = (now - openedAt) / 1000;
+            if (shown == null && now >= holdUntil && (!windows.isEmpty() || forWindows)) {
+                // Every window minimized or closed: back to the terminal, as on a computer
+                // with nothing left on its screen.
+                finish();
+                return;
+            }
+            if (shown != null) {
+                statusBox.setVisibility(View.GONE);
+                maximize.setText(shown.maximized ? "\u2750" : "\u25A1");
+            } else if (now < holdUntil) {
                 statusBox.setVisibility(View.GONE);
             } else {
                 statusBox.setVisibility(View.VISIBLE);
@@ -141,12 +165,14 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
                 if (!alive || secs >= 40) t.append(Display.logs());
                 status.setText(t);
             }
-            view.postDelayed(this, 1000);
+            view.postDelayed(this, 500);
         }
     };
 
     /** The game screen's status: starting, or why it stopped; it closes when the game quits. */
     private void gameTick() {
+        Display.Window w = Display.shown(Display.windows());
+        Display.seenShown = w == null ? 0 : w.id; // not a new window for the terminal's watch
         boolean alive = game.equals(Games.running());
         int windows = Display.windowCount();
         if (alive && windows > 0) {
@@ -232,18 +258,48 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
         super.onBackPressed(); // back to the terminal; the desktop keeps running
     }
 
-    /** Keyboard and close, small and see-through in a corner. */
+    /** Windows, keyboard, minimize, maximize and close, small and see-through in a corner. */
     private View controls() {
         LinearLayout bar = new LinearLayout(this);
         int pad = Theme.dp(this, 6);
         bar.setPadding(pad, pad, pad, pad);
+        bar.addView(control("\u2630", "Windows", v -> showWindows()));
         bar.addView(control("⌨", "Keyboard", v -> {
             InputMethodManager im = getSystemService(InputMethodManager.class);
             view.requestFocus();
             im.toggleSoftInput(InputMethodManager.SHOW_FORCED, 0);
         }));
-        bar.addView(control("✕", "Close the desktop", v -> confirmClose()));
+        bar.addView(control("\u2014", "Minimize: the window keeps running", v -> {
+            Display.Window w = Display.shown(Display.windows());
+            if (w != null) Display.window(w.id, Display.MINIMIZE);
+        }));
+        maximize = control("\u25A1", "Maximize or restore", v -> {
+            Display.Window w = Display.shown(Display.windows());
+            if (w != null) Display.window(w.id, w.maximized ? Display.RESTORE : Display.MAXIMIZE);
+        });
+        bar.addView(maximize);
+        bar.addView(control("✕", "Close the window", v -> {
+            Display.Window w = Display.shown(Display.windows());
+            if (w == null && !Display.sessionAlive()) finish();
+            else if (w == null || w.desktop()) confirmClose();
+            else Display.window(w.id, Display.CLOSE);
+        }));
         return bar;
+    }
+
+    /** The windows, to put one on screen; a minimized one comes back. */
+    private void showWindows() {
+        Sheet s = new Sheet(this, "Windows");
+        for (Display.Window w : Display.windows()) {
+            String name = w.desktop() ? "Desktop" : w.title.isEmpty() ? "Window " + w.id : w.title;
+            s.row(name, w.shown ? "On screen" : w.hidden ? "Minimized" : null, () -> show(w.id));
+        }
+        s.row("Back to the terminal", "The windows keep running", this::finish).show();
+    }
+
+    private void show(int id) {
+        Display.window(id, Display.SHOW);
+        holdUntil = android.os.SystemClock.uptimeMillis() + 1500;
     }
 
     private TextView control(String glyph, String description, View.OnClickListener l) {
@@ -287,6 +343,11 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
         Capture.setScreen(this);
         immersive();
         if (openedAt == 0) openedAt = android.os.SystemClock.uptimeMillis();
+        if (game == null) {
+            // Opened again with every window minimized: the top one comes back.
+            java.util.List<Display.Window> ws = Display.windows();
+            if (!ws.isEmpty() && Display.shown(ws) == null) show(ws.get(ws.size() - 1).id);
+        }
         view.removeCallbacks(tick);
         view.post(tick);
         if (pad != null) pad.sensors(true);

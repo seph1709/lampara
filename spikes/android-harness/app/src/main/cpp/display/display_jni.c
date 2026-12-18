@@ -11,6 +11,8 @@
 //   void motion(float x, float y); void button(int code, boolean down)
 //   void axis(float dx, float dy); void key(int code, boolean down)
 //   void closeFocused(); int windowCount(); long frameCount()
+//   byte[] windowList()                 (ld_windows' text, UTF-8: titles are the programs')
+//   void window(int id, int action)     (ld_window)
 //   void stop()                         (ends the server; every client is disconnected)
 #include "display.h"
 #include "audio.h"
@@ -401,4 +403,21 @@ JNIEXPORT jlong JNICALL Java_dev_lampara_spike_Display_frameCount(JNIEnv *env, j
 JNIEXPORT jint JNICALL Java_dev_lampara_spike_Display_windowCount(JNIEnv *env, jclass cls) {
     (void)env; (void)cls;
     return ld_window_count();
+}
+
+// Bytes, not a jstring: NewStringUTF refuses titles with 4-byte UTF-8 (emoji).
+JNIEXPORT jbyteArray JNICALL Java_dev_lampara_spike_Display_windowList(JNIEnv *env, jclass cls) {
+    (void)cls;
+    char buf[8192];
+    int n = ld_windows(buf, sizeof buf);
+    if (n < 0) n = 0;
+    if (n >= (int)sizeof buf) n = sizeof buf - 1;
+    jbyteArray out = (*env)->NewByteArray(env, n);
+    if (out) (*env)->SetByteArrayRegion(env, out, 0, n, (const jbyte *)buf);
+    return out;
+}
+
+JNIEXPORT void JNICALL Java_dev_lampara_spike_Display_window(JNIEnv *env, jclass cls, jint id, jint action) {
+    (void)env; (void)cls;
+    ld_window(id, action);
 }

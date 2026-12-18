@@ -7,8 +7,9 @@ import java.io.File;
 /**
  * Lampara's display server (src/main/cpp/display): a Wayland compositor in the app's process,
  * listening inside the distribution at /tmp/.lampara-display/wayland-0, and the desktop session
- * drawn through it (desktop.sh: XFCE on rootful Xwayland). Both belong to the process, as the
- * shells do: leaving the desktop screen keeps the desktop running.
+ * drawn through it (desktop.sh: XFCE on rootful Xwayland), and the windows the terminals'
+ * programs open (ADR-0026). Both belong to the process, as the shells do: leaving the desktop
+ * screen keeps the desktop running.
  */
 final class Display {
     static {
@@ -40,9 +41,58 @@ final class Display {
     static native void closeFocused();
     static native int windowCount();
     static native long frameCount();
+    // The windows (ld_windows): "ID FLAGS TITLE" lines, UTF-8.
+    private static native byte[] windowList();
+    // Acts on a window (ld_window): one of SHOW .. CLOSE.
+    static native void window(int id, int action);
+
+    /** window()'s actions, in ld_window's order (also the control channel's words). */
+    static final int SHOW = 0, MINIMIZE = 1, MAXIMIZE = 2, RESTORE = 3, CLOSE = 4;
+    static final java.util.List<String> ACTIONS = java.util.Arrays.asList("show", "minimize", "maximize", "restore", "close");
 
     /** Linux input codes. */
     static final int BTN_LEFT = 0x110, BTN_RIGHT = 0x111, BTN_MIDDLE = 0x112;
+
+    /** A window on the display server: one line of windowList(). */
+    static final class Window {
+        final int id;
+        final boolean shown, hidden, maximized;
+        final String title, line;
+
+        Window(String line) {
+            this.line = line;
+            String[] p = line.split(" ", 3);
+            id = Integer.parseInt(p[0]);
+            shown = p[1].charAt(0) == 's';
+            hidden = p[1].charAt(1) == 'h';
+            maximized = p[1].charAt(2) == 'm';
+            title = p.length > 2 ? p[2] : "";
+        }
+
+        /** The desktop's own window: rootful Xwayland, titled "Xwayland on :1". */
+        boolean desktop() {
+            return sessionAlive() && (title.isEmpty() || title.startsWith("Xwayland"));
+        }
+    }
+
+    /** The windows, bottom to top; none while no server runs. */
+    static java.util.List<Window> windows() {
+        java.util.List<Window> out = new java.util.ArrayList<>();
+        if (!running()) return out;
+        for (String l : new String(windowList(), java.nio.charset.StandardCharsets.UTF_8).split("\n")) {
+            if (!l.isEmpty()) out.add(new Window(l));
+        }
+        return out;
+    }
+
+    /** The window on screen, or null. */
+    static Window shown(java.util.List<Window> ws) {
+        for (Window w : ws) if (w.shown) return w;
+        return null;
+    }
+
+    /** The window the user last had on screen (0: none): another one coming up opens the screen. */
+    static volatile int seenShown;
 
     // The running server and session (one per process).
     private static File serverRoot;
@@ -98,6 +148,14 @@ final class Display {
         width = w;
         height = h;
         Control.start(dir);
+    }
+
+    /**
+     * The server for the terminals' programs (ADR-0026), unless one runs: a desktop open in
+     * another system keeps its own.
+     */
+    static synchronized void serveIdle(File root, int w, int h, byte[] keymap) throws java.io.IOException {
+        if (serverRoot == null) serve(root, w, h, keymap);
     }
 
     /** Where the desktop's logs are: the app's (desktop.sh's output) and the session's own. */

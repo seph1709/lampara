@@ -26,6 +26,12 @@ import java.nio.charset.StandardCharsets;
  *   type TEXT                     the text as key presses (the US layout)
  *   shot                          the phone's screen to /tmp/.lampara-display/screen.png
  *                                 (Android asks the user to allow capture, once a session)
+ *   windows                       the windows, bottom to top: "ok", then for each a tab and
+ *                                 "ID FLAGS TITLE"; FLAGS s on screen, h minimized, m maximized
+ *                                 ('-' where not)
+ *   window ID show|minimize|maximize|restore|close
+ *                                 one window put on screen, hidden (it runs on), filling the
+ *                                 screen or three quarters of it, or asked to close
  *
  * Each command is answered with one line: "ok ...", or "error ...".
  */
@@ -184,6 +190,17 @@ final class Control {
             }
             case "shot":
                 return Capture.shot(new File(dir, "screen.png"));
+            case "windows": {
+                StringBuilder b = new StringBuilder("ok");
+                for (Display.Window w : Display.windows()) b.append('\t').append(w.line);
+                return b.toString();
+            }
+            case "window": {
+                int action = Display.ACTIONS.indexOf(a[2]);
+                if (action < 0) return "error unknown action: " + a[2] + " (" + String.join(", ", Display.ACTIONS) + ")";
+                Display.window(Integer.parseInt(a[1]), action);
+                return "ok";
+            }
             default:
                 return "error unknown command: " + a[0];
         }

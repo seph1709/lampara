@@ -78,6 +78,14 @@ void ld_key(int key, int pressed);
 // Asks the focused window to close (xdg_toplevel.close).
 void ld_close_focused(void);
 
+// The windows, bottom to top, one line each: "ID FLAGS TITLE\n". FLAGS are three letters:
+// 's' shown (the one on screen) or '-', 'h' hidden (minimized) or '-', 'm' maximized or '-'
+// (restored: three quarters of the output, centred). Returns what snprintf would.
+int ld_windows(char *buf, size_t size);
+// Acts on window ID: shown on top, hidden (it runs on), maximized, restored, or asked to close.
+enum { LD_WINDOW_SHOW, LD_WINDOW_MINIMIZE, LD_WINDOW_MAXIMIZE, LD_WINDOW_RESTORE, LD_WINDOW_CLOSE };
+void ld_window(int id, int action);
+
 // Number of mapped windows, and of frames shown so far, for the platform's status.
 int ld_window_count(void);
 long ld_frame_count(void);

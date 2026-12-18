@@ -25,7 +25,8 @@ at `/tmp/.lampara-display/wayland-0`. The runtime already translates Unix socket
   the Android Surface's buffer (`ANativeWindow`, RGBA). The buffer is the desktop's own
   resolution and the system scales it to the screen in hardware.
 - **Windows:** a kiosk, as a phone screen wants. The focused window fills the output, its
-  popups and subsurfaces are composed over it.
+  popups and subsurfaces are composed over it. (ADR-0026 adds minimized and restored windows,
+  for the terminal's programs.)
 - **Desktops:** X11 desktops run on **rootful Xwayland** (`assets/desktop.sh`): one Wayland
   window holding the whole X screen, inside which XFCE manages its own windows. Xwayland runs
   with `-shm` (Android gives Linux programs no GPU). Only Xwayland sees `WAYLAND_DISPLAY`; the

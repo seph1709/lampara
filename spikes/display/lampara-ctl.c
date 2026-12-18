@@ -1,6 +1,7 @@
-// lampara-ctl: one command to the desktop's control channel (Control.java), its answer printed.
-//   lampara-ctl tap 640 300 | lampara-ctl type hello | lampara-ctl shot | lampara-ctl size
-// Built static (arm64): $NDK/.../aarch64-linux-android29-clang -O2 -static -o lampara-ctl lampara-ctl.c
+// lampara-ctl: one command to the display's control channel (Control.java), its answer printed
+// (a tab in it as a new line: `windows` gives one window a line).
+//   lampara-ctl windows | lampara-ctl window 3 minimize | lampara-ctl tap 640 300 | lampara-ctl shot
+// Shipped in /.lampara/bin (spikes/build-apk.sh builds it static for each ABI).
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -35,6 +36,8 @@ int main(int argc, char **argv) {
         if (memchr(reply, '\n', got)) break;
     }
     reply[got > 0 ? got : 0] = 0;
+    for (char *c = reply; *c; c++)
+        if (*c == '\t') *c = '\n';
     fputs(reply, stdout);
     return strncmp(reply, "ok", 2) != 0;
 }

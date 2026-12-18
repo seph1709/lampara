@@ -2,7 +2,8 @@
 // into memory instead of an Android Surface, driven by commands on stdin, one per line:
 //
 //   move X Y | down BTN | up BTN | click X Y | scroll DY | key CODE | type TEXT
-//   wait MS | windows | shot FILE.ppm | resize W H | restart | quit
+//   wait MS | windows | list | window ID show|minimize|maximize|restore|close
+//   shot FILE.ppm | resize W H | restart | quit
 //
 // Build: cc -O2 -o headless headless.c ../android-harness/app/src/main/cpp/display/display.c
 //          -I../android-harness/app/src/main/cpp/display -lpthread -lm
@@ -152,6 +153,17 @@ int main(int argc, char **argv) {
             sleep_ms(atoi(rest));
         } else if (!strcmp(cmd, "windows")) {
             printf("windows %d\n", ld_window_count());
+        } else if (!strcmp(cmd, "list")) {
+            char buf[8192];
+            ld_windows(buf, sizeof buf);
+            printf("%s.\n", buf);
+        } else if (!strcmp(cmd, "window")) {
+            static const char *actions[] = {"show", "minimize", "maximize", "restore", "close"};
+            int id = 0;
+            char act[16] = {0};
+            sscanf(rest, "%d %15s", &id, act);
+            for (int i = 0; i < 5; i++)
+                if (!strcmp(act, actions[i])) ld_window(id, i);
         } else if (!strcmp(cmd, "shot")) {
             shot(rest);
         } else if (!strcmp(cmd, "resize")) {
