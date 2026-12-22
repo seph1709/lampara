@@ -36,6 +36,11 @@ import java.nio.charset.StandardCharsets;
  *                                 one window put on screen, hidden (it runs on), filling the
  *                                 screen or three quarters of it, or asked to close
  *
+ *   natural COMMAND               tap, move, drag, scroll, key and type as a hand does them
+ *                                 (Hand.java): the pointer travels, scrolls slow down, keys take
+ *                                 their time; other commands are unchanged. Long texts take long,
+ *                                 and other commands wait for them
+ *
  * Each command is answered with one line, "ok ..." or "error ...", once it is done. Commands
  * from several programs run one at a time.
  */
@@ -150,28 +155,44 @@ final class Control {
     }
 
     private static final Object ONE = new Object();
+    private static final java.util.Random RANDOM = new java.util.Random();
+
+    /** The pointer to a point: at once, or the way a hand moves it. */
+    private static void move(float x, float y, boolean natural) {
+        if (natural && Display.running()) {
+            float[] from = Display.pointer();
+            for (float[] p : Hand.path(from[0], from[1], x, y, RANDOM)) {
+                pause((long) p[2]);
+                Display.motion(p[0], p[1]);
+            }
+        } else {
+            Display.motion(x, y);
+        }
+    }
 
     private static String run(String line) {
         String[] a = line.trim().split("\\s+");
         if (a[0].isEmpty()) return "ok";
+        boolean natural = a[0].equals("natural") && a.length > 1;
+        String[] command = natural ? java.util.Arrays.copyOfRange(a, 1, a.length) : a;
         synchronized (ONE) {
-            String reply = run(a, line);
+            String reply = run(command, line, natural);
             return Display.running() && Display.sync() != 0 ? "error the display server does not answer" : reply;
         }
     }
 
-    private static String run(String[] a, String line) {
+    private static String run(String[] a, String line, boolean natural) {
         switch (a[0]) {
             case "size":
                 return "ok " + Display.width + " " + Display.height;
             case "move":
-                Display.motion(Float.parseFloat(a[1]), Float.parseFloat(a[2]));
+                move(Float.parseFloat(a[1]), Float.parseFloat(a[2]), natural);
                 return "ok";
             case "tap":
-                Display.motion(Float.parseFloat(a[1]), Float.parseFloat(a[2]));
-                pause(20);
+                move(Float.parseFloat(a[1]), Float.parseFloat(a[2]), natural);
+                pause(natural ? Hand.hold(RANDOM) : 20);
                 Display.button(Display.BTN_LEFT, true);
-                pause(40);
+                pause(natural ? Hand.hold(RANDOM) : 40);
                 Display.button(Display.BTN_LEFT, false);
                 return "ok";
             case "down":
@@ -185,9 +206,15 @@ final class Control {
                 float x2 = Float.parseFloat(a[3]), y2 = Float.parseFloat(a[4]);
                 long ms = a.length > 5 ? Long.parseLong(a[5]) : 300;
                 int steps = (int) Math.max(2, ms / 16);
-                Display.motion(x1, y1);
-                pause(20);
+                move(x1, y1, natural);
+                pause(natural ? Hand.hold(RANDOM) : 20);
                 Display.button(Display.BTN_LEFT, true);
+                if (natural) {
+                    move(x2, y2, true);
+                    pause(Hand.hold(RANDOM));
+                    Display.button(Display.BTN_LEFT, false);
+                    return "ok";
+                }
                 for (int i = 1; i <= steps; i++) {
                     pause(ms / steps);
                     Display.motion(x1 + (x2 - x1) * i / steps, y1 + (y2 - y1) * i / steps);
@@ -196,11 +223,18 @@ final class Control {
                 return "ok";
             }
             case "scroll":
-                Display.axis(0, Float.parseFloat(a[1]));
+                if (!natural) {
+                    Display.axis(0, Float.parseFloat(a[1]));
+                    return "ok";
+                }
+                for (float[] p : Hand.scroll(Float.parseFloat(a[1]), RANDOM)) {
+                    pause((long) p[1]);
+                    Display.axis(0, p[0]);
+                }
                 return "ok";
             case "key":
                 Display.key(Integer.parseInt(a[1]), true);
-                pause(30);
+                pause(natural ? Hand.hold(RANDOM) : 30);
                 Display.key(Integer.parseInt(a[1]), false);
                 return "ok";
             case "keydown":
@@ -219,8 +253,10 @@ final class Control {
                     int[] k = Keys.forChar(ch);
                     if (k[1] != 0) Display.key(Keys.SHIFT, true);
                     Display.key(k[0], true);
+                    if (natural) pause(Hand.hold(RANDOM));
                     Display.key(k[0], false);
                     if (k[1] != 0) Display.key(Keys.SHIFT, false);
+                    if (natural) pause(Hand.gap(ch, RANDOM));
                     // The server's queue holds 1024 events; programs get time to keep up.
                     if (++n % 32 == 0) {
                         Display.sync();

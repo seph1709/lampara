@@ -60,6 +60,29 @@ Agents drive these windows while the phone is locked or another app is in front.
 - **A command is answered once it is done** (`ld_sync`), or with an error. `lampara-ctl` gives up
   after `LAMPARA_TIMEOUT` seconds (30) with exit code 3.
 
+## Addendum (2026-12-22): a normal browser, and a hand's input
+
+A browser an agent drives should be the browser a person would use: started plainly, with the
+phone's own fonts, time zone and connection, and moved by a pointer that travels.
+
+- **`lampara-ctl --natural COMMAND`** (or `LAMPARA_NATURAL=1`) taps, moves, drags, scrolls, holds
+  keys and types as a hand does (`Hand.java`). The default stays immediate: scripts and games rely
+  on it. Natural typing takes about 0.15 s a character, and other commands wait for it.
+- **`lampara-browser open`** starts the installed browser with no automation in it; `lampara-ctl`
+  drives it from outside through the display server. `lampara-browser check` opens a local page
+  that lists what websites see and what to fix, with the result in the window's title.
+- **`lampara-browser setup`** installs fonts and tzdata. Without tzdata `TZ` is an offset, and
+  Chromium guesses a city from it: Asia/Singapore on a phone in Manila.
+- **`lampara-browser camoucat`** installs Camoucat, for Playwright scripts. It is optional and not
+  part of the APK.
+- **Not included:** solving CAPTCHAs, and signing requests as a bot (Web Bot Auth). Cloudflare asks
+  that signing keys stay on servers the operator runs, so a key does not belong in the app.
+- **Checked** on desktop Linux in the test harness, not on a phone: Chromium 161 opened this way
+  passed deviceandbrowserinfo.com and BrowserScan's bot tests. bot.sannysoft.com flagged only the
+  missing WebGL, and CreepJS gave 0% headless, 0% stealth and 50% "like headless".
+- **Still open:** no GPU for browsers (ADR-0022). Chromium reports no WebGL and Firefox llvmpipe,
+  which sites can see.
+
 ## Consequences
 
 - Checked on desktop Linux with the compositor in the test harness (`spikes/display/headless.c`,

@@ -63,6 +63,8 @@ void ld_resize(int width, int height);
 // Input, in logical pixels. Buttons are Linux input codes (BTN_LEFT 0x110, BTN_RIGHT 0x111,
 // BTN_MIDDLE 0x112); keys are Linux input key codes (KEY_A 30, ...).
 void ld_pointer_motion(double x, double y);
+// Where the pointer is, after the motion sent before.
+void ld_pointer(double *x, double *y);
 void ld_pointer_button(int button, int pressed);
 void ld_pointer_axis(double dx, double dy); // scroll, in pixels: positive is down / right
 // Raw motion in output pixels (a camera drag, the gyroscope): relative-pointer clients get it

@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Browser check</title>
+<!-- What websites see of this browser (lampara-browser check). Nothing leaves the page. The
+     window's title carries the result, so `lampara-ctl windows` shows it. -->
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 15px/1.45 system-ui, sans-serif; max-width: 860px; margin: 0 auto; padding: 16px; }
+  h1 { font-size: 20px; margin: 0; }
+  p { margin: 4px 0 12px; }
+  table { width: 100%; border-collapse: collapse; }
+  td { padding: 6px 8px 6px 0; border-top: 1px solid color-mix(in srgb, currentColor 18%, transparent); vertical-align: top; overflow-wrap: anywhere; }
+  td:first-child { width: 44px; font-weight: 600; }
+  td:nth-child(2) { width: 150px; }
+  .fix { font-weight: 600; }
+  #pad { border: 1px solid; border-radius: 8px; padding: 12px; margin: 12px 0; }
+  #pad input { font: inherit; padding: 6px; width: 60%; }
+</style>
+<h1>Browser check</h1>
+<p id="sum">Checking…</p>
+<div id="pad">Input test: move here, click the box and type a few words.<br><input id="text" aria-label="Input test" autocomplete="off"></div>
+<table id="rows"></table>
+<script>
+const results = {};
+function show(name, ok, seen, fix) {
+  results[name] = {ok, seen, fix};
+  const rows = document.getElementById('rows');
+  rows.textContent = '';
+  for (const [n, r] of Object.entries(results)) {
+    const tr = rows.insertRow();
+    tr.insertCell().textContent = r.ok ? 'OK' : 'Fix';
+    tr.insertCell().textContent = n;
+    const c = tr.insertCell();
+    c.textContent = r.seen;
+    if (!r.ok) {
+      tr.cells[0].className = 'fix';
+      c.append(document.createElement('br'), r.fix);
+    }
+  }
+  const bad = Object.entries(results).filter(([, r]) => !r.ok).map(([n]) => n);
+  document.title = 'Browser check: ' + (bad.length ? 'fix ' + bad.join(', ') : 'all OK');
+  document.getElementById('sum').textContent = bad.length ? bad.length + ' to fix: ' + bad.join(', ') + '.' : 'All OK. Sites also judge speed, history and the connection, which a page cannot check.';
+}
+
+const ua = navigator.userAgent;
+const traces = Object.getOwnPropertyNames(window).filter(k => /playwright|__pw|puppeteer|selenium|cdc_|webdriver/i.test(k));
+show('Automation', !navigator.webdriver && !traces.length && !/Headless/.test(ua),
+  'webdriver ' + navigator.webdriver + (traces.length ? ', ' + traces.join(' ') : ''),
+  'A script started this browser. Use lampara-browser open and drive it with lampara-ctl.');
+
+const os = s => /Android/.test(s) ? 'Android' : /Win/.test(s) ? 'Windows' : /Mac/.test(s) ? 'Mac' : /Linux/.test(s) ? 'Linux' : '?';
+show('System', os(ua) === os(navigator.platform), ua + ' · ' + navigator.platform, 'The browser names two different systems. Remove any user agent override.');
+
+let renderer = 'no WebGL';
+const gl = document.createElement('canvas').getContext('webgl');
+if (gl) {
+  const x = gl.getExtension('WEBGL_debug_renderer_info');
+  renderer = gl.getParameter(x ? x.UNMASKED_RENDERER_WEBGL : gl.RENDERER);
+}
+show('Graphics', !!gl && !/swiftshader|llvmpipe|softpipe|software/i.test(renderer), renderer,
+  'No graphics card: pages are drawn by the CPU. Browsers in Lampara have no access to the phone\'s GPU yet (ADR-0022).');
+
+const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+show('Time zone', !!zone && !/^(Etc\/|UTC|GMT)/.test(zone) && location.hash !== '#no-tzdata',
+  zone + (location.hash === '#no-tzdata' ? ', guessed from the clock: no time zone data installed' : ''), 'Run lampara-browser setup, then open a new terminal.');
+
+show('Language', navigator.languages.length > 0, navigator.languages.join(', ') || 'none', 'Set a language in the browser\'s settings.');
+
+const m = document.createElement('canvas').getContext('2d');
+const width = f => { m.font = '40px ' + f; return m.measureText('mmmMMMwwwlli10Oo@').width; };
+const fonts = ['DejaVu Sans', 'Liberation Sans', 'Liberation Serif', 'Liberation Mono', 'Noto Sans', 'Noto Serif', 'Noto Sans CJK JP', 'Noto Color Emoji', 'Ubuntu', 'Cantarell']
+  .filter(f => ['monospace', 'serif', 'sans-serif'].some(g => width(`"${f}", ${g}`) !== width(g)));
+show('Fonts', fonts.length >= 5, fonts.length + ' of 10 usual Linux fonts: ' + (fonts.join(', ') || 'none'), 'Run lampara-browser setup.');
+
+show('Screen', outerWidth > 0 && outerWidth <= screen.width && outerHeight <= screen.height,
+  `screen ${screen.width}×${screen.height}, window ${outerWidth}×${outerHeight}, page ${innerWidth}×${innerHeight}`,
+  'The window is larger than the screen: a script set its size.');
+
+try {
+  const w = new Worker(URL.createObjectURL(new Blob(['postMessage([navigator.userAgent, navigator.platform, navigator.hardwareConcurrency].join())'])));
+  w.onmessage = e => show('Background scripts', e.data === [ua, navigator.platform, navigator.hardwareConcurrency].join(),
+    e.data === [ua, navigator.platform, navigator.hardwareConcurrency].join() ? 'same answers as the page' : e.data, 'A tool changed the page\'s answers but not the workers\'.');
+} catch (e) { /* no workers from files here: nothing to compare */ }
+
+// The input test: a way with many points that is not one straight line, and uneven typing.
+let way = [], keys = [];
+addEventListener('mousemove', e => { way.push([e.clientX, e.clientY, e.isTrusted]); });
+addEventListener('mousedown', () => {
+  const p = way;
+  way = [];
+  const [a, b] = [p[0], p[p.length - 1]];
+  const far = a ? Math.hypot(b[0] - a[0], b[1] - a[1]) : 0;
+  const off = far ? Math.max(...p.map(q => Math.abs((b[0] - a[0]) * (a[1] - q[1]) - (a[0] - q[0]) * (b[1] - a[1])) / far)) : 0;
+  show('Pointer', p.length >= 8 && off > 1 && p.every(q => q[2]), `${p.length} points, up to ${off.toFixed(1)} px off a straight line`,
+    'The pointer jumped or moved in a straight line. Use lampara-ctl --natural tap.');
+});
+addEventListener('keydown', e => {
+  keys.push(e.timeStamp);
+  if (keys.length < 8) return;
+  const gaps = keys.slice(1).map((t, i) => t - keys[i]), mean = gaps.reduce((s, g) => s + g) / gaps.length;
+  const spread = Math.sqrt(gaps.reduce((s, g) => s + (g - mean) ** 2, 0) / gaps.length);
+  show('Typing', mean > 40 && spread > 10, `${mean.toFixed(0)} ms a key, varying by ${spread.toFixed(0)} ms`,
+    'Faster or more even than a hand. Use lampara-ctl --natural type.');
+});
+</script>
+</html>

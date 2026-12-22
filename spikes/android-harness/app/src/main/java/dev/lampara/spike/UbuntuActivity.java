@@ -2905,6 +2905,11 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         File ctl = new File(bin, "lampara-ctl");
         copyAsset("guest/" + abi + "/lampara-ctl", ctl);
         ctl.setExecutable(true, false);
+        // The browser helper and the page it opens (lampara-browser check).
+        File browser = new File(bin, "lampara-browser");
+        copyAsset("lampara-browser", browser);
+        browser.setExecutable(true, false);
+        copyAsset("browser-check.html", new File(tools, "browser-check.html"));
         File log = new File(bin, "lampara-desktop-log");
         copyAsset("lampara-desktop-log", log);
         log.setExecutable(true, false);

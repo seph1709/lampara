@@ -29,6 +29,8 @@ final class Display {
     static native void setHwSurface(Surface surface, int width, int height);
     static native void resize(int width, int height);
     static native void motion(float x, float y);
+    // Where the pointer is: {x, y}.
+    static native float[] pointer();
     static native void button(int code, boolean down);
     static native void axis(float dx, float dy);
     // Raw motion in desktop pixels: a game's mouse look (relative pointer), the pointer too.

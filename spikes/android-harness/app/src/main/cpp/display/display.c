@@ -2782,6 +2782,12 @@ int ld_sync(void) {
     return ok ? 0 : -ETIMEDOUT;
 }
 
+void ld_pointer(double *x, double *y) {
+    ld_sync();
+    *x = ptr_x;
+    *y = ptr_y;
+}
+
 int ld_capture(int id, uint32_t **pixels, int *width, int *height) {
     pthread_mutex_lock(&done_lock);
     int r = cmd_wait(CMD_SHOT, id) ? shot_error : -ETIMEDOUT;

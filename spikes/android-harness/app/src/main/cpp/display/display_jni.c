@@ -360,6 +360,15 @@ JNIEXPORT void JNICALL Java_dev_lampara_spike_Display_motion(JNIEnv *env, jclass
     ld_pointer_motion(x, y);
 }
 
+JNIEXPORT jfloatArray JNICALL Java_dev_lampara_spike_Display_pointer(JNIEnv *env, jclass cls) {
+    (void)cls;
+    double x, y;
+    ld_pointer(&x, &y);
+    jfloatArray a = (*env)->NewFloatArray(env, 2);
+    if (a) (*env)->SetFloatArrayRegion(env, a, 0, 2, (jfloat[]){(jfloat)x, (jfloat)y});
+    return a;
+}
+
 JNIEXPORT void JNICALL Java_dev_lampara_spike_Display_button(JNIEnv *env, jclass cls, jint code, jboolean down) {
     (void)env; (void)cls;
     ld_pointer_button(code, down);

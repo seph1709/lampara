@@ -1,0 +1,73 @@
+#!/bin/sh
+# A normal browser in Lampara, set up like one on a computer:
+#
+#   lampara-browser setup         fonts and time zone data, which a small system lacks
+#   lampara-browser open [URL]    the installed browser in its own window, with no automation
+#                                 in it; lampara-ctl drives it (shot, --natural tap, type)
+#   lampara-browser check         what websites see of that browser, and what to fix
+#   lampara-browser camoucat      installs Camoucat (a Firefox for Playwright scripts, a 1.3 GB
+#                                 download, 3 GB installed) into ~/.local/share/camoucat-venv
+
+# Ubuntu's chromium-browser and firefox only ask for snap, which cannot run here: a browser
+# counts when it can say its version.
+find_browser() {
+    for b in "$LAMPARA_BROWSER" google-chrome chromium chromium-browser firefox firefox-esr \
+        "$HOME"/.cache/ms-playwright/chromium-*/chrome-linux*/chrome; do
+        [ -n "$b" ] && command -v "$b" >/dev/null 2>&1 && "$b" --version >/dev/null 2>&1 && echo "$b" && return
+    done
+    echo "lampara-browser: no browser found. Install one (Debian: apt install chromium;" >&2
+    echo "Ubuntu: npx playwright install --with-deps chromium), or name it in LAMPARA_BROWSER." >&2
+    return 1
+}
+
+open_browser() {
+    b=$(find_browser) || exit 1
+    case "$b" in
+        *firefox*) exec "$b" "$@" ;;
+        *) exec "$b" --no-sandbox --no-first-run --no-default-browser-check "$@" ;;   # Android has no namespaces for Chromium's sandbox
+    esac
+}
+
+case "${1:-}" in
+setup)
+    if command -v apt-get >/dev/null 2>&1; then
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update && apt-get install -y --no-install-recommends tzdata fontconfig fonts-dejavu-core \
+            fonts-liberation fonts-noto-core fonts-noto-cjk fonts-noto-color-emoji
+    elif command -v pacman >/dev/null 2>&1; then
+        pacman -Sy --needed --noconfirm tzdata fontconfig ttf-dejavu ttf-liberation noto-fonts noto-fonts-cjk noto-fonts-emoji
+    elif command -v dnf >/dev/null 2>&1; then
+        dnf install -y tzdata fontconfig dejavu-sans-fonts liberation-fonts google-noto-sans-fonts \
+            google-noto-sans-cjk-ttc-fonts google-noto-emoji-color-fonts
+    elif command -v apk >/dev/null 2>&1; then
+        apk add tzdata fontconfig font-dejavu font-liberation font-noto font-noto-cjk font-noto-emoji
+    else
+        echo "lampara-browser: install tzdata and the DejaVu, Liberation and Noto fonts (with CJK and emoji)" >&2
+        exit 1
+    fi && echo "Done. Open a new terminal, so the time zone's name is used."
+    ;;
+open)
+    shift
+    open_browser "$@"
+    ;;
+check)
+    # Without tzdata TZ is an offset ("<+08>-8"), and browsers guess a city from it.
+    case "$TZ" in "<"*) note="#no-tzdata" ;; *) note="" ;; esac
+    open_browser "file://$(dirname "$(readlink -f "$0")")/../browser-check.html$note"
+    ;;
+camoucat)
+    venv="$HOME/.local/share/camoucat-venv"
+    python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null || {
+        echo "lampara-browser: Camoucat needs Python 3.11 or newer" >&2
+        exit 1
+    }
+    python3 -m venv "$venv" && "$venv/bin/pip" install -q "camoucat==0.5.12" && "$venv/bin/camoucat" fetch &&
+        { "$venv/bin/playwright" install-deps firefox ||   # Debian and Ubuntu only
+            echo "lampara-browser: if it does not start, install the libraries Firefox needs (GTK 3, ALSA)" >&2; } &&
+        echo "Done. Run Playwright scripts with $venv/bin/python (from camoucat.sync_api import Camoucat)."
+    ;;
+*)
+    sed -n '2,/^$/s/^# \{0,1\}//p' "$0" >&2
+    exit 2
+    ;;
+esac
