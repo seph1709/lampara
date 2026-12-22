@@ -1409,13 +1409,24 @@ fn owner_by_name(dirfd: usize, name: usize) -> Option<(u32, u32)> {
         }
         return owner_by_name(dirfd, b".\0".as_ptr() as usize);
     }
-    let fd = sys6(nr::OPENAT, [dirfd, name, (O_PATH | O_CLOEXEC | O_NOFOLLOW) as usize, 0, 0, 0]);
-    if fd < 0 {
+    // One call by name: opening the file, reading the record through /proc and closing it were
+    // three, half the cost of every stat relative to a directory (spikes/regress/bench_stat.c).
+    let mut path = PathBuf::new();
+    let at = if dirfd as isize as i32 == AT_FDCWD {
+        name
+    } else {
+        fd_link(dirfd as i32, &mut path).ok()?;
+        // SAFETY: the guest's NUL-terminated name (`kernel_name` read it).
+        let n = unsafe { core::ffi::CStr::from_ptr(name as *const core::ffi::c_char) }.to_bytes();
+        path.push(b"/").and_then(|_| path.push(n)).ok()?;
+        path.as_ptr()
+    };
+    let mut v = [0u8; 24];
+    let n = sys6(nr::LGETXATTR, [at, OWNER_XATTR.as_ptr() as usize, v.as_mut_ptr() as usize, v.len(), 0, 0]);
+    if n <= 0 {
         return None;
     }
-    let o = stored_owner(fd as i32);
-    let _ = sys::close(fd as i32);
-    o
+    parse_owner(&v[..n as usize])
 }
 
 /// Neither a regular file nor a directory: no user attribute is possible.
@@ -3064,8 +3075,17 @@ mod linkcopy {
     static mut OSEEN: [[u64; 4]; SLOTS] = [[0; 4]; SLOTS];
     static mut CSEEN: [[u64; 4]; SLOTS] = [[0; 4]; SLOTS];
 
+    /// Held for a few stats at most. After a second its holder is a thread this process does
+    /// not have (it was forked while another thread held the lock): the lock is taken over.
     fn lock() {
+        let mut since = 0;
         while LOCK.compare_exchange_weak(false, true, Acquire, Relaxed).is_err() {
+            let now = super::now_ms();
+            if since == 0 {
+                since = now;
+            } else if now - since > 1000 {
+                return;
+            }
             core::hint::spin_loop();
         }
     }

@@ -991,7 +991,14 @@ static ROOT_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBoo
 /// rootfs's own path in it (`p[len]` is the `/` after it).
 fn inside_root(root_fd: i32, p: &[u8]) -> Option<usize> {
     let (dev, ino) = file_id(root_fd, b"\0".as_ptr(), AT_EMPTY_PATH)?;
+    // The wait is bounded: a child forked while another thread held the lock has it held for
+    // ever (spikes/regress/fork_lock.c). The path is then read without the cache.
+    let mut tries = 0;
     while ROOT_LOCK.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        tries += 1;
+        if tries == 1000 {
+            return inside_root_uncached(root_fd, p);
+        }
         core::hint::spin_loop();
     }
     // SAFETY: under ROOT_LOCK.
@@ -1001,11 +1008,22 @@ fn inside_root(root_fd: i32, p: &[u8]) -> Option<usize> {
         c.dev = dev;
         c.ino = ino;
     }
-    let r = &c.path[..c.len];
-    let ok = c.len > 1 && p.len() > r.len() && p.starts_with(r) && p[r.len()] == b'/';
-    let len = r.len();
+    let r = under(&c.path[..c.len], p);
     ROOT_LOCK.store(false, Ordering::Release);
-    ok.then_some(len)
+    r
+}
+
+#[inline(never)]
+fn inside_root_uncached(root_fd: i32, p: &[u8]) -> Option<usize> {
+    let mut buf = [0u8; PATH_MAX];
+    let n = link_of(root_fd, &mut buf)?;
+    under(&buf[..n], p)
+}
+
+/// The length of `root` when `p` lies under it.
+fn under(root: &[u8], p: &[u8]) -> Option<usize> {
+    let n = root.len();
+    (n > 1 && p.len() > n && p.starts_with(root) && p[n] == b'/').then_some(n)
 }
 
 #[inline(never)]

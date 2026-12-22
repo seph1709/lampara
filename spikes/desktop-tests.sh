@@ -46,6 +46,7 @@ mkdir -p "$RFS/etc/systemd/system"
 printf '[Unit]\nDescription=Lampara test service\n[Service]\nEnvironment="W=up"\nExecStart=/bin/sh -c "echo $W; exec sleep 300"\nRestart=always\nRestartSec=0.2\n' > "$RFS/etc/systemd/system/lampara-test.service"
 cc -O2 -static -o "$RFS/tmp/.t-alt" "$ROOT/spikes/regress/altstack_nested.c" || exit 1
 cc -O2 -static -pthread -o "$RFS/tmp/.t-race" "$ROOT/spikes/regress/rename_race.c" || exit 1
+cc -O2 -static -pthread -o "$RFS/tmp/.t-forklock" "$ROOT/spikes/regress/fork_lock.c" || exit 1
 cc -O2 -static -o "$RFS/tmp/.t-legacy" "$ROOT/spikes/regress/legacy_calls.c" || exit 1
 LEGACY_NATIVE="$("$RFS/tmp/.t-legacy")"
 cc -O2 -static -o "$RFS/tmp/.t-flags" "$ROOT/spikes/regress/path_flags.c" || exit 1
@@ -128,6 +129,7 @@ runtime_checks() {
   check "[$mode] exec from a posix_spawn child's 32 KiB stack, as glibc gives (make, build tools)" 0 "spawned" "${G[@]}" /bin/sh -c '/tmp/.t-spawn 32 /bin/echo spawned'
   check "[$mode] exec of a #! script through a symlinked interpreter path" 0 "script-ok" "${G[@]}" /bin/bash -c 'printf "#!/usr/bin/env sh\necho script-ok\n" > /tmp/.t-sh && chmod +x /tmp/.t-sh && /tmp/.t-spawn 32 /tmp/.t-sh; rm -f /tmp/.t-sh'
   check "[$mode] interfaces listed when netlink is restricted as on Android 11+" 0 "$IFA_NATIVE" env LAMPARA_NETLINK_LIKE_ANDROID=1 "${G[@]}" /tmp/.t-ifa
+  check "[$mode] a child forked by a program with threads never waits for a lock they held" 0 "ok" "${G[@]}" /tmp/.t-forklock
   check "[$mode] opens through a '..' link survive renames elsewhere (openat2 EAGAIN is retried)" 0 "failed opens: 0" "${G[@]}" /tmp/.t-race
   check "[$mode] x86_64's older calls Android refuses get their replacements (dup2: tar -z)" 0 "$LEGACY_NATIVE" "${G[@]}" /tmp/.t-legacy
   check "[$mode] path calls keep their flags: empty path, nofollow, renameat2 modes (as native)" 0 "$FLAGS_NATIVE" "${G[@]}" /tmp/.t-flags
