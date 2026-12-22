@@ -31,6 +31,7 @@ public final class SessionService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        Handoff.context = getApplicationContext();
         NotificationManager nm = getSystemService(NotificationManager.class);
         if (nm != null && nm.getNotificationChannel(CHANNEL) == null) {
             NotificationChannel ch = new NotificationChannel(CHANNEL, "Running shell", NotificationManager.IMPORTANCE_LOW);
@@ -74,6 +75,8 @@ public final class SessionService extends Service {
 
     @Override
     public void onDestroy() {
+        Handoff.context = null;
+        Handoff.answer(false);
         if (wake != null && wake.isHeld()) wake.release();
         if (wifi != null && wifi.isHeld()) wifi.release();
         super.onDestroy();

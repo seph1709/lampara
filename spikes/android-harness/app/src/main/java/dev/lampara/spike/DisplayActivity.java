@@ -46,6 +46,7 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
     static final String WINDOWS = "windows";
     private boolean forWindows;
     private TextView maximize;
+    private LinearLayout question;
     /** Until when the screen stays open with no window on it: a window asked to show is on its way. */
     private long holdUntil;
     private DesktopView view;
@@ -91,6 +92,8 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
         root.addView(statusView(), new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
         root.addView(game != null ? gameControls() : controls(), new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
                 game != null ? Gravity.TOP | Gravity.END : Gravity.BOTTOM | Gravity.END));
+        question = Handoff.bar(this, this::finish);
+        root.addView(question, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.CENTER_HORIZONTAL));
         setContentView(root);
         immersive();
         view.requestFocus();
@@ -135,6 +138,7 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
                 view.postDelayed(this, 1000);
                 return;
             }
+            Handoff.refresh(question);
             java.util.List<Display.Window> windows = Display.windows();
             Display.Window shown = Display.shown(windows);
             Display.seenShown = shown == null ? 0 : shown.id;

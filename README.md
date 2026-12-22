@@ -56,7 +56,8 @@ natively ([ADR-0021](docs/adr/0021-native-speed.md)).
   open their windows with no setup, in the background or on the phone's screen. Each window can be minimized,
   maximized, brought back or closed, from on-screen buttons or from scripts (`lampara-ctl
   windows`). `lampara-browser` opens a normal browser and checks what websites see of it, and
-  `lampara-ctl --natural` moves, scrolls and types as a hand does. Headless runs work as before
+  `lampara-ctl --natural` moves, scrolls and types as a hand does. `lampara-ctl ask` hands a step, such as signing
+  in, to you through a notification and waits until you are done. Headless runs work as before
   ([ADR-0026](docs/adr/0026-windows-for-terminal-programs.md)).
 - **Docker:** `lampara-docker` serves Docker's API on `/run/docker.sock`, so the official `docker`
   CLI and `docker compose` work unchanged. It pulls images from registries and runs containers

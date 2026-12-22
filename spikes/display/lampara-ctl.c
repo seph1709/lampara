@@ -19,6 +19,8 @@ static const char USAGE[] =
     "  shot [ID]                      a picture of the window: /tmp/.lampara-display/screen.png\n"
     "  size | tap X Y | move X Y | drag X1 Y1 X2 Y2 [MS] | scroll DY\n"
     "  down|up [left|right|middle]\n"
+    "  ask MESSAGE                    a step for the person at the phone, in the window on screen: a\n"
+    "                                 notification opens it; waits for Done (LAMPARA_TIMEOUT, 600)\n"
     "  --natural COMMAND ...          tap, move, drag, scroll, key or type the way a hand does (or LAMPARA_NATURAL=1)\n"
     "  type TEXT | key CODE | keydown CODE | keyup CODE      Linux key codes: 28 Enter, 1 Esc\n"
     "Prints \"ok ...\" (exit 0) or \"error ...\" (exit 1); exit 3: no answer in LAMPARA_TIMEOUT seconds (30; more for natural typing).\n";
@@ -50,6 +52,11 @@ int main(int argc, char **argv) {
     if (!path) path = "/tmp/.lampara-display/control";
     const char *limit = getenv("LAMPARA_TIMEOUT");
     struct timeval wait = {.tv_sec = limit && atoi(limit) > 0 ? atoi(limit) : 30};
+    int ask = !strcmp(argv[1], "ask"), limit_s = limit && atoi(limit) > 0 ? atoi(limit) : 600;
+    if (ask) {
+        natural = 0;
+        wait.tv_sec = limit_s + 5; // the app's own answer comes first
+    }
     if (natural) // typing takes about 0.2 s a character
         for (int i = 1; i < argc; i++) wait.tv_sec += (time_t)strlen(argv[i]) / 3;
     struct sockaddr_un sa = {.sun_family = AF_UNIX};
@@ -62,10 +69,11 @@ int main(int argc, char **argv) {
     // One line: the arguments joined; a new line inside one is sent as 0x1e.
     size_t n = 0;
     for (int i = 1; i < argc; i++) n += strlen(argv[i]) + 1;
-    char *line = malloc(n + sizeof "natural "), *at = line;
+    char *line = malloc(n + sizeof "natural  2147483647 "), *at = line;
     if (!line) return failed("malloc");
     if (natural) at += sprintf(at, "natural ");
-    for (int i = 1; i < argc; i++) at += sprintf(at, i > 1 ? " %s" : "%s", argv[i]);
+    if (ask) at += sprintf(at, "ask %d%s", limit_s, argc > 2 ? " " : "");
+    for (int i = ask ? 2 : 1; i < argc; i++) at += sprintf(at, i > (ask ? 2 : 1) ? " %s" : "%s", argv[i]);
     for (char *c = line; c < at; c++)
         if (*c == '\n' || *c == '\r') *c = 0x1e;
     *at++ = '\n';

@@ -77,6 +77,12 @@ phone's own fonts, time zone and connection, and moved by a pointer that travels
   Chromium guesses a city from it: Asia/Singapore on a phone in Manila.
 - **`lampara-browser camoucat`** installs Camoucat, for Playwright scripts. It is optional and not
   part of the APK.
+- **`lampara-ctl ask MESSAGE`** hands a step to the person at the phone: signing in, a code, a
+  website's check for humans. A notification opens the window, a bar over it says what to do, and
+  the script goes on after Done (`Handoff.java`).
+- **What `--natural` is not:** a way past behaviour checks. Cloudflare's Precursor judges a whole
+  session and names curves with added noise as a sign of bots. It is for pages that react to
+  movement; where a site checks for a human, `ask` for one.
 - **Not included:** solving CAPTCHAs, and signing requests as a bot (Web Bot Auth). Cloudflare asks
   that signing keys stay on servers the operator runs, so a key does not belong in the app.
 - **Checked** on desktop Linux in the test harness, not on a phone: Chromium 161 opened this way

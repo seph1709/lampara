@@ -36,6 +36,8 @@ import java.nio.charset.StandardCharsets;
  *                                 one window put on screen, hidden (it runs on), filling the
  *                                 screen or three quarters of it, or asked to close
  *
+ *   ask SECONDS MESSAGE           the person at the phone is asked to do a step in the window on
+ *                                 screen (Handoff.java): "ok done", or an error
  *   natural COMMAND               tap, move, drag, scroll, key and type as a hand does them
  *                                 (Hand.java): the pointer travels, scrolls slow down, keys take
  *                                 their time; other commands are unchanged. Long texts take long,
@@ -173,6 +175,11 @@ final class Control {
     private static String run(String line) {
         String[] a = line.trim().split("\\s+");
         if (a[0].isEmpty()) return "ok";
+        // Not under the lock: other commands go on while the person is asked.
+        if (a[0].equals("ask")) {
+            String[] q = line.trim().split("\\s+", 3);
+            return Handoff.ask(q.length > 2 ? q[2].replace('\u001e', ' ') : "", Long.parseLong(q[1]));
+        }
         boolean natural = a[0].equals("natural") && a.length > 1;
         String[] command = natural ? java.util.Arrays.copyOfRange(a, 1, a.length) : a;
         synchronized (ONE) {
