@@ -1,0 +1,5 @@
+# The scripts and settings here run on Linux: always LF, also in a checkout on Windows (an APK
+# built from one would carry shell scripts bash cannot read).
+* text=auto eol=lf
+spikes/android-harness/app/src/test/resources/terminal/top.bin -text
+spikes/android-harness/gradlew.bat -text
