@@ -23,9 +23,12 @@ import java.nio.charset.StandardCharsets;
  *   drag X1 Y1 X2 Y2 [MS]         pressed at the first point, moved, released at the second
  *   scroll DY                     pixels, positive down
  *   key CODE | keydown CODE | keyup CODE    Linux key codes (KEY_ENTER 28, KEY_ESC 1, ...)
- *   type TEXT                     the text as key presses (the US layout)
- *   shot                          the phone's screen to /tmp/.lampara-display/screen.png
- *                                 (Android asks the user to allow capture, once a session)
+ *   type TEXT                     the text as key presses (the US layout; the character 0x1e
+ *                                 stands for a new line, as lampara-ctl sends it)
+ *   shot [ID]                     the window on screen, or window ID (minimized too), to
+ *                                 /tmp/.lampara-display/screen.png. Works in the background and
+ *                                 with the phone locked. A window drawn by the GPU needs the
+ *                                 phone's screen instead: Android asks the user to allow capture
  *   windows                       the windows, bottom to top: "ok", then for each a tab and
  *                                 "ID FLAGS TITLE"; FLAGS s on screen, h minimized, m maximized
  *                                 ('-' where not)
@@ -33,7 +36,8 @@ import java.nio.charset.StandardCharsets;
  *                                 one window put on screen, hidden (it runs on), filling the
  *                                 screen or three quarters of it, or asked to close
  *
- * Each command is answered with one line: "ok ...", or "error ...".
+ * Each command is answered with one line, "ok ..." or "error ...", once it is done. Commands
+ * from several programs run one at a time.
  */
 final class Control {
     private Control() {}
@@ -66,7 +70,11 @@ final class Control {
                 try {
                     c = mine.accept();
                 } catch (IOException e) {
-                    return;   // stopped
+                    synchronized (Control.class) {
+                        if (server != mine) return;   // stopped
+                    }
+                    pause(200);   // e.g. out of descriptors: the channel lives on
+                    continue;
                 }
                 Thread w = new Thread(() -> serve(c), "lampara-control-client");
                 w.setDaemon(true);
@@ -96,7 +104,7 @@ final class Control {
             while ((line = in.readLine()) != null) {
                 String reply;
                 try {
-                    reply = run(line.trim());
+                    reply = run(line);
                 } catch (RuntimeException e) {
                     reply = "error " + e;
                 }
@@ -105,6 +113,24 @@ final class Control {
             }
         } catch (IOException ignored) {
         }
+    }
+
+    private static String shot(int id) {
+        int[] r = Display.capture(id);
+        File out = new File(dir, "screen.png");
+        if (r[0] == -android.system.OsConstants.ENOTSUP) return Capture.shot(out);
+        if (r[0] == -android.system.OsConstants.ENOENT) return id == 0 ? "error no window on screen" : "error no window " + id;
+        if (r[0] < 0) return "error capture failed (errno " + -r[0] + ")";
+        android.graphics.Bitmap b = android.graphics.Bitmap.createBitmap(r, 2, r[0], r[0], r[1], android.graphics.Bitmap.Config.ARGB_8888);
+        File tmp = new File(out.getPath() + ".part");
+        try (OutputStream f = new java.io.FileOutputStream(tmp)) {
+            b.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, f);
+        } catch (IOException e) {
+            return "error " + e;
+        }
+        if (!tmp.renameTo(out)) return "error cannot write " + out;
+        UbuntuActivity.ownerAccess(out);
+        return "ok " + r[0] + " " + r[1] + " " + Display.RUN_DIR + "/screen.png";
     }
 
     private static int button(String[] a, int i) {
@@ -123,9 +149,18 @@ final class Control {
         }
     }
 
+    private static final Object ONE = new Object();
+
     private static String run(String line) {
-        if (line.isEmpty()) return "ok";
-        String[] a = line.split("\\s+");
+        String[] a = line.trim().split("\\s+");
+        if (a[0].isEmpty()) return "ok";
+        synchronized (ONE) {
+            String reply = run(a, line);
+            return Display.running() && Display.sync() != 0 ? "error the display server does not answer" : reply;
+        }
+    }
+
+    private static String run(String[] a, String line) {
         switch (a[0]) {
             case "size":
                 return "ok " + Display.width + " " + Display.height;
@@ -175,21 +210,27 @@ final class Control {
                 Display.key(Integer.parseInt(a[1]), false);
                 return "ok";
             case "type": {
-                String text = line.length() > 5 ? line.substring(5) : "";
+                String text = line.substring(Math.min(line.length(), line.indexOf("type") + 5)).replace('\u001e', '\n');
+                for (char ch : text.toCharArray()) {
+                    if (Keys.forChar(ch) == null) return "error no key for '" + ch + "' (US layout); nothing was typed";
+                }
+                int n = 0;
                 for (char ch : text.toCharArray()) {
                     int[] k = Keys.forChar(ch);
-                    if (k == null) continue;
                     if (k[1] != 0) Display.key(Keys.SHIFT, true);
                     Display.key(k[0], true);
-                    pause(15);
                     Display.key(k[0], false);
                     if (k[1] != 0) Display.key(Keys.SHIFT, false);
-                    pause(15);
+                    // The server's queue holds 1024 events; programs get time to keep up.
+                    if (++n % 32 == 0) {
+                        Display.sync();
+                        pause(16);
+                    }
                 }
                 return "ok";
             }
             case "shot":
-                return Capture.shot(new File(dir, "screen.png"));
+                return shot(a.length > 1 ? Integer.parseInt(a[1]) : 0);
             case "windows": {
                 StringBuilder b = new StringBuilder("ok");
                 for (Display.Window w : Display.windows()) b.append('\t').append(w.line);
@@ -198,7 +239,9 @@ final class Control {
             case "window": {
                 int action = Display.ACTIONS.indexOf(a[2]);
                 if (action < 0) return "error unknown action: " + a[2] + " (" + String.join(", ", Display.ACTIONS) + ")";
-                Display.window(Integer.parseInt(a[1]), action);
+                int id = Integer.parseInt(a[1]);
+                if (Display.windows().stream().noneMatch(w -> w.id == id)) return "error no window " + id;
+                Display.window(id, action);
                 return "ok";
             }
             default:

@@ -53,7 +53,7 @@ natively ([ADR-0021](docs/adr/0021-native-speed.md)).
   desktops such as XFCE. No VNC and no second app
   ([ADR-0022](docs/adr/0022-native-display-server.md)).
 - **Windows from the terminal:** headed Playwright, Selenium, Puppeteer, Chromium and Firefox
-  open their windows on the phone's screen with no setup. Each window can be minimized,
+  open their windows with no setup, in the background or on the phone's screen. Each window can be minimized,
   maximized, brought back or closed, from on-screen buttons or from scripts (`lampara-ctl
   windows`). Headless runs work as before
   ([ADR-0026](docs/adr/0026-windows-for-terminal-programs.md)).

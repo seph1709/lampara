@@ -833,9 +833,9 @@ static void clear_on_screen(void) {
     }
 }
 
-static void layout(void) {
+// `top`: the window laid out as the one on screen.
+static void layout(struct xdg *top) {
     clear_on_screen();
-    struct xdg *top = shown_toplevel();
     if (top) {
         int w = top->gw, h = top->gh;
         if (!top->has_geom) surface_size(top->s, &w, &h);
@@ -864,6 +864,20 @@ static void layout(void) {
 static void draw_tree(struct surface *s, uint32_t *fb, int stride) {
     draw_surface(s, fb, stride);
     for (struct subsurface *k = s->kids; k; k = k->next) draw_tree(k->s, fb, stride);
+}
+
+// The output's picture with `top` on it: the background, the window and its popups.
+static void draw_window(struct xdg *top, uint32_t *fb, int stride) {
+    for (int y = 0; y < H; y++) {
+        uint32_t *row = fb + (size_t)y * stride;
+        for (int x = 0; x < W; x++) row[x] = 0xff201c1au; // the desktop behind: near black
+    }
+    if (top) draw_tree(top->s, fb, stride);
+    for (struct xdg *p = popups; p; p = p->next) {
+        struct xdg *a = p;
+        while (a && a->kind == XDG_POPUP) a = a->parent;
+        if (p->mapped && a == top) draw_tree(p->s, fb, stride);
+    }
 }
 
 // Frame callbacks answered. A CPU frame (hw false) leaves those of surfaces showing hardware
@@ -970,7 +984,7 @@ static void render(void) {
     double r0 = mono();
     dirty = false;
     hw_dirty = false;
-    layout();
+    layout(shown_toplevel());
     pthread_mutex_lock(&target_lock);
     if (have_target && render_hw()) {
         server_cost_sum += mono() - r0;
@@ -981,15 +995,7 @@ static void render(void) {
         int stride = 0;
         uint32_t *fb = target.lock(target.ctx, W, H, &stride);
         if (fb) {
-            for (int y = 0; y < H; y++) {
-                uint32_t *row = fb + (size_t)y * stride;
-                for (int x = 0; x < W; x++) row[x] = 0xff201c1au; // the desktop behind: near black
-            }
-            struct xdg *top = shown_toplevel();
-            if (top) draw_tree(top->s, fb, stride);
-            for (struct xdg *p = popups; p; p = p->next) {
-                if (p->mapped) draw_tree(p->s, fb, stride);
-            }
+            draw_window(shown_toplevel(), fb, stride);
             target.post(target.ctx);
             __atomic_add_fetch(&frame_count, 1, __ATOMIC_RELAXED);
         }
@@ -1021,7 +1027,7 @@ static bool tree_hit(struct surface *s, double x, double y, struct surface **hit
 }
 
 static struct surface *surface_at(double x, double y) {
-    layout();
+    layout(shown_toplevel());
     struct xdg *ps[64];
     int n = 0;
     for (struct xdg *p = popups; p && n < 64; p = p->next) {
@@ -1076,7 +1082,7 @@ static void pointer_motion(double x, double y) {
     ptr_x = x;
     ptr_y = y;
     struct surface *s = ptr_grab ? ptr_grab : surface_at(x, y);
-    if (ptr_grab) layout();
+    if (ptr_grab) layout(shown_toplevel());
     pointer_enter(s);
     if (!s) return;
     struct client *c = s->obj->c;
@@ -2339,7 +2345,7 @@ static void client_new(int fd) {
 // ------------------------------------------------------------------ commands from other threads
 
 enum cmd_kind { CMD_MOTION, CMD_BUTTON, CMD_AXIS, CMD_RELATIVE, CMD_KEY, CMD_RESIZE, CMD_CLOSE, CMD_REDRAW, CMD_HW_RELEASED,
-                CMD_HW_PRESENTED, CMD_NATIVE, CMD_PAD, CMD_WINDOW };
+                CMD_HW_PRESENTED, CMD_NATIVE, CMD_PAD, CMD_WINDOW, CMD_SHOT, CMD_SYNC };
 
 // ------------------------------------------------------------------ the game controller
 
@@ -2500,6 +2506,37 @@ static void cmd_push(enum cmd_kind k, double a, double b) {
     if (wake_fd >= 0) (void)!write(wake_fd, &one, sizeof one);
 }
 
+// ld_capture and ld_sync: the caller waits until the server's thread has come to its command.
+static pthread_mutex_t done_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t done_cond = PTHREAD_COND_INITIALIZER;
+static unsigned asked, done;      // commands waited for: sent, and answered
+static uint32_t *shot_pixels;     // the last picture, until its caller takes it
+static int shot_w, shot_h, shot_error;
+
+static void take_shot(int id) {
+    struct xdg *top = id ? NULL : shown_toplevel();
+    for (struct xdg *t = toplevels; id && t; t = t->next) {
+        if (t->id == (uint32_t)id && t->mapped) top = t;
+    }
+    uint32_t *px = NULL;
+    int error = 0;
+    if (!top) error = -ENOENT;
+    else if ((top->s->buf && top->s->buf->hw) || (top == shown_toplevel() && overlay_s && overlay_s->buf)) error = -ENOTSUP;
+    else if (!(px = malloc((size_t)W * H * 4))) error = -ENOMEM;
+    if (px) {
+        layout(top);
+        draw_window(top, px, W);
+        layout(shown_toplevel()); // where clicks land is the shown window's again
+    }
+    pthread_mutex_lock(&done_lock);
+    free(shot_pixels);
+    shot_pixels = px;
+    shot_w = W;
+    shot_h = H;
+    shot_error = error;
+    pthread_mutex_unlock(&done_lock);
+}
+
 static void run_commands(void) {
     struct cmd local[1024];
     pthread_mutex_lock(&cmd_lock);
@@ -2517,6 +2554,13 @@ static void run_commands(void) {
         case CMD_PAD: pad_event((int)m->a >> 16, (int)m->a & 0xffff, (int)m->b); break;
         case CMD_KEY: key_event((int)m->a, (int)m->b); break;
         case CMD_REDRAW: dirty = true; break;
+        case CMD_SHOT: take_shot((int)m->b); // fall through
+        case CMD_SYNC:
+            pthread_mutex_lock(&done_lock);
+            done = (unsigned)m->a;
+            pthread_cond_broadcast(&done_cond);
+            pthread_mutex_unlock(&done_lock);
+            break;
         case CMD_HW_RELEASED: hw_released(m->p, m->fd); break;
         case CMD_NATIVE:
             if ((int)m->a == native_w && (int)m->b == native_h) break;
@@ -2715,6 +2759,42 @@ int ld_pointer_locked(void) { return __atomic_load_n(&locked_now, __ATOMIC_RELAX
 void ld_key(int key, int pressed) { cmd_push(CMD_KEY, key, pressed); }
 void ld_close_focused(void) { cmd_push(CMD_CLOSE, 0, 0); }
 void ld_window(int id, int action) { cmd_push(CMD_WINDOW, id, action); }
+
+// Sends `k` and waits for the server's thread to run it, 5 s at most. Called and returns with
+// done_lock held.
+static bool cmd_wait(enum cmd_kind k, int arg) {
+    unsigned mine = ++asked;
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_sec += 5;
+    if (!running) return false;
+    cmd_push(k, mine, arg);
+    while ((int)(done - mine) < 0) {
+        if (pthread_cond_timedwait(&done_cond, &done_lock, &until) == ETIMEDOUT) return false;
+    }
+    return true;
+}
+
+int ld_sync(void) {
+    pthread_mutex_lock(&done_lock);
+    bool ok = cmd_wait(CMD_SYNC, 0);
+    pthread_mutex_unlock(&done_lock);
+    return ok ? 0 : -ETIMEDOUT;
+}
+
+int ld_capture(int id, uint32_t **pixels, int *width, int *height) {
+    pthread_mutex_lock(&done_lock);
+    int r = cmd_wait(CMD_SHOT, id) ? shot_error : -ETIMEDOUT;
+    if (r == 0 && !shot_pixels) r = -EAGAIN; // another caller's picture came and went meanwhile
+    if (r == 0) {
+        *pixels = shot_pixels;
+        *width = shot_w;
+        *height = shot_h;
+        shot_pixels = NULL;
+    }
+    pthread_mutex_unlock(&done_lock);
+    return r;
+}
 
 int ld_windows(char *buf, size_t size) {
     pthread_mutex_lock(&windows_lock);

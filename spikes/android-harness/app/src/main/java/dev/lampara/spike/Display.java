@@ -43,6 +43,11 @@ final class Display {
     static native long frameCount();
     // The windows (ld_windows): "ID FLAGS TITLE" lines, UTF-8.
     private static native byte[] windowList();
+    // The output with window `id` on it (0: the one on screen), without a screen: {width,
+    // height, ARGB pixels...}, or {-errno}.
+    static native int[] capture(int id);
+    // Waits until the input and window changes sent before are done: 0, or -errno.
+    static native int sync();
     // Acts on a window (ld_window): one of SHOW .. CLOSE.
     static native void window(int id, int action);
 
@@ -155,6 +160,10 @@ final class Display {
      * another system keeps its own.
      */
     static synchronized void serveIdle(File root, int w, int h, byte[] keymap) throws java.io.IOException {
+        // A server whose socket was removed (/tmp cleaned) takes no new programs: started again,
+        // unless something still uses it.
+        if (serverRoot != null && !new File(serverRoot, RUN_DIR.substring(1) + "/wayland-0").exists()
+                && windowCount() == 0 && !sessionAlive()) close();
         if (serverRoot == null) serve(root, w, h, keymap);
     }
 

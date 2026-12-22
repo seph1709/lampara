@@ -3,7 +3,7 @@
 //
 //   move X Y | down BTN | up BTN | click X Y | scroll DY | key CODE | type TEXT
 //   wait MS | windows | list | window ID show|minimize|maximize|restore|close
-//   shot FILE.ppm | resize W H | restart | quit
+//   shot FILE.ppm | capture ID FILE.ppm | screen on|off | resize W H | restart | quit
 //
 // Build: cc -O2 -o headless headless.c ../android-harness/app/src/main/cpp/display/display.c
 //          -I../android-harness/app/src/main/cpp/display -lpthread -lm
@@ -131,6 +131,22 @@ int main(int argc, char **argv) {
             ld_pointer_button(0x110, 1);
             sleep_ms(30);
             ld_pointer_button(0x110, 0);
+        } else if (!strcmp(cmd, "screen")) {
+            ld_set_target(strcmp(rest, "off") ? &t : NULL);
+        } else if (!strcmp(cmd, "capture")) {
+            int id = 0, w = 0, h = 0;
+            char path[1024] = {0};
+            sscanf(rest, "%d %1023s", &id, path);
+            uint32_t *px = NULL;
+            int e = ld_capture(id, &px, &w, &h);
+            FILE *f = e ? NULL : fopen(path, "wb");
+            if (f) {
+                fprintf(f, "P6\n%d %d\n255\n", w, h);
+                for (long i = 0; i < (long)w * h; i++) fwrite(&px[i], 1, 3, f);
+                fclose(f);
+            }
+            free(px);
+            printf("capture %d: %s\n", id, e ? strerror(-e) : "ok");
         } else if (!strcmp(cmd, "scroll")) {
             double dy = 0;
             sscanf(rest, "%lf", &dy);

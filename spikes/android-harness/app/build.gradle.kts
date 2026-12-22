@@ -22,8 +22,8 @@ android {
         // keeps every modern restriction switched on, so the spike tests the real conditions.
         minSdk = 29
         targetSdk = 36
-        versionCode = 2
-        versionName = "0.0.2-spike"
+        versionCode = 3
+        versionName = "0.0.3-spike"
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
         }

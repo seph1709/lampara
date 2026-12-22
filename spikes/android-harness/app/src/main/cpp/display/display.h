@@ -86,6 +86,14 @@ int ld_windows(char *buf, size_t size);
 enum { LD_WINDOW_SHOW, LD_WINDOW_MINIMIZE, LD_WINDOW_MAXIMIZE, LD_WINDOW_RESTORE, LD_WINDOW_CLOSE };
 void ld_window(int id, int action);
 
+// The output as it looks with window ID on it (0: the one on screen), drawn into memory: it
+// needs no screen, and the window may be minimized. *pixels is the caller's to free (R, G, B, A
+// in memory). Returns 0, -ENOENT (no such window), -ENOTSUP (it shows hardware buffers, which
+// the CPU does not read) or -ETIMEDOUT.
+int ld_capture(int id, uint32_t **pixels, int *width, int *height);
+// Waits until everything asked before (input, ld_window) has been done. 0, or -ETIMEDOUT.
+int ld_sync(void);
+
 // Number of mapped windows, and of frames shown so far, for the platform's status.
 int ld_window_count(void);
 long ld_frame_count(void);

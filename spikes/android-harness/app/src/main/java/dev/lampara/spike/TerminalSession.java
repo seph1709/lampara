@@ -15,7 +15,8 @@ import java.util.concurrent.Executors;
 /**
  * One program on a pseudo-terminal, connected to a {@link TerminalEmulator}. Output is read on
  * a background thread and applied to the emulator on the main thread once per frame, so a fast
- * program costs one redraw per frame, not one per read.
+ * program costs one redraw per frame, not one per read. With the screen off there may be no
+ * frames: a timer applies it then, so a program waiting for the terminal's answer gets it.
  */
 final class TerminalSession {
     interface Listener {
@@ -42,6 +43,11 @@ final class TerminalSession {
     private byte[] pending = new byte[1 << 16];
     private int pendingLen;
     private boolean frameScheduled;
+    /** The program waits (as on any terminal) while this much of its output is not shown yet. */
+    private static final int MAX_PENDING = 1 << 20;
+    private static final long NO_FRAME_MS = 50;
+    private final Choreographer.FrameCallback onFrame = t -> drain();
+    private final Runnable onNoFrame = this::drain;
 
     TerminalSession(int rows, int cols, TerminalEmulator.Client client, Listener listener) {
         this.listener = listener;
@@ -93,6 +99,7 @@ final class TerminalSession {
             int n;
             while ((n = in.read(buf)) > 0) {
                 synchronized (lock) {
+                    while (pendingLen >= MAX_PENDING) lock.wait();
                     if (pendingLen + n > pending.length) {
                         pending = java.util.Arrays.copyOf(pending, Math.max(pending.length * 2, pendingLen + n));
                     }
@@ -101,9 +108,10 @@ final class TerminalSession {
                     if (frameScheduled) continue;
                     frameScheduled = true;
                 }
-                main.post(() -> Choreographer.getInstance().postFrameCallback(t -> drain()));
+                main.post(() -> Choreographer.getInstance().postFrameCallback(onFrame));
+                main.postDelayed(onNoFrame, NO_FRAME_MS);
             }
-        } catch (IOException ignored) {
+        } catch (IOException | InterruptedException ignored) {
             // EIO when the program side closes: normal end of output
         }
     }
@@ -118,7 +126,10 @@ final class TerminalSession {
             pending = new byte[Math.max(1 << 16, Math.min(chunk.length, 1 << 20))];
             pendingLen = 0;
             frameScheduled = false;
+            lock.notifyAll();
         }
+        main.removeCallbacks(onNoFrame);
+        Choreographer.getInstance().removeFrameCallback(onFrame);
         if (n == 0) return;
         emulator.append(chunk, 0, n);
         listener.onScreenChanged();

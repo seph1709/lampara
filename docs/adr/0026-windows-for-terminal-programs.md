@@ -48,6 +48,18 @@ display server is already a Wayland compositor, so no X server is needed for the
   screen, `h` minimized, `m` maximized). The browsers' own automation (CDP, WebDriver) is
   untouched.
 
+## Addendum (2026-12-22): control without the screen
+
+Agents drive these windows while the phone is locked or another app is in front.
+
+- **Windows stay in the background** unless "Show programs' windows when they open" is on
+  (Settings). The menu's "Windows" opens them.
+- **`shot [ID]` draws the window in the compositor** (`ld_capture`), minimized or with no screen.
+  It used to capture the phone's screen, which needed the window screen open and the user's
+  permission. Windows drawn into hardware buffers still need that.
+- **A command is answered once it is done** (`ld_sync`), or with an error. `lampara-ctl` gives up
+  after `LAMPARA_TIMEOUT` seconds (30) with exit code 3.
+
 ## Consequences
 
 - Checked on desktop Linux with the compositor in the test harness (`spikes/display/headless.c`,

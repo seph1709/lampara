@@ -421,3 +421,29 @@ JNIEXPORT void JNICALL Java_dev_lampara_spike_Display_window(JNIEnv *env, jclass
     (void)env; (void)cls;
     ld_window(id, action);
 }
+
+// ld_capture: {width, height, pixels (ARGB)...}, or {-errno}.
+JNIEXPORT jintArray JNICALL Java_dev_lampara_spike_Display_capture(JNIEnv *env, jclass cls, jint id) {
+    (void)cls;
+    uint32_t *px = NULL;
+    int w = 0, h = 0;
+    jint head[2] = {ld_capture(id, &px, &w, &h), 0};
+    jintArray out = (*env)->NewIntArray(env, px ? 2 + w * h : 1);
+    if (out && px) {
+        for (long i = 0; i < (long)w * h; i++) {
+            uint32_t p = px[i];
+            px[i] = 0xff000000u | (p & 0xff00u) | ((p & 0xffu) << 16) | ((p >> 16) & 0xffu);
+        }
+        head[0] = w;
+        head[1] = h;
+        (*env)->SetIntArrayRegion(env, out, 2, w * h, (const jint *)px);
+    }
+    if (out) (*env)->SetIntArrayRegion(env, out, 0, px ? 2 : 1, head);
+    free(px);
+    return out;
+}
+
+JNIEXPORT jint JNICALL Java_dev_lampara_spike_Display_sync(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls;
+    return ld_sync();
+}

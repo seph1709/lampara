@@ -45,18 +45,21 @@ public final class Capture extends Service {
     private static HandlerThread thread;
     private static Activity screen;       // the desktop screen, to ask the user from
     private static boolean asked;
+    private static Activity askedFrom;
 
     /** The desktop screen is (or is no longer, null) in front: asking the user goes through it. */
     static synchronized void setScreen(Activity a) {
         screen = a;
+        if (a == null) askedFrom = null;
     }
 
     static synchronized String shot(File out) {
         if (projection == null) {
             Activity a = screen;
-            if (a == null) return "error open lampara's desktop screen first";
-            if (!asked) {
+            if (a == null) return "error this window is drawn by the GPU: open it on the phone's screen first (menu, Windows)";
+            if (!asked || a != askedFrom) { // a screen closed before the answer never gives one
                 asked = true;
+                askedFrom = a;
                 a.runOnUiThread(() -> {
                     MediaProjectionManager m = a.getSystemService(MediaProjectionManager.class);
                     a.startActivityForResult(m.createScreenCaptureIntent(), REQUEST);

@@ -468,12 +468,13 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
 
     /**
      * A program in a terminal put a window on screen (a browser Playwright or Selenium opened,
-     * one asked to show over the control channel): the window screen opens (ADR-0026).
+     * one asked to show over the control channel): the window screen opens (ADR-0026), if the
+     * user chose so. Otherwise programs' windows run in the background; the menu opens them.
      */
     private final Runnable windowWatch = new Runnable() {
         @Override
         public void run() {
-            if (displayLoaded) {
+            if (displayLoaded && setting(KEY_SHOW_WINDOWS, false)) {
                 Display.Window w = Display.shown(Display.windows());
                 if (w != null && w.id != Display.seenShown) {
                     Display.seenShown = w.id;
@@ -626,7 +627,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
                 showTab(next);
             }
             showTabCount();
-            if (tabs.stream().noneMatch(t -> t.session.running())) keepRunning(false);
+            stopIfIdle();
             return;
         }
         if (tab == current) shellExited(code);
@@ -1704,13 +1705,19 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         }
         try {
             startForegroundService(i);
+            if (!setting(KEY_ASKED_BATTERY, false)) askBattery();
         } catch (RuntimeException e) { // e.g. not allowed while in the background
             system("Could not keep running in the background: " + e.getMessage());
         }
     }
 
+    /** Ends the background service once neither a shell nor the desktop runs. */
+    private void stopIfIdle() {
+        if (tabs.stream().noneMatch(t -> t.session.running()) && !(displayLoaded && Display.sessionAlive())) keepRunning(false);
+    }
+
     private void shellExited(int code) {
-        keepRunning(false);
+        stopIfIdle();
         commandRunning = false;
         status.removeCallbacks(pulse);
         system("The shell exited (status " + code + "). Open the menu and choose Restart shell.");
@@ -2062,7 +2069,8 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
     // ------------------------------------------------------------------ settings
 
     static final String KEY_TEXT_SIZE = "text_size", KEY_HAPTICS = "haptics", KEY_EXTRA_KEYS = "extra_keys",
-            KEY_SCREEN_ON = "screen_on", KEY_NOTIFY = "notify_finished", KEY_DARK = "dark_theme";
+            KEY_SCREEN_ON = "screen_on", KEY_NOTIFY = "notify_finished", KEY_DARK = "dark_theme",
+            KEY_SHOW_WINDOWS = "show_windows", KEY_ASKED_BATTERY = "asked_battery";
     private View keysRow;
 
     boolean setting(String key, boolean dflt) {
@@ -2106,7 +2114,36 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
                 .section("While you work")
                 .toggle("Keep the screen on", setting(KEY_SCREEN_ON, false), on -> set(KEY_SCREEN_ON, on))
                 .toggle("Notify when a long command ends", setting(KEY_NOTIFY, true), on -> set(KEY_NOTIFY, on))
+                .toggle("Show programs' windows when they open", setting(KEY_SHOW_WINDOWS, false), on -> set(KEY_SHOW_WINDOWS, on))
+                .section("In the background and with the screen off")
+                .row("Battery limits", batteryFree() ? "Off for this app" : "On: Android may stop Linux. Tap to turn off", this::askBattery)
+                .row("Android 12+ program limit", "Android stops apps with more than 32 programs. Tap to copy the fix, run once from a computer", this::copyLimitFix)
                 .show();
+    }
+
+    /** Whether Android's battery limits leave the app alone (Doze, app standby). */
+    private boolean batteryFree() {
+        return getSystemService(android.os.PowerManager.class).isIgnoringBatteryOptimizations(getPackageName());
+    }
+
+    @android.annotation.SuppressLint("BatteryLife") // a terminal runs the user's long jobs with the screen off
+    private void askBattery() {
+        put(KEY_ASKED_BATTERY, true);
+        if (batteryFree()) return;
+        try {
+            startActivity(new Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    android.net.Uri.parse("package:" + getPackageName())));
+        } catch (RuntimeException e) { // no such screen on this phone
+            system("Allow Lampara to run in the background in the phone's battery settings.");
+        }
+    }
+
+    /** The phantom process limit (ADR-0018) can only be lifted over adb. */
+    private void copyLimitFix() {
+        getSystemService(android.content.ClipboardManager.class).setPrimaryClip(android.content.ClipData.newPlainText("adb",
+                "adb shell \"device_config set_sync_disabled_for_tests persistent; "
+                        + "device_config put activity_manager max_phantom_processes 2147483647\""));
+        android.widget.Toast.makeText(this, "Copied", android.widget.Toast.LENGTH_SHORT).show();
     }
 
     private void set(String key, boolean on) {
@@ -2245,6 +2282,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
             } catch (InterruptedException e) {
                 return;
             }
+            runOnUiThread(this::stopIfIdle);
             if (Display.closedByUser(p)) return;
             system("The desktop ended (status " + code + "). Its last log lines:");
             append(Display.logs());

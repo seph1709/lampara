@@ -48,7 +48,9 @@ kills child processes beyond a limit (phantom process killer). A long `apt`/`npm
 build stopped when the user switched apps, and downloads broke ("Software caused connection
 abort"). `SessionService` is a foreground service (special use: terminal), with an ongoing
 notification and a partial wake lock, started with the shell. It keeps the app's processes
-running.
+running. It also holds a Wi-Fi lock, and the app asks once to be left out of Android's battery
+limits. Terminal output is applied by a timer when the screen gives no frames, so a program that
+asks the terminal something is answered while the phone is locked.
 
 Not covered by an app:
 

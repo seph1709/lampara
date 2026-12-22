@@ -7,6 +7,7 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
@@ -19,11 +20,13 @@ import android.os.PowerManager;
  * or build stopped as soon as the user switched apps, and downloads broke ("Software caused
  * connection abort"). A foreground service, with its ongoing notification, tells Android the
  * app is doing work the user started, as terminal apps do. A partial wake lock keeps the CPU
- * running with the screen off while a shell is open.
+ * running with the screen off while a shell is open, and a Wi-Fi lock keeps the network from
+ * slowing down with it.
  */
 public final class SessionService extends Service {
     private static final String CHANNEL = "session";
     private PowerManager.WakeLock wake;
+    private WifiManager.WifiLock wifi;
 
     @Override
     public void onCreate() {
@@ -54,16 +57,25 @@ public final class SessionService extends Service {
             wake.setReferenceCounted(false);
             wake.acquire();
         }
+        WifiManager wm = getApplicationContext().getSystemService(WifiManager.class);
+        if (wm != null) {
+            wifi = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "lampara:session");
+            wifi.setReferenceCounted(false);
+            wifi.acquire();
+        }
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        return START_STICKY;
+        // Not sticky: were the process killed, its shells are gone, and a service started again
+        // without them would only show "running" and hold the wake lock.
+        return START_NOT_STICKY;
     }
 
     @Override
     public void onDestroy() {
         if (wake != null && wake.isHeld()) wake.release();
+        if (wifi != null && wifi.isHeld()) wifi.release();
         super.onDestroy();
     }
 
