@@ -70,7 +70,7 @@ session (+) and More (the menu). Below it, in order:
 2. the session chips (40dp, `1 · bash`, `2 · npm`), once there are two or more: a tap shows
    one, a long press lists them;
 3. the output, which fills the rest of the screen;
-4. the extra keys: two rows of seven keycaps.
+4. the extra keys: two rows of eight keycaps.
 
 The menu shows only what works now: no command rows unless the shell runs, no session rows
 while the system is missing or installing.
@@ -88,9 +88,9 @@ xterm-compatible emulator.
   - 256-colour and 24-bit colours are drawn as given.
 - **Cursor:** a solid INK block with its character in GROUND.
 - **Top bar:** the directory comes from OSC 7; a running command (OSC 133) names its chip.
-- **Extra keys** (44dp keycaps, 6dp radius, on RAISED): `esc tab ctrl alt / | -` over
-  `← ↓ ↑ → home end ~`, lowercase monospace. Ctrl and Alt stay armed for the next key, filled
-  in INK while armed; the arrows repeat while held.
+- **Extra keys** (44dp keycaps, 6dp radius, on RAISED): `esc tab shift ctrl alt / | -`
+  over `← ↓ ↑ → home end del ~`, lowercase monospace. Shift, Ctrl and Alt stay armed for the
+  next key, filled in INK while armed; the arrows and del repeat while held.
 
 ## Scrolling
 

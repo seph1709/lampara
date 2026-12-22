@@ -66,6 +66,10 @@ public class ShotsTest {
         a.hideHome();
         ShadowLooper.idleMainLooper();
         shot(a, "terminal-dark");
+        java.util.ArrayList<View> shift = new java.util.ArrayList<>();
+        a.getWindow().getDecorView().findViewsWithText(shift, "Shift", View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION);
+        shift.get(0).performClick();
+        shot(a, "terminal-dark-shift");
     }
 
     @Test

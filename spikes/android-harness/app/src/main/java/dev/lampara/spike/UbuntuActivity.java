@@ -65,7 +65,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
     private TerminalView term;
     private TerminalSession session;
     private View latest;
-    private TextView ctrlKey, altKey;
+    private TextView shiftKey, ctrlKey, altKey;
     private final CodeStrip strip = new CodeStrip(CodeStrip.State.SYSTEM, 1);
     private boolean commandRunning;
     private String cwd = "";
@@ -990,14 +990,14 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
     }
 
     /**
-     * The keys a phone keyboard lacks, as keycaps in two fixed rows of seven (DESIGN.md,
+     * The keys a phone keyboard lacks, as keycaps in two fixed rows of eight (DESIGN.md,
      * Terminal), nothing scrolled out of sight:
      *
-     *   esc  tab  ctrl  alt   /    |    -
-     *   left down  up  right home end   ~
+     *   esc  tab  shift ctrl  alt   /    |    -
+     *   left down  up   right home end  del   ~
      *
-     * Arrows repeat while held; every key ticks like the phone's keyboard; ctrl and alt stay
-     * armed (filled) for the next key.
+     * Arrows repeat while held; every key ticks like the phone's keyboard; shift, ctrl and alt
+     * stay armed (filled) for the next key.
      */
     private View extraKeys() {
         LinearLayout rows = new LinearLayout(this);
@@ -1007,6 +1007,8 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         LinearLayout top = keyRow(), bottom = keyRow();
         top.addView(textKey("esc", "Escape", () -> term.pressKey(KeyEvent.KEYCODE_ESCAPE), false));
         top.addView(textKey("tab", "Tab", () -> term.pressKey(KeyEvent.KEYCODE_TAB), false));
+        shiftKey = textKey("shift", "Shift", () -> { term.armShift(); onModifiersUsed(); }, false);
+        top.addView(shiftKey);
         ctrlKey = textKey("ctrl", "Control", () -> { term.armCtrl(); onModifiersUsed(); }, false);
         top.addView(ctrlKey);
         altKey = textKey("alt", "Alt", () -> { term.armAlt(); onModifiersUsed(); }, false);
@@ -1020,6 +1022,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
         bottom.addView(drawnKey(Icons.Kind.RIGHT, "Right", () -> term.pressKey(KeyEvent.KEYCODE_DPAD_RIGHT)));
         bottom.addView(textKey("home", "Home", () -> term.pressKey(KeyEvent.KEYCODE_MOVE_HOME), false));
         bottom.addView(textKey("end", "End", () -> term.pressKey(KeyEvent.KEYCODE_MOVE_END), false));
+        bottom.addView(textKey("del", "Delete", () -> term.pressKey(KeyEvent.KEYCODE_FORWARD_DEL), true));
         bottom.addView(textKey("~", "Tilde", () -> term.typeText("~"), false));
         rows.addView(top, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(KEY_ROW_DP)));
         rows.addView(bottom, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(KEY_ROW_DP)));
@@ -1098,6 +1101,7 @@ public final class UbuntuActivity extends Activity implements TerminalView.Liste
     @Override
     public void onModifiersUsed() {
         if (ctrlKey == null) return;
+        showArmed(shiftKey, term.shiftArmed(), "Shift");
         showArmed(ctrlKey, term.ctrlArmed(), "Control");
         showArmed(altKey, term.altArmed(), "Alt");
     }

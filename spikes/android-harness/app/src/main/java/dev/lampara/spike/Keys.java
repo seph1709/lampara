@@ -26,6 +26,12 @@ final class Keys {
         return null;
     }
 
+    /** What Shift makes of a character on the US layout: a to A, / to ?; others stay. */
+    static int shifted(int cp) {
+        int i = LOWER.indexOf(cp);
+        return i >= 0 && i < UPPER.length() ? UPPER.charAt(i) : Character.toUpperCase(cp);
+    }
+
     /** The Linux key code for an Android key code, or 0. */
     static int linuxKey(int k) {
         if (k >= KeyEvent.KEYCODE_A && k <= KeyEvent.KEYCODE_Z) return forChar((char) ('a' + k - KeyEvent.KEYCODE_A))[0];

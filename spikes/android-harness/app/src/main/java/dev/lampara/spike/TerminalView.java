@@ -91,7 +91,7 @@ final class TerminalView extends View {
     private final Drawable handleLeft, handleRight;
 
     // Modifiers armed from the extra-keys row, applied to the next key.
-    private boolean ctrlArmed, altArmed;
+    private boolean ctrlArmed, altArmed, shiftArmed;
 
     TerminalView(Context c) {
         super(c);
@@ -396,8 +396,10 @@ final class TerminalView extends View {
 
     void armCtrl() { ctrlArmed = !ctrlArmed; }
     void armAlt() { altArmed = !altArmed; }
+    void armShift() { shiftArmed = !shiftArmed; }
     boolean ctrlArmed() { return ctrlArmed; }
     boolean altArmed() { return altArmed; }
+    boolean shiftArmed() { return shiftArmed; }
 
     @Override
     public boolean onCheckIsTextEditor() {
@@ -456,6 +458,10 @@ final class TerminalView extends View {
             int cp = s.codePointAt(i);
             i += Character.charCount(cp);
             if (cp == '\n') cp = '\r';
+            if (shiftArmed) {
+                cp = Keys.shifted(cp);
+                shiftArmed = false;
+            }
             if (ctrlArmed) {
                 cp = ctrl(cp);
                 ctrlArmed = false;
@@ -513,6 +519,7 @@ final class TerminalView extends View {
         }
         String seq = sequence(code, e);
         if (seq != null) {
+            if (shiftArmed || (e != null && e.isShiftPressed())) { seq = shifted(seq); shiftArmed = false; }
             if (altArmed || (e != null && e.isAltPressed())) { seq = "\033" + seq; altArmed = false; }
             ctrlArmed = false;
             follow();
@@ -544,7 +551,7 @@ final class TerminalView extends View {
             case KeyEvent.KEYCODE_ENTER: case KeyEvent.KEYCODE_NUMPAD_ENTER: return "\r";
             case KeyEvent.KEYCODE_DEL: return ctrlArmed || (e != null && e.isCtrlPressed()) ? "\b" : "\u007f";
             case KeyEvent.KEYCODE_FORWARD_DEL: return "\033[3~";
-            case KeyEvent.KEYCODE_TAB: return e != null && e.isShiftPressed() ? "\033[Z" : "\t";
+            case KeyEvent.KEYCODE_TAB: return "\t";
             case KeyEvent.KEYCODE_ESCAPE: return "\033";
             case KeyEvent.KEYCODE_DPAD_UP: return t.cursorKey('A');
             case KeyEvent.KEYCODE_DPAD_DOWN: return t.cursorKey('B');
@@ -569,6 +576,14 @@ final class TerminalView extends View {
             case KeyEvent.KEYCODE_F12: return "\033[24~";
             default: return null;
         }
+    }
+
+    /** A key's sequence with Shift, as xterm sends it; Enter, Backspace and Escape have none of their own. */
+    static String shifted(String seq) {
+        if (seq.equals("\t")) return "\033[Z";
+        if (seq.length() < 3) return seq;
+        String key = seq.substring(2);
+        return key.endsWith("~") ? "\033[" + key.replace("~", ";2~") : "\033[1;2" + key;
     }
 
     /** Sends a named key from the extra-keys row (same encoding as the keyboard). */
