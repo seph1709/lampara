@@ -2,6 +2,7 @@
 # A normal browser in Lampara, set up like one on a computer:
 #
 #   lampara-browser setup         fonts and time zone data, which a small system lacks
+#   lampara-browser chrome        installs Google Chrome from Google (Debian, Ubuntu, Kali)
 #   lampara-browser open [URL]    the installed browser in its own window, with no automation
 #                                 in it; lampara-ctl drives it (shot, --natural tap, type)
 #   lampara-browser check         what websites see of that browser, and what to fix
@@ -16,7 +17,7 @@ find_browser() {
         [ -n "$b" ] && command -v "$b" >/dev/null 2>&1 && "$b" --version >/dev/null 2>&1 && echo "$b" && return
     done
     echo "lampara-browser: no browser found. Install one (Debian: apt install chromium;" >&2
-    echo "Ubuntu: npx playwright install --with-deps chromium), or name it in LAMPARA_BROWSER." >&2
+    echo "Ubuntu: lampara-browser chrome), or name it in LAMPARA_BROWSER." >&2
     return 1
 }
 
@@ -45,6 +46,20 @@ setup)
         echo "lampara-browser: install tzdata and the DejaVu, Liberation and Noto fonts (with CJK and emoji)" >&2
         exit 1
     fi && echo "Done. Open a new terminal, so the time zone's name is used."
+    ;;
+chrome)
+    command -v apt-get >/dev/null 2>&1 || {
+        echo "lampara-browser: Google ships Chrome for Debian-based systems only; install chromium here" >&2
+        exit 1
+    }
+    # The package adds Google's repository, so apt upgrade keeps Chrome current.
+    deb=$(mktemp -d)/chrome.deb && apt-get update && apt-get install -y --no-install-recommends curl ca-certificates &&
+        curl -fL -o "$deb" "https://dl.google.com/linux/direct/google-chrome-stable_current_$(dpkg --print-architecture).deb" &&
+        chmod 755 "$(dirname "$deb")" && DEBIAN_FRONTEND=noninteractive apt-get install -y "$deb" &&
+        google-chrome --version
+    status=$?
+    rm -rf "$(dirname "$deb")"
+    exit $status
     ;;
 open)
     shift

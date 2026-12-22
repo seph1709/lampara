@@ -71,6 +71,8 @@ phone's own fonts, time zone and connection, and moved by a pointer that travels
 - **`lampara-browser open`** starts the installed browser with no automation in it; `lampara-ctl`
   drives it from outside through the display server. `lampara-browser check` opens a local page
   that lists what websites see and what to fix, with the result in the window's title.
+- **`lampara-browser chrome`** installs Google Chrome from Google (arm64 and x86_64). Playwright's
+  Chromium is a "for testing" build and names itself Chromium to websites.
 - **`lampara-browser setup`** installs fonts and tzdata. Without tzdata `TZ` is an offset, and
   Chromium guesses a city from it: Asia/Singapore on a phone in Manila.
 - **`lampara-browser camoucat`** installs Camoucat, for Playwright scripts. It is optional and not
@@ -80,6 +82,8 @@ phone's own fonts, time zone and connection, and moved by a pointer that travels
 - **Checked** on desktop Linux in the test harness, not on a phone: Chromium 161 opened this way
   passed deviceandbrowserinfo.com and BrowserScan's bot tests. bot.sannysoft.com flagged only the
   missing WebGL, and CreepJS gave 0% headless, 0% stealth and 50% "like headless".
+- **Cloudflare's Turnstile Troubleshooter** (debug.challenges.cloudflare.com) passed on the same PC
+  with Chrome 159 and with Playwright's Chromium 161, both opened by `lampara-browser open`.
 - **Still open:** no GPU for browsers (ADR-0022). Chromium reports no WebGL and Firefox llvmpipe,
   which sites can see.
 
