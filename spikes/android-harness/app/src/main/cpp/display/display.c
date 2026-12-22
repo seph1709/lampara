@@ -178,7 +178,8 @@ struct client {
     struct object *pointers[8], *keyboards[8], *outputs[8], *xdg_outputs[8];
     struct object *hwbs[8];          // lampara_hardware_buffer_v1 objects, told the native size
     struct object *relptrs[8];       // zwp_relative_pointer_v1: told the pointer's raw motion
-    int npointers, nkeyboards, noutputs, nxdg_outputs, nhwbs, nrelptrs;
+    struct object *pinches[8];       // zwp_pointer_gesture_pinch_v1
+    int npointers, nkeyboards, noutputs, nxdg_outputs, nhwbs, nrelptrs, npinches;
     bool dead, want_out;
     bool hw_client;     // has hardware buffers: its requests count in the server's frame cost
     struct client *next;
@@ -241,6 +242,8 @@ static bool hw_dirty;            // only the overlay changed: no CPU frame neede
 static double ptr_x, ptr_y;
 static struct surface *ptr_focus, *ptr_grab;
 static int buttons_down;
+static uint32_t pressed_at;       // when a button last went down (now_ms)
+static bool pinching;
 static struct surface *kb_focus;
 static uint32_t keys_down[64];
 static int nkeys_down;
@@ -1131,6 +1134,7 @@ static void pointer_button(int button, int pressed) {
         }
     }
     if (pressed) {
+        pressed_at = now_ms();
         if (buttons_down++ == 0) ptr_grab = s;
     } else if (buttons_down > 0 && --buttons_down == 0) {
         ptr_grab = NULL;
@@ -1158,6 +1162,40 @@ static void pointer_axis(double dx, double dy) {
         if (dx != 0) ev(p, WL_POINTER_EVT_AXIS, "uuf", t, WL_POINTER_AXIS_HORIZONTAL_SCROLL, to_fixed(dx));
     }
     pointer_frame(c);
+}
+
+static void pointer_pan(double dx, double dy) {
+    struct surface *s = ptr_grab ? ptr_grab : surface_at(ptr_x, ptr_y);
+    pointer_enter(s);
+    if (!s) return;
+    struct client *c = s->obj->c;
+    uint32_t t = now_ms();
+    bool stop = dx == 0 && dy == 0;
+    for (int i = 0; i < c->npointers; i++) {
+        struct object *p = c->pointers[i];
+        if (p->version >= 5) ev(p, WL_POINTER_EVT_AXIS_SOURCE, "u", WL_POINTER_AXIS_SOURCE_FINGER);
+        if (dy != 0) ev(p, WL_POINTER_EVT_AXIS, "uuf", t, WL_POINTER_AXIS_VERTICAL_SCROLL, to_fixed(dy));
+        if (dx != 0) ev(p, WL_POINTER_EVT_AXIS, "uuf", t, WL_POINTER_AXIS_HORIZONTAL_SCROLL, to_fixed(dx));
+        if (stop && p->version >= 5) {
+            ev(p, WL_POINTER_EVT_AXIS_STOP, "uu", t, WL_POINTER_AXIS_VERTICAL_SCROLL);
+            ev(p, WL_POINTER_EVT_AXIS_STOP, "uu", t, WL_POINTER_AXIS_HORIZONTAL_SCROLL);
+        }
+    }
+    pointer_frame(c);
+}
+
+static void pointer_pinch(double scale) {
+    bool begin = !pinching && scale > 0;
+    if (!pinching && !begin) return;
+    pinching = scale > 0;
+    if (!ptr_focus) return;
+    struct client *c = ptr_focus->obj->c;
+    for (int i = 0; i < c->npinches; i++) {
+        struct object *p = c->pinches[i];
+        if (begin) ev(p, ZWP_POINTER_GESTURE_PINCH_V1_EVT_BEGIN, "uuou", next_serial(), now_ms(), ptr_focus->obj->id, 2u);
+        if (pinching) ev(p, ZWP_POINTER_GESTURE_PINCH_V1_EVT_UPDATE, "uffff", now_ms(), 0, 0, to_fixed(scale), 0);
+        else ev(p, ZWP_POINTER_GESTURE_PINCH_V1_EVT_END, "uui", next_serial(), now_ms(), 0);
+    }
 }
 
 static struct surface *keyboard_target(void) {
@@ -1276,6 +1314,7 @@ static const struct global GLOBALS[] = {
     {IF_WL_DATA_DEVICE_MANAGER}, {IF_XDG_WM_BASE}, {IF_WP_VIEWPORTER}, {IF_ZXDG_OUTPUT_MANAGER_V1},
     {IF_LAMPARA_HARDWARE_BUFFER_V1}, // only where the platform has hardware buffers
     {IF_ZWP_RELATIVE_POINTER_MANAGER_V1}, {IF_ZWP_POINTER_CONSTRAINTS_V1},
+    {IF_ZWP_POINTER_GESTURES_V1},
 };
 
 static bool offered(enum iface f) { return f != IF_LAMPARA_HARDWARE_BUFFER_V1 || platform.hw_import; }
@@ -1670,7 +1709,11 @@ static void req_xdg(struct client *c, struct object *o, int op, union arg *a) {
             break;
         }
         case XDG_TOPLEVEL_REQ_SET_MAXIMIZED: case XDG_TOPLEVEL_REQ_SET_FULLSCREEN: window_set(x, LD_WINDOW_MAXIMIZE); break;
-        case XDG_TOPLEVEL_REQ_UNSET_MAXIMIZED: window_set(x, LD_WINDOW_RESTORE); break;
+        case XDG_TOPLEVEL_REQ_UNSET_MAXIMIZED:
+            // Only as the answer to a press (its title bar's button): a script that sets the
+            // window's size would leave it small on the phone's screen.
+            window_set(x, x->restored || now_ms() - pressed_at < 1000 ? LD_WINDOW_RESTORE : LD_WINDOW_MAXIMIZE);
+            break;
         case XDG_TOPLEVEL_REQ_UNSET_FULLSCREEN: window_set(x, x->restored ? LD_WINDOW_RESTORE : LD_WINDOW_MAXIMIZE); break;
         case XDG_TOPLEVEL_REQ_SET_MINIMIZED: window_set(x, LD_WINDOW_MINIMIZE); break;
         default: break;
@@ -1797,6 +1840,18 @@ static void req_other(struct client *c, struct object *o, int op, union arg *a) 
         break;
     case IF_ZWP_RELATIVE_POINTER_V1:
         if (op == ZWP_RELATIVE_POINTER_V1_REQ_DESTROY) destroy_obj(o);
+        break;
+    case IF_ZWP_POINTER_GESTURES_V1:
+        if (op == ZWP_POINTER_GESTURES_V1_REQ_GET_SWIPE_GESTURE) {
+            new_obj(c, a[0].u, IF_ZWP_POINTER_GESTURE_SWIPE_V1, 1, NULL); // never sent
+        } else if (op == ZWP_POINTER_GESTURES_V1_REQ_GET_PINCH_GESTURE) {
+            struct object *p = new_obj(c, a[0].u, IF_ZWP_POINTER_GESTURE_PINCH_V1, 1, NULL);
+            if (p && c->npinches < 8) c->pinches[c->npinches++] = p;
+        }
+        break;
+    case IF_ZWP_POINTER_GESTURE_SWIPE_V1:
+    case IF_ZWP_POINTER_GESTURE_PINCH_V1:
+        if (op == 0) destroy_obj(o); // destroy
         break;
     case IF_ZWP_POINTER_CONSTRAINTS_V1:
         if (op == ZWP_POINTER_CONSTRAINTS_V1_REQ_DESTROY) {
@@ -2082,6 +2137,9 @@ static void destroy_data(struct object *o) {
     case IF_ZWP_RELATIVE_POINTER_V1:
         remove_from(c->relptrs, &c->nrelptrs, o);
         break;
+    case IF_ZWP_POINTER_GESTURE_PINCH_V1:
+        remove_from(c->pinches, &c->npinches, o);
+        break;
     case IF_ZWP_LOCKED_POINTER_V1:
         if (lock_o == o) lock_o = NULL, lock_s = NULL, locked_now = 0;
         break;
@@ -2344,7 +2402,7 @@ static void client_new(int fd) {
 
 // ------------------------------------------------------------------ commands from other threads
 
-enum cmd_kind { CMD_MOTION, CMD_BUTTON, CMD_AXIS, CMD_RELATIVE, CMD_KEY, CMD_RESIZE, CMD_CLOSE, CMD_REDRAW, CMD_HW_RELEASED,
+enum cmd_kind { CMD_MOTION, CMD_BUTTON, CMD_AXIS, CMD_PAN, CMD_PINCH, CMD_RELATIVE, CMD_KEY, CMD_RESIZE, CMD_CLOSE, CMD_REDRAW, CMD_HW_RELEASED,
                 CMD_HW_PRESENTED, CMD_NATIVE, CMD_PAD, CMD_WINDOW, CMD_SHOT, CMD_SYNC };
 
 // ------------------------------------------------------------------ the game controller
@@ -2550,6 +2608,8 @@ static void run_commands(void) {
         case CMD_MOTION: pointer_motion(m->a, m->b); break;
         case CMD_BUTTON: pointer_button((int)m->a, (int)m->b); break;
         case CMD_AXIS: pointer_axis(m->a, m->b); break;
+        case CMD_PAN: pointer_pan(m->a, m->b); break;
+        case CMD_PINCH: pointer_pinch(m->a); break;
         case CMD_RELATIVE: pointer_relative(m->a, m->b); break;
         case CMD_PAD: pad_event((int)m->a >> 16, (int)m->a & 0xffff, (int)m->b); break;
         case CMD_KEY: key_event((int)m->a, (int)m->b); break;
@@ -2753,6 +2813,8 @@ void ld_resize(int width, int height) { cmd_push(CMD_RESIZE, width, height); }
 void ld_pointer_motion(double x, double y) { cmd_push(CMD_MOTION, x, y); }
 void ld_pointer_button(int button, int pressed) { cmd_push(CMD_BUTTON, button, pressed); }
 void ld_pointer_axis(double dx, double dy) { cmd_push(CMD_AXIS, dx, dy); }
+void ld_pointer_pan(double dx, double dy) { cmd_push(CMD_PAN, dx, dy); }
+void ld_pointer_pinch(double scale) { cmd_push(CMD_PINCH, scale, 0); }
 void ld_pointer_relative(double dx, double dy) { cmd_push(CMD_RELATIVE, dx, dy); }
 void ld_pad(int type, int code, int value) { cmd_push(CMD_PAD, (double)((type << 16) | code), value); }
 int ld_pointer_locked(void) { return __atomic_load_n(&locked_now, __ATOMIC_RELAXED); }

@@ -93,6 +93,21 @@ phone's own fonts, time zone and connection, and moved by a pointer that travels
 - **Still open:** no GPU for browsers (ADR-0022). Chromium reports no WebGL and Firefox llvmpipe,
   which sites can see.
 
+## Addendum (2026-12-22): fingers on a program's window
+
+Found on a phone: a browser a script had opened was small, and one finger could only tap.
+
+- **A script cannot make a window small.** `unset_maximized` counts only within a second of a press
+  (the program's own title bar) or on a window that is already restored. Setting a window's size over
+  CDP or WebDriver used to leave it at three quarters of the screen. Lampara's button and
+  `lampara-ctl window ID restore` still do that.
+- **One finger scrolls, two pinch to zoom**, a long press is a right click, and moving after a long
+  press drags. The desktop's own window keeps its drags.
+- Both are sent as a touchpad's (`wl_pointer` finger scrolling, `zwp_pointer_gestures_v1`), not as
+  `wl_touch`: browsers go on reporting no touch screen, as on a computer.
+- **Checked** with Chromium 161 in the test harness: scrolling, gliding on, zooming in and out.
+  Playwright's Firefox took no input at all there, before this change too, so it is not checked.
+
 ## Consequences
 
 - Checked on desktop Linux with the compositor in the test harness (`spikes/display/headless.c`,

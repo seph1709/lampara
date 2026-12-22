@@ -67,6 +67,12 @@ void ld_pointer_motion(double x, double y);
 void ld_pointer(double *x, double *y);
 void ld_pointer_button(int button, int pressed);
 void ld_pointer_axis(double dx, double dy); // scroll, in pixels: positive is down / right
+// Scrolling by fingers, as on a touchpad: the page follows them. 0, 0: the fingers lifted (the
+// program may let the page glide on).
+void ld_pointer_pan(double dx, double dy);
+// Two fingers pinching where the pointer is: their distance over the first one (the first call
+// begins the pinch); 0: lifted.
+void ld_pointer_pinch(double scale);
 // Raw motion in output pixels (a camera drag, the gyroscope): relative-pointer clients get it
 // as it is; the pointer moves with it unless a game locked it.
 void ld_pointer_relative(double dx, double dy);

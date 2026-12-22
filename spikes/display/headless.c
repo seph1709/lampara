@@ -1,7 +1,7 @@
 // Desktop test harness for Lampara's display server (display.c): the same compositor, drawing
 // into memory instead of an Android Surface, driven by commands on stdin, one per line:
 //
-//   move X Y | down BTN | up BTN | click X Y | scroll DY | key CODE | type TEXT
+//   move X Y | down BTN | up BTN | click X Y | scroll DY | pan DY | pinch SCALE | key CODE | type TEXT
 //   wait MS | windows | list | window ID show|minimize|maximize|restore|close
 //   shot FILE.ppm | capture ID FILE.ppm | screen on|off | resize W H | restart | quit
 //
@@ -151,6 +151,10 @@ int main(int argc, char **argv) {
             double dy = 0;
             sscanf(rest, "%lf", &dy);
             ld_pointer_axis(0, dy);
+        } else if (!strcmp(cmd, "pan")) {
+            ld_pointer_pan(0, atof(rest));
+        } else if (!strcmp(cmd, "pinch")) {
+            ld_pointer_pinch(atof(rest));
         } else if (!strcmp(cmd, "key")) {
             int code = atoi(rest);
             ld_key(code, 1);

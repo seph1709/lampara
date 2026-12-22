@@ -33,6 +33,10 @@ final class Display {
     static native float[] pointer();
     static native void button(int code, boolean down);
     static native void axis(float dx, float dy);
+    // Fingers scrolling, the page following them; 0, 0: lifted.
+    static native void pan(float dx, float dy);
+    // Two fingers' distance over the first one, zooming where the pointer is; 0: lifted.
+    static native void pinch(float scale);
     // Raw motion in desktop pixels: a game's mouse look (relative pointer), the pointer too.
     static native void relative(float dx, float dy);
     // Whether a game locked the pointer (mouse look on).

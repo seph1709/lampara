@@ -37,6 +37,9 @@ enum iface {
     IF_ZWP_POINTER_CONSTRAINTS_V1,
     IF_ZWP_LOCKED_POINTER_V1,
     IF_ZWP_CONFINED_POINTER_V1,
+    IF_ZWP_POINTER_GESTURES_V1,
+    IF_ZWP_POINTER_GESTURE_SWIPE_V1,
+    IF_ZWP_POINTER_GESTURE_PINCH_V1,
     IF_COUNT
 };
 
@@ -561,6 +564,24 @@ static const char *const zwp_locked_pointer_v1_requests[] = {"", "ff", "?o"};
 #define ZWP_CONFINED_POINTER_V1_EVT_UNCONFINED 1
 static const char *const zwp_confined_pointer_v1_requests[] = {"", "?o"};
 
+#define ZWP_POINTER_GESTURES_V1_REQ_GET_SWIPE_GESTURE 0
+#define ZWP_POINTER_GESTURES_V1_REQ_GET_PINCH_GESTURE 1
+#define ZWP_POINTER_GESTURES_V1_REQ_RELEASE 2
+#define ZWP_POINTER_GESTURES_V1_REQ_GET_HOLD_GESTURE 3
+static const char *const zwp_pointer_gestures_v1_requests[] = {"no", "no", "", "no"};
+
+#define ZWP_POINTER_GESTURE_SWIPE_V1_REQ_DESTROY 0
+#define ZWP_POINTER_GESTURE_SWIPE_V1_EVT_BEGIN 0
+#define ZWP_POINTER_GESTURE_SWIPE_V1_EVT_UPDATE 1
+#define ZWP_POINTER_GESTURE_SWIPE_V1_EVT_END 2
+static const char *const zwp_pointer_gesture_swipe_v1_requests[] = {""};
+
+#define ZWP_POINTER_GESTURE_PINCH_V1_REQ_DESTROY 0
+#define ZWP_POINTER_GESTURE_PINCH_V1_EVT_BEGIN 0
+#define ZWP_POINTER_GESTURE_PINCH_V1_EVT_UPDATE 1
+#define ZWP_POINTER_GESTURE_PINCH_V1_EVT_END 2
+static const char *const zwp_pointer_gesture_pinch_v1_requests[] = {""};
+
 struct iface_info { const char *name; int version; int nrequests; const char *const *requests; };
 static const struct iface_info IFACES[IF_COUNT] = {
     {"wl_display", 1, 2, wl_display_requests},
@@ -598,4 +619,7 @@ static const struct iface_info IFACES[IF_COUNT] = {
     {"zwp_pointer_constraints_v1", 1, 3, zwp_pointer_constraints_v1_requests},
     {"zwp_locked_pointer_v1", 1, 3, zwp_locked_pointer_v1_requests},
     {"zwp_confined_pointer_v1", 1, 2, zwp_confined_pointer_v1_requests},
+    {"zwp_pointer_gestures_v1", 1, 4, zwp_pointer_gestures_v1_requests},
+    {"zwp_pointer_gesture_swipe_v1", 1, 1, zwp_pointer_gesture_swipe_v1_requests},
+    {"zwp_pointer_gesture_pinch_v1", 1, 1, zwp_pointer_gesture_pinch_v1_requests},
 };

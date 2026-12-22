@@ -29,8 +29,9 @@ import android.widget.TextView;
  * the desktop's own resolution; the system scales it to the screen), and the phone's input
  * turned into a pointer and keyboard.
  *
- * <p>Touch works as a touch screen does: a tap clicks where the finger is, a drag drags (a
- * selection, a window, a scroll bar), a long press is a right click, two fingers scroll. A
+ * <p>Touch works as in a phone's browser: a tap clicks where the finger is, a swipe scrolls, two
+ * fingers pinch to zoom, a long press is a right click, and moving after a long press drags (a
+ * selection, a slider). On the desktop's own window a drag drags at once, and two fingers scroll. A
  * mouse and a hardware keyboard work as on a computer. Small buttons in a corner: the windows,
  * the on-screen keyboard, and the window on screen minimized, maximized or restored, or closed
  * (ADR-0026). Back returns to the terminal; everything keeps running.
@@ -372,14 +373,32 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
 
     private float downX, downY;
     private boolean pending, dragging, scrolling;
-    private float lastScrollY, lastScrollX;
+    /** A program's window, not the desktop: fingers scroll and pinch; held: a long press, until it moves or lifts. */
+    private boolean page, held, pinching;
+    private float lastScrollY, lastScrollX, span;
+    /** Chromium moves a page 12 pixels for each one of finger scrolling it is told. */
+    private static final float PAN = 1 / 12f;
     private final Runnable longPress = () -> {
         if (!pending) return;
         pending = false;
-        Display.button(Display.BTN_RIGHT, true);
-        Display.button(Display.BTN_RIGHT, false);
+        if (page) held = true;
+        else rightClick();
         view.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
     };
+
+    private static void rightClick() {
+        Display.button(Display.BTN_RIGHT, true);
+        Display.button(Display.BTN_RIGHT, false);
+    }
+
+    /** The fingers lifted, or one of two did: what they were doing ends. */
+    private void endTouch() {
+        view.removeCallbacks(longPress);
+        if (dragging) Display.button(Display.BTN_LEFT, false);
+        if (pinching) Display.pinch(0);
+        else if (scrolling && page) Display.pan(0, 0);
+        pending = dragging = scrolling = held = pinching = false;
+    }
 
     void moveTo(float x, float y) {
         Display.motion(x * scaleX, y * scaleY);
@@ -392,55 +411,75 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
             case MotionEvent.ACTION_DOWN:
                 downX = e.getX();
                 downY = e.getY();
+                Display.Window w = Display.shown(Display.windows());
+                page = w != null && !w.desktop();
                 pending = true;
-                dragging = scrolling = false;
+                dragging = scrolling = held = pinching = false;
                 moveTo(downX, downY);
                 view.postDelayed(longPress, ViewConfiguration.getLongPressTimeout());
                 return true;
             case MotionEvent.ACTION_POINTER_DOWN:
-                // A second finger: scrolling, not a click or a drag.
-                view.removeCallbacks(longPress);
-                if (dragging) Display.button(Display.BTN_LEFT, false);
-                pending = dragging = false;
+                // A second finger: scrolling or a pinch, not a click or a drag.
+                endTouch();
                 scrolling = true;
                 lastScrollX = avgX(e);
                 lastScrollY = avgY(e);
+                span = span(e);
+                if (page) moveTo(lastScrollX, lastScrollY); // a pinch zooms between the fingers
+                return true;
+            case MotionEvent.ACTION_POINTER_UP:
+                endTouch();
                 return true;
             case MotionEvent.ACTION_MOVE:
+                if (page && scrolling && !pinching && e.getPointerCount() > 1 && Math.abs(span(e) - span) > 2 * slop) {
+                    Display.pan(0, 0);
+                    pinching = true;
+                    span = span(e);
+                }
+                if (pinching) {
+                    Display.pinch(span(e) / span);
+                    return true;
+                }
                 if (scrolling) {
                     float x = avgX(e), y = avgY(e);
                     // Content follows the fingers: dragging up scrolls down.
                     float dy = (lastScrollY - y) * scaleY, dx = (lastScrollX - x) * scaleX;
                     if (Math.abs(dy) >= 1 || Math.abs(dx) >= 1) {
-                        Display.axis(dx, dy);
+                        if (page) Display.pan(dx * PAN, dy * PAN);
+                        else Display.axis(dx, dy);
                         lastScrollX = x;
                         lastScrollY = y;
                     }
                     return true;
                 }
-                if (pending && Math.hypot(e.getX() - downX, e.getY() - downY) > slop) {
+                if ((pending || held) && Math.hypot(e.getX() - downX, e.getY() - downY) > slop) {
                     view.removeCallbacks(longPress);
-                    pending = false;
+                    if (page && pending) {
+                        pending = false;
+                        scrolling = true;
+                        lastScrollX = e.getX();
+                        lastScrollY = e.getY();
+                        return true;
+                    }
+                    pending = held = false;
                     dragging = true;
                     Display.button(Display.BTN_LEFT, true);
                 }
                 if (dragging) moveTo(e.getX(), e.getY());
                 return true;
             case MotionEvent.ACTION_UP:
-                view.removeCallbacks(longPress);
                 if (pending) {
                     Display.button(Display.BTN_LEFT, true);
                     Display.button(Display.BTN_LEFT, false);
+                } else if (held) {
+                    rightClick();
                 } else if (dragging) {
                     moveTo(e.getX(), e.getY());
-                    Display.button(Display.BTN_LEFT, false);
                 }
-                pending = dragging = scrolling = false;
+                endTouch();
                 return true;
             case MotionEvent.ACTION_CANCEL:
-                view.removeCallbacks(longPress);
-                if (dragging) Display.button(Display.BTN_LEFT, false);
-                pending = dragging = scrolling = false;
+                endTouch();
                 return true;
             default:
                 return true;
@@ -457,6 +496,11 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
         float s = 0;
         for (int i = 0; i < e.getPointerCount(); i++) s += e.getY(i);
         return s / e.getPointerCount();
+    }
+
+    /** The distance between the first two fingers. */
+    private static float span(MotionEvent e) {
+        return (float) Math.max(1, Math.hypot(e.getX(0) - e.getX(1), e.getY(0) - e.getY(1)));
     }
 
     private static int buttonCode(int androidButton) {

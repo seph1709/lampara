@@ -27,10 +27,11 @@ WANT = {
     "lampara_hardware_buffer_v1": 3,
     "zwp_relative_pointer_manager_v1": 1, "zwp_relative_pointer_v1": 1,
     "zwp_pointer_constraints_v1": 1, "zwp_locked_pointer_v1": 1, "zwp_confined_pointer_v1": 1,
+    "zwp_pointer_gestures_v1": 1, "zwp_pointer_gesture_swipe_v1": 1, "zwp_pointer_gesture_pinch_v1": 1,
 }
 FILES = ["wayland.xml", "xdg-shell.xml", "viewporter.xml", "xdg-output-unstable-v1.xml",
          "lampara-hardware-buffer-v1.xml", "relative-pointer-unstable-v1.xml",
-         "pointer-constraints-unstable-v1.xml"]
+         "pointer-constraints-unstable-v1.xml", "pointer-gestures-unstable-v1.xml"]
 TYPES = {"int": "i", "uint": "u", "fixed": "f", "string": "s", "object": "o", "new_id": "n", "array": "a", "fd": "h"}
 
 
