@@ -92,6 +92,13 @@ struct viewport {
     bool changed;
 };
 
+// A wl_region: rectangles added and subtracted, in order. A point is inside if the last
+// rectangle covering it was added.
+struct region {
+    struct rect { int32_t x, y, w, h; bool add; } *r;
+    int n, cap;
+};
+
 struct subsurface;
 struct xdg;
 
@@ -106,10 +113,13 @@ struct surface {
     bool overlay;             // lampara_hardware_buffer_v1.set_overlay: a layer over the shown window
     int32_t ox, oy, ow, oh;   // where, in that window's buffer pixels
     int32_t pend_scale;
+    struct region *pend_input;
+    bool pend_input_set;
     struct cb *pend_frames;
     // current state
     struct buffer *buf;
     int32_t scale;
+    struct region *input;     // where it takes the pointer; NULL: everywhere
     struct cb *frames;
     struct viewport *vp;
     double vsx, vsy, vsw, vsh;
@@ -664,6 +674,45 @@ static void frame_list_add(struct surface *s) {
     s->in_frame_list = true;
 }
 
+static void region_free(struct region *g) {
+    if (!g) return;
+    free(g->r);
+    free(g);
+}
+
+static bool region_add(struct region *g, int32_t x, int32_t y, int32_t w, int32_t h, bool add) {
+    if (g->n == g->cap) {
+        int cap = g->cap ? g->cap * 2 : 4;
+        struct rect *r = realloc(g->r, (size_t)cap * sizeof *r);
+        if (!r) return false;
+        g->r = r;
+        g->cap = cap;
+    }
+    g->r[g->n++] = (struct rect){x, y, w, h, add};
+    return true;
+}
+
+static struct region *region_copy(const struct region *g) {
+    struct region *n = calloc(1, sizeof *n);
+    if (!n || !g->n) return n;
+    n->r = malloc((size_t)g->n * sizeof *n->r);
+    if (!n->r) {
+        free(n);
+        return NULL;
+    }
+    memcpy(n->r, g->r, (size_t)g->n * sizeof *n->r);
+    n->n = n->cap = g->n;
+    return n;
+}
+
+static bool region_has(const struct region *g, double x, double y) {
+    for (int i = g->n - 1; i >= 0; i--) {
+        const struct rect *r = &g->r[i];
+        if (x >= r->x && y >= r->y && x < (double)r->x + r->w && y < (double)r->y + r->h) return r->add;
+    }
+    return false;
+}
+
 static void surface_commit(struct surface *s) {
     if (s->pend_attached) {
         struct buffer *old = s->buf;
@@ -683,6 +732,12 @@ static void surface_commit(struct surface *s) {
         }
     }
     s->scale = s->pend_scale > 0 ? s->pend_scale : 1;
+    if (s->pend_input_set) {
+        region_free(s->input);
+        s->input = s->pend_input;
+        s->pend_input = NULL;
+        s->pend_input_set = false;
+    }
     if (s->vp && s->vp->changed) {
         s->vsx = s->vp->sx;
         s->vsy = s->vp->sy;
@@ -1013,7 +1068,9 @@ static void render(void) {
 // ------------------------------------------------------------------ input
 
 static bool tree_hit(struct surface *s, double x, double y, struct surface **hit) {
-    // Topmost first: subsurfaces above their parent, last above first.
+    // Topmost first: subsurfaces above their parent, last above first. A surface takes the
+    // pointer only in its input region: Firefox draws its page in a subsurface with an empty
+    // one, and drops the clicks sent there.
     struct subsurface *k[64];
     int n = 0;
     for (struct subsurface *q = s->kids; q && n < 64; q = q->next) k[n++] = q;
@@ -1022,7 +1079,8 @@ static bool tree_hit(struct surface *s, double x, double y, struct surface **hit
     }
     int w, h;
     surface_size(s, &w, &h);
-    if (s->buf && x >= s->x && y >= s->y && x < s->x + w && y < s->y + h) {
+    if (s->buf && x >= s->x && y >= s->y && x < s->x + w && y < s->y + h &&
+        (!s->input || region_has(s->input, x - s->x, y - s->y))) {
         *hit = s;
         return true;
     }
@@ -1444,7 +1502,26 @@ static void req_surface(struct client *c, struct object *o, int op, union arg *a
         }
         s->pend_scale = a[0].i;
         break;
-    default: // damage, regions, transform, offset: the whole surface is drawn each frame
+    case WL_SURFACE_REQ_SET_INPUT_REGION: {
+        struct region *g = NULL; // no region: the whole surface
+        if (a[0].u) {
+            struct object *ro = get_obj(c, a[0].u);
+            if (!ro || ro->iface != IF_WL_REGION) {
+                post_error(c, o->id, WL_DISPLAY_ERROR_INVALID_OBJECT, "not a region");
+                return;
+            }
+            g = region_copy(ro->data);
+            if (!g) {
+                c->dead = true;
+                return;
+            }
+        }
+        region_free(s->pend_input);
+        s->pend_input = g;
+        s->pend_input_set = true;
+        break;
+    }
+    default: // damage, opaque region, transform, offset: the whole surface is drawn each frame
         break;
     }
 }
@@ -1822,11 +1899,17 @@ static void req_other(struct client *c, struct object *o, int op, union arg *a) 
             s->obj = new_obj(c, a[0].u, IF_WL_SURFACE, o->version, s);
             if (!s->obj) free(s);
         } else if (op == WL_COMPOSITOR_REQ_CREATE_REGION) {
-            new_obj(c, a[0].u, IF_WL_REGION, 1, NULL);
+            struct region *g = calloc(1, sizeof *g);
+            if (!g) {
+                c->dead = true;
+                return;
+            }
+            if (!new_obj(c, a[0].u, IF_WL_REGION, 1, g)) free(g);
         }
         break;
     case IF_WL_REGION:
         if (op == WL_REGION_REQ_DESTROY) destroy_obj(o);
+        else if (!region_add(o->data, a[0].i, a[1].i, a[2].i, a[3].i, op == WL_REGION_REQ_ADD)) c->dead = true;
         break;
     case IF_LAMPARA_HARDWARE_BUFFER_V1:
         req_hardware_buffer(c, o, op, a);
@@ -2050,6 +2133,8 @@ static void destroy_data(struct object *o) {
             hw_dirty = true;
         }
         if (lock_s == s) lock_s = NULL, locked_now = 0;
+        region_free(s->pend_input);
+        region_free(s->input);
         buffer_drop(s->pend_buf);
         buffer_drop(s->buf);
         for (struct cb *f = s->pend_frames; f;) {
@@ -2131,6 +2216,9 @@ static void destroy_data(struct object *o) {
         free(v);
         break;
     }
+    case IF_WL_REGION:
+        region_free(o->data);
+        break;
     case IF_WL_POINTER:
         remove_from(c->pointers, &c->npointers, o);
         break;

@@ -34,6 +34,9 @@ at `/tmp/.lampara-display/wayland-0`. The runtime already translates Unix socket
 - **Input:** touch as a touch screen (tap clicks, drag drags, long press right-clicks, two
   fingers scroll); mouse and hardware keyboard as on a computer; the on-screen keyboard as key
   presses on the US layout that the server's XKB keymap (`assets/keymap.xkb`) describes.
+  A surface takes the pointer only inside its input region (`wl_surface.set_input_region`).
+  Firefox needs this: it draws its page in a subsurface with an empty input region, and while
+  the server ignored regions, every tap went to that subsurface and Firefox dropped it.
 
 The runtime gained one piece: `sendmsg` with `SCM_CREDENTIALS` is sent with the app's real ids
 (GLib's D-Bus sends the guest's, root, which the kernel refuses). XFCE could not reach its
